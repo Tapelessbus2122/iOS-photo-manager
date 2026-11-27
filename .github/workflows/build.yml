@@ -53,7 +53,11 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            build 2>&1 | tee build.log | tail -80
+            build 2>&1 | tee build.log
+
+      - name: Show compile errors
+        if: failure()
+        run: grep -a "error:" build.log | head -40 || true
 
       - name: Package unsigned IPA
         if: success()

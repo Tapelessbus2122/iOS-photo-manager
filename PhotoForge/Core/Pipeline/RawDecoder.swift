@@ -43,7 +43,6 @@ enum RawDecoder {
         filter.isDraftModeEnabled = false
         filter.isLensCorrectionEnabled = false
         filter.isGamutMappingEnabled = false
-        filter.isHighlightRecoveryEnabled = false
         filter.extendedDynamicRangeAmount = 0
         filter.boostAmount = 0
         filter.boostShadowAmount = 0
@@ -72,7 +71,6 @@ enum RawDecoder {
         let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
 
         var iso = (exif[kCGImagePropertyExifISOSpeedRatings] as? [NSNumber])?.first?.doubleValue ?? 0
-        if iso <= 0 { iso = (exif[kCGImagePropertyExifPhotographicSensitivity] as? NSNumber)?.doubleValue ?? 0 }
         if iso <= 0 { iso = 400 }
 
         let make = (tiff[kCGImagePropertyTIFFMake] as? String) ?? "Camera"
@@ -100,7 +98,7 @@ enum RawDecoder {
     /// Linear Rec.2020 working space, half float, no intermediate caching so
     /// large tiles do not pile up in memory.
     static func makeContext() -> CIContext {
-        let space = CGColorSpace(name: CGColorSpace.extendedLinearRec2020)!
+        let space = linearSpace
         let options: [CIContextOption: Any] = [
             .workingColorSpace: space,
             .outputColorSpace: space,
@@ -110,5 +108,11 @@ enum RawDecoder {
         return CIContext(options: options)
     }
 
-    static let linearSpace = CGColorSpace(name: CGColorSpace.extendedLinearRec2020)!
+    /// Linear Rec.2020: CoreGraphics exposes it only through its ICC name.
+    static let linearSpace: CGColorSpace = {
+        for name in ["kCGColorSpaceExtendedLinearITUR_2020", "kCGColorSpaceExtendedLinearSRGB"] {
+            if let space = CGColorSpace(name: name as CFString) { return space }
+        }
+        return CGColorSpaceCreateDeviceRGB()
+    }()
 }

@@ -79,9 +79,9 @@ final class TiledDenoiser {
         let window = Self.raisedCosine(size: tile)
         let clampImage = image.clampedToExtent()
 
-        let input = try MLMultiArray(shape: [1, 3, NSNumber(value: tile), NSNumber(value: tile)], dataType: .float16)
-        let conditioning = try MLMultiArray(shape: [1, 1], dataType: .float16)
-        conditioning[0] = NSNumber(value: Float16(min(max(iso, 0), 65_535) / 6_400))
+        let input = try MLMultiArray(shape: [NSNumber(value: 1), NSNumber(value: 3), NSNumber(value: tile), NSNumber(value: tile)], dataType: .float16)
+        let conditioning = try MLMultiArray(shape: [NSNumber(value: 1), NSNumber(value: 1)], dataType: .float16)
+        conditioning[0] = NSNumber(value: Double(Float16(min(max(iso, 0), 65_535) / 6_400)))
         let inputPointer = input.dataPointer.bindMemory(to: Float16.self, capacity: 3 * tile * tile)
 
         var rgba = [UInt16](repeating: 0, count: tile * tile * 4)

@@ -61,23 +61,22 @@ final class PlanarImage {
     func add(tile: UnsafePointer<Float>, weights tileWeights: UnsafePointer<Float>,
              originX: Int, originY: Int, validWidth: Int, validHeight: Int, tileSize: Int) {
         let plane = planeSize
+        let valuesPointer = values.pointer
+        let weightsPointer = weights.pointer
         for channel in 0..<3 {
             for row in 0..<validHeight {
                 let destination = channel * plane + (originY + row) * width + originX
                 let source = channel * tileSize * tileSize + row * tileSize
-                vDSP_vsma(tile + source, 1,
-                          tileWeights + row * tileSize, 1,
-                          values.pointer + destination, 1,
-                          values.pointer + destination, 1,
-                          vDSP_Length(validWidth))
+                for column in 0..<validWidth {
+                    valuesPointer[destination + column] += tile[source + column] * tileWeights[row * tileSize + column]
+                }
             }
         }
         for row in 0..<validHeight {
             let destination = (originY + row) * width + originX
-            vDSP_vadd(weights.pointer + destination, 1,
-                      tileWeights + row * tileSize, 1,
-                      weights.pointer + destination, 1,
-                      vDSP_Length(validWidth))
+            for column in 0..<validWidth {
+                weightsPointer[destination + column] += tileWeights[row * tileSize + column]
+            }
         }
     }
 

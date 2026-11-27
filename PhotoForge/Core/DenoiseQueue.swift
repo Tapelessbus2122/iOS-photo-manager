@@ -24,7 +24,7 @@ enum JobStatus: String, Codable {
 struct DenoiseJob: Identifiable {
     let id = UUID()
     let url: URL
-    let model: DenoiseModel
+    var model: DenoiseModel
     var status: JobStatus = .queued
     var progress: Double = 0
     var outputURL: URL?
