@@ -1,0 +1,370 @@
+import Foundation
+import Network
+
+/// A deliberately small FTP client: one control connection, passive data
+/// connections, binary transfers. Enough for browsing a NAS and moving
+/// pictures around without a third party dependency.
+final class FTPClient {
+    private let host: String
+    private let port: UInt16
+    private let username: String
+    private let password: String
+    private var control: FTPSocket?
+    private var serverHost: String
+
+    init(host: String, port: UInt16, username: String, password: String) {
+        self.host = host
+        self.port = port
+        self.username = username
+        self.password = password
+        self.serverHost = host
+    }
+
+    func connect() async throws {
+        guard control == nil else { return }
+        let socket = FTPSocket(host: host, port: port)
+        try await socket.start()
+        control = socket
+        _ = try await readReply()
+        let user = try await command("USER \(username)", expecting: 230...331)
+        if user.0 == 331 {
+            _ = try await command("PASS \(password)", expecting: 230...332)
+        }
+        _ = try await command("TYPE I")
+    }
+
+    func disconnect() async {
+        if let control {
+            _ = try? await command("QUIT", expecting: 200...299)
+        }
+        control?.close()
+        control = nil
+    }
+
+    // MARK: - Commands
+
+    private func sendLine(_ line: String) async throws {
+        guard let control else { throw RemoteError.connection("not connected") }
+        try await control.send(Data((line + "\r\n").utf8))
+    }
+
+    private func readReply() async throws -> (Int, String) {
+        guard let control else { throw RemoteError.connection("not connected") }
+        let first = try await control.readLine()
+        guard first.count >= 3, let code = Int(first.prefix(3)) else {
+            throw RemoteError.protocolError("Unexpected FTP reply: \(first)")
+        }
+        var lines = [first]
+        if first.count > 3, first[first.index(first.startIndex, offsetBy: 3)] == "-" {
+            while true {
+                let line = try await control.readLine()
+                lines.append(line)
+                if line.hasPrefix("\(code) ") { break }
+            }
+        }
+        return (code, lines.joined(separator: "\n"))
+    }
+
+    @discardableResult
+    private func command(_ line: String, expecting: ClosedRange<Int> = 200...299) async throws -> (Int, String) {
+        try await sendLine(line)
+        let reply = try await readReply()
+        guard expecting.contains(reply.0) else {
+            throw RemoteError.protocolError("\(line.components(separatedBy: " ").first ?? "FTP") failed (\(reply.0)): \(reply.1)")
+        }
+        return reply
+    }
+
+    // MARK: - Data connections
+
+    private func enterPassive() async throws -> FTPSocket {
+        let reply = try await command("PASV")
+        guard let numbers = Self.passiveNumbers(from: reply.1), numbers.count == 6 else {
+            throw RemoteError.protocolError("Could not parse PASV reply: \(reply.1)")
+        }
+        let dataHost = "\(numbers[0]).\(numbers[1]).\(numbers[2]).\(numbers[3])"
+        let dataPort = UInt16(numbers[4] * 256 + numbers[5])
+        serverHost = dataHost == "0.0.0.0" ? host : dataHost
+        let socket = FTPSocket(host: serverHost, port: dataPort)
+        try await socket.start()
+        return socket
+    }
+
+    private static func passiveNumbers(from text: String) -> [Int]? {
+        guard let start = text.firstIndex(of: "("), let end = text.firstIndex(of: ")"), start < end else { return nil }
+        let inner = text[text.index(after: start)..<end]
+        let parts = inner.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+        return parts.count == 6 ? parts : nil
+    }
+
+    // MARK: - Directory listing
+
+    func list(path: String) async throws -> [RemoteItem] {
+        do {
+            return try await listing(path: path, command: "MLSD")
+        } catch {
+            return try await listing(path: path, command: "LIST")
+        }
+    }
+
+    private func listing(path: String, command name: String) async throws -> [RemoteItem] {
+        let data = try await enterPassive()
+        defer { data.close() }
+        _ = try await command("\(name) \(path)", expecting: 125...150)
+        let payload = try await data.readToEnd()
+        _ = try await readReply()
+        return Self.parse(payload: payload, machineList: name == "MLSD", parent: path)
+    }
+
+    private static func parse(payload: Data, machineList: Bool, parent: String) -> [RemoteItem] {
+        let text = String(decoding: payload, as: UTF8.self)
+        var items: [RemoteItem] = []
+        for rawLine in text.components(separatedBy: "\n") {
+            let line = rawLine.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+            if line.isEmpty { continue }
+            if machineList {
+                guard let separator = line.firstIndex(of: " ") else { continue }
+                let name = String(line[line.index(after: separator)...])
+                let facts = line[..<separator]
+                var isDirectory = false
+                var size: Int64 = 0
+                var modified: Date?
+                for fact in facts.split(separator: ";") {
+                    let pair = fact.split(separator: "=", maxSplits: 1).map(String.init)
+                    guard pair.count == 2 else { continue }
+                    switch pair[0].lowercased() {
+                    case "type": isDirectory = pair[1].lowercased() == "dir"
+                    case "size": size = Int64(pair[1]) ?? 0
+                    case "modify":
+                        let formatter = DateFormatter()
+                        formatter.dateFormat = "yyyyMMddHHmmss"
+                        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+                        modified = formatter.date(from: pair[1])
+                    default: break
+                    }
+                }
+                let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmedName == "." || trimmedName == ".." || trimmedName.isEmpty { continue }
+                items.append(RemoteItem(name: trimmedName,
+                                        path: RemotePath.join(parent, trimmedName),
+                                        isDirectory: isDirectory,
+                                        size: size,
+                                        modified: modified))
+            } else {
+                guard let item = parseUnixLine(line, parent: parent) else { continue }
+                items.append(item)
+            }
+        }
+        return items.sorted { lhs, rhs in
+            if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
+    }
+
+    private static func parseUnixLine(_ line: String, parent: String) -> RemoteItem? {
+        let parts = line.split(separator: " ", omittingEmptySubsequences: true)
+        guard parts.count >= 9, let size = Int64(parts[4]) else { return nil }
+        let name = parts[8...].joined(separator: " ")
+        if name == "." || name == ".." { return nil }
+        let isDirectory = line.hasPrefix("d")
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "MMM d HH:mm"
+        var modified = formatter.date(from: "\(parts[5]) \(parts[6]) \(parts[7])")
+        if modified == nil {
+            formatter.dateFormat = "MMM d yyyy"
+            modified = formatter.date(from: "\(parts[5]) \(parts[6]) \(parts[7])")
+        }
+        return RemoteItem(name: name,
+                          path: RemotePath.join(parent, name),
+                          isDirectory: isDirectory,
+                          size: isDirectory ? 0 : size,
+                          modified: modified)
+    }
+
+    // MARK: - File transfer
+
+    func size(path: String) async throws -> Int64? {
+        let reply = try await command("SIZE \(path)", expecting: 200...299)
+        let digits = reply.1.split(separator: " ").compactMap { Int64($0) }
+        return digits.first
+    }
+
+    func download(path: String, to destination: URL, progress: @escaping @Sendable (Double) -> Void) async throws {
+        let total: Int64? = (try? await size(path: path)).flatMap { $0 }
+        let data = try await enterPassive()
+        _ = try await command("RETR \(path)", expecting: 125...150)
+
+        FileManager.default.createFile(atPath: destination.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: destination)
+        var received: Int64 = 0
+        while true {
+            guard let chunk = try await data.readChunk(), !chunk.isEmpty else { break }
+            try handle.write(contentsOf: chunk)
+            received += Int64(chunk.count)
+            if let total, total > 0 { progress(min(1, Double(received) / Double(total))) }
+        }
+        try handle.close()
+        data.close()
+        _ = try await readReply()
+        progress(1)
+    }
+
+    func upload(file: URL, to path: String, progress: @escaping @Sendable (Double) -> Void) async throws {
+        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+        let total = (attributes[.size] as? NSNumber)?.doubleValue ?? 0
+        let data = try await enterPassive()
+        _ = try await command("STOR \(path)", expecting: 125...150)
+        let handle = try FileHandle(forReadingFrom: file)
+        var sent: Double = 0
+        while true {
+            let chunk = try handle.read(upToCount: 1 << 16) ?? Data()
+            if chunk.isEmpty { break }
+            try await data.send(chunk)
+            sent += Double(chunk.count)
+            if total > 0 { progress(min(1, sent / total)) }
+        }
+        try handle.close()
+        data.close()
+        _ = try await readReply()
+        progress(1)
+    }
+
+    func createDirectory(path: String) async throws {
+        try await command("MKD \(path)", expecting: 200...299)
+    }
+
+    func remove(path: String, isDirectory: Bool) async throws {
+        try await command(isDirectory ? "RMD \(path)" : "DELE \(path)", expecting: 200...299)
+    }
+
+    func rename(from: String, to: String) async throws {
+        try await command("RNFR \(from)", expecting: 300...399)
+        try await command("RNTO \(to)", expecting: 200...299)
+    }
+}
+
+// MARK: - Socket
+
+final class FTPSocket {
+    private let connection: NWConnection
+    private let queue = DispatchQueue(label: "photoforge.ftp.socket")
+    private var buffer = Data()
+    private var started = false
+
+    init(host: String, port: UInt16) {
+        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host),
+                                           port: NWEndpoint.Port(rawValue: port) ?? 21)
+        connection = NWConnection(to: endpoint, using: .tcp)
+    }
+
+    func start(timeout: TimeInterval = 25) async throws {
+        guard !started else { return }
+        started = true
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let finished = LockedFlag()
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if finished.take() { continuation.resume() }
+                case .failed(let error):
+                    if finished.take() { continuation.resume(throwing: error) }
+                case .cancelled:
+                    if finished.take() { continuation.resume(throwing: RemoteError.connection("connection cancelled")) }
+                default:
+                    break
+                }
+            }
+            connection.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + timeout) {
+                if finished.take() {
+                    continuation.resume(throwing: RemoteError.connection("timed out"))
+                }
+            }
+        }
+    }
+
+    func send(_ data: Data) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            connection.send(content: data, completion: .contentProcessed { error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
+            })
+        }
+    }
+
+    private func receive() async throws -> Data? {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data?, Error>) in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 16) { data, _, isComplete, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                    return
+                }
+                if let data, !data.isEmpty {
+                    continuation.resume(returning: data)
+                    return
+                }
+                continuation.resume(returning: isComplete ? nil : Data())
+            }
+        }
+    }
+
+    func readLine() async throws -> String {
+        while true {
+            if let index = buffer.firstIndex(of: 0x0A) {
+                let lineData = buffer[buffer.startIndex..<index]
+                buffer.removeSubrange(buffer.startIndex...index)
+                return String(decoding: lineData, as: UTF8.self)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+            }
+            guard let chunk = try await receive() else {
+                let remainder = String(decoding: buffer, as: UTF8.self)
+                buffer.removeAll()
+                return remainder
+            }
+            buffer.append(chunk)
+        }
+    }
+
+    func readChunk() async throws -> Data? {
+        if !buffer.isEmpty {
+            let chunk = buffer
+            buffer.removeAll()
+            return chunk
+        }
+        return try await receive()
+    }
+
+    func readToEnd() async throws -> Data {
+        var result = Data()
+        if !buffer.isEmpty {
+            result.append(buffer)
+            buffer.removeAll()
+        }
+        while let chunk = try await receive(), !chunk.isEmpty {
+            result.append(chunk)
+        }
+        return result
+    }
+
+    func close() {
+        connection.cancel()
+    }
+}
+
+/// Small thread safe boolean used to resume a continuation exactly once.
+final class LockedFlag {
+    private var value = true
+    private let lock = NSLock()
+
+    func take() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard value else { return false }
+        value = false
+        return true
+    }
+}

@@ -1,0 +1,102 @@
+name: Build IPA
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install conversion tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install coremltools onnx numpy
+
+      - name: Convert RawForge ONNX models to Core ML
+        run: python scripts/convert_models.py
+
+      - name: Show bundled models
+        run: ls -la PhotoForge/Models
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate project
+        run: xcodegen generate
+
+      - name: Verify models are in the project
+        run: grep -c "mlpackage" PhotoForge.xcodeproj/project.pbxproj
+
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project PhotoForge.xcodeproj \
+            -scheme PhotoForge \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee build.log | tail -80
+
+      - name: Package unsigned IPA
+        if: success()
+        run: |
+          APP=build/Build/Products/Release-iphoneos/PhotoForge.app
+          echo "Bundle contents:"
+          ls -la "$APP"
+          rm -rf build/Payload
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          cd build
+          zip -qry PhotoForge-1.0.0-unsigned.ipa Payload
+          ls -lh PhotoForge-1.0.0-unsigned.ipa
+
+      - name: Upload IPA
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhotoForge-unsigned-ipa
+          path: build/PhotoForge-1.0.0-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v') && success()
+        uses: softprops/action-gh-release@v2
+        with:
+          name: PhotoForge ${{ github.ref_name }}
+          files: build/PhotoForge-1.0.0-unsigned.ipa
+          fail_on_unmatched_files: true
+          body: |
+            Unsigned iOS build of PhotoForge — RAW denoising with RawForge's TreeNet models, 16-bit linear DNG export, and SMB / FTP / WebDAV file management.
+
+            **Install:** the IPA is not code signed. Sideload it with AltStore, Sideloadly or Xcode using your own Apple ID, or sign it with your team before installing.
+
+            **Contents**
+            - Batch RAW → 16-bit linear DNG denoise using TreeNetDenoise, Light, SuperLight and Heavy (Core ML, on-device)
+            - File browser with copy/move between local storage, SMB shares, FTP and WebDAV servers
+            - Server profiles with keychain-stored credentials

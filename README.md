@@ -1,1 +1,57 @@
-# iOS-denoiser
+# PhotoForge
+
+An iPhone and iPad app for photographers who keep their negatives on a NAS.
+
+PhotoForge does three things:
+
+1. **RAW denoising with RawForge, exported as 16-bit linear DNG.** Batch import RAW files, pick one of the four TreeNet denoisers (`TreeNetDenoise`, `TreeNetDenoiseLight`, `TreeNetDenoiseSuperLight`, `TreeNetDenoiseHeavy`), and export uncompressed 16-bit LinearRaw DNG files.
+2. **Network storage.** Browse and transfer files over SMB (SMB2/3), FTP and WebDAV, with credentials kept in the iOS keychain.
+3. **Fast file management.** Move or copy files and folders between local storage and mounted servers, with a destination picker, progress reporting and background-friendly transfers.
+
+The app is written in SwiftUI, has no analytics and does all inference on device.
+
+## Architecture
+
+```
+PhotoForge/
+  App/                  SwiftUI entry point and tabs
+  Core/Pipeline/        RAW decode, tiled Core ML inference, planar buffers
+  Core/DNG/             16-bit LinearRaw DNG writer (TIFF container, pure Swift)
+  Core/DenoiseQueue     Batch queue, progress, cancellation
+  Storage/              SMB, FTP, WebDAV providers + transfer manager
+  UI/                   Files browser, destination picker, denoise screen, servers
+scripts/convert_models.py   ONNX → Core ML at build time
+```
+
+### Denoising pipeline
+
+1. `CIRAWFilter` decodes the RAW with Apple's camera pipeline, all Core Image look controls disabled, and renders tiles into a linear Rec.2020 half-float working space.
+2. `TiledDenoiser` walks the image in 256×256 tiles with a 64 px overlap (the geometry RawForge uses), feeds `input` (float16, 1×3×256×256) and `cond` (`min(iso, 65535) / 6400`, float16) to the Core ML model, and stitches the results with a raised-cosine window.
+3. `DNGWriter` writes an uncompressed 16-bit TIFF with `PhotometricInterpretation = 34892` (LinearRaw), `ColorMatrix1`/`ForwardMatrix1` set to the Rec.2020 → XYZ (D65) transform, `WhiteLevel = 65535`, `BlackLevel = 0`, plus make, model, ISO, orientation and capture date. The result opens in Lightroom, darktable, Capture One and LibRaw.
+
+The large working buffers are memory mapped to temporary files, so a 48 MP export does not need to sit in RAM.
+
+## Models
+
+Weights come from [RawForge](https://github.com/rymuelle/RawForge) by rymuelle, MIT licensed. `scripts/convert_models.py` downloads the published ONNX exports and converts them with coremltools at build time; the `.mlpackage` files are not committed.
+
+## Building
+
+Requirements: Xcode 16+, XcodeGen, Python 3.12 with `coremltools` and `onnx`.
+
+```bash
+pip install coremltools onnx numpy
+python scripts/convert_models.py
+brew install xcodegen
+xcodegen generate
+open PhotoForge.xcodeproj
+```
+
+The GitHub Actions workflow builds an unsigned IPA on every push to `main`, and attaches the IPA to a GitHub release when a `v*` tag is pushed.
+
+## Notes and limitations
+
+- **Unsigned IPA.** The release artifact is not code signed. Install it with AltStore, Sideloadly, or sign it with your own team in Xcode. A free Apple ID requires re-signing every seven days.
+- **Decoding.** Apple's RAW decoder is used instead of LibRaw, so tone controls are zeroed but the decoder still applies its own baseline exposure and demosaic. The denoiser itself runs the unmodified TreeNet weights in linear Rec.2020.
+- **FTP** is plain FTP (no FTPS). For encrypted transfers use SMB or WebDAV over HTTPS.
+- **Network folders** are not mounted in the Files app; transfers happen inside PhotoForge. Background time is limited by iOS, so very large transfers should be kept in the foreground.

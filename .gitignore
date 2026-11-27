@@ -1,0 +1,8 @@
+build/
+DerivedData/
+.model-cache/
+*.xcarchive
+PhotoForge/Models/*.mlpackage
+PhotoForge/Resources/Info.plist
+PhotoForge.xcodeproj/
+.DS_Store

@@ -1,0 +1,88 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct FilesView: View {
+    @EnvironmentObject private var servers: ServerStore
+
+    var body: some View {
+        List {
+            Section {
+                NavigationLink {
+                    BrowserView(location: .local, path: "/")
+                } label: {
+                    LocationRow(title: "On My iPhone",
+                                subtitle: "App documents and exports",
+                                symbol: "iphone",
+                                tint: Theme.accent)
+                }
+                NavigationLink {
+                    BrowserView(location: .local, path: LocalStore.exports.path)
+                } label: {
+                    LocationRow(title: "Exports",
+                                subtitle: "Denoised DNG files",
+                                symbol: "square.and.arrow.down",
+                                tint: Theme.success)
+                }
+            } header: {
+                SectionLabel(text: "This device")
+            }
+
+            Section {
+                if servers.profiles.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("No servers yet")
+                            .font(.system(size: 14, weight: .semibold, design: .rounded))
+                            .foregroundStyle(Theme.textPrimary)
+                        Text("Add an SMB, FTP or WebDAV server in the Servers tab to browse a NAS from here.")
+                            .font(.system(size: 12, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    .padding(.vertical, 6)
+                }
+                ForEach(servers.profiles) { profile in
+                    NavigationLink {
+                        BrowserView(location: .server(profile), path: profile.basePath)
+                    } label: {
+                        LocationRow(title: profile.displayName,
+                                    subtitle: profile.subtitle,
+                                    symbol: profile.kind.symbol,
+                                    tint: Theme.textPrimary)
+                    }
+                }
+            } header: {
+                SectionLabel(text: "Network")
+            }
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(Theme.background)
+        .navigationTitle("Files")
+    }
+}
+
+struct LocationRow: View {
+    let title: String
+    let subtitle: String
+    let symbol: String
+    var tint: Color = Theme.textPrimary
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Image(systemName: symbol)
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(tint)
+                .frame(width: 38, height: 38)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.surfaceRaised))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Theme.textPrimary)
+                Text(subtitle)
+                    .font(.system(size: 12, design: .rounded))
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.vertical, 3)
+    }
+}

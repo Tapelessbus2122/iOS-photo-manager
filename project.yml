@@ -1,0 +1,64 @@
+name: PhotoForge
+options:
+  bundleIdPrefix: com.tapelessbus
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+  groupSortPosition: top
+
+packages:
+  AMSMB2:
+    url: https://github.com/amosavian/AMSMB2
+    from: "3.0.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    SWIFT_STRICT_CONCURRENCY: minimal
+
+targets:
+  PhotoForge:
+    type: application
+    platform: iOS
+    sources:
+      - path: PhotoForge
+        excludes:
+          - "Resources/Info.plist"
+    dependencies:
+      - package: AMSMB2
+        product: AMSMB2
+    info:
+      path: PhotoForge/Resources/Info.plist
+      properties:
+        CFBundleDisplayName: PhotoForge
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "1"
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        NSLocalNetworkUsageDescription: PhotoForge connects to SMB, FTP and WebDAV servers on your local network to browse and transfer photos.
+        NSPhotoLibraryAddUsageDescription: PhotoForge can save exported DNG files to your photo library.
+        NSPhotoLibraryUsageDescription: PhotoForge can import RAW photos from your photo library.
+        UIBackgroundModes:
+          - fetch
+        UIRequiresFullScreen: false
+        ITSAppUsesNonExemptEncryption: false
+        LSApplicationCategoryType: public.app-category.photography
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tapelessbus.photoforge
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        CODE_SIGN_STYLE: Manual
+        DEVELOPMENT_TEAM: ""
+        ENABLE_BITCODE: NO
+        SWIFT_OPTIMIZATION_LEVEL: "-O"
