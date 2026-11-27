@@ -37,10 +37,10 @@ Weights come from [RawForge](https://github.com/rymuelle/RawForge) by rymuelle, 
 
 ## Building
 
-Requirements: Xcode 16+, XcodeGen, Python 3.11 with `coremltools==7.2` (the last release with an ONNX frontend) and `onnx`.
+Requirements: Xcode 16+, XcodeGen, Python 3.11 with `coremltools`, `onnx`, `onnx2torch` and PyTorch.
 
 ```bash
-pip install "coremltools==7.2" "numpy<2" onnx
+pip install coremltools onnx torch torchvision onnx2torch
 python scripts/convert_models.py
 brew install xcodegen
 xcodegen generate

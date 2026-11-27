@@ -116,9 +116,9 @@ final class TiledDenoiser {
                 rgba.withUnsafeBufferPointer { source in
                     for index in 0..<(tile * tile) {
                         let base = index * 4
-                        inputPointer[index] = source[base]
-                        inputPointer[tile * tile + index] = source[base + 1]
-                        inputPointer[2 * tile * tile + index] = source[base + 2]
+                        inputPointer[index] = Float16(bitPattern: source[base])
+                        inputPointer[tile * tile + index] = Float16(bitPattern: source[base + 1])
+                        inputPointer[2 * tile * tile + index] = Float16(bitPattern: source[base + 2])
                     }
                 }
 
