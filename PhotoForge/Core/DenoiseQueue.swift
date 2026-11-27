@@ -54,6 +54,39 @@ final class ModelCache: @unchecked Sendable {
     }
 }
 
+/// Copies picked files into the app's own storage. Files chosen in the system
+/// picker arrive as security-scoped URLs that lose access once the callback
+/// returns, so the queue works on private copies instead.
+enum ImportedFileStore {
+    static var inbox: URL {
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let directory = documents.appendingPathComponent("Inbox", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    static func copy(urls: [URL]) -> [URL] {
+        urls.compactMap { url in
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let name = url.lastPathComponent
+            var candidate = inbox.appendingPathComponent(name)
+            var counter = 2
+            while FileManager.default.fileExists(atPath: candidate.path) {
+                let base = url.deletingPathExtension().lastPathComponent
+                candidate = inbox.appendingPathComponent("\(base)-\(counter).\(url.pathExtension)")
+                counter += 1
+            }
+            do {
+                try FileManager.default.copyItem(at: url, to: candidate)
+                return candidate
+            } catch {
+                return nil
+            }
+        }
+    }
+}
+
 enum DenoisePipeline {
     enum Stage: Double {
         case decoding = 0.02

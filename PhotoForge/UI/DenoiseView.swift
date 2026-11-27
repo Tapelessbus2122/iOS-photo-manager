@@ -64,7 +64,7 @@ struct DenoiseView: View {
                       allowedContentTypes: [.image],
                       allowsMultipleSelection: true) { result in
             if case .success(let urls) = result {
-                queue.add(urls: urls)
+                queue.add(urls: ImportedFileStore.copy(urls: urls))
             }
         }
         .sheet(isPresented: $showShare) {
