@@ -23,7 +23,7 @@ jobs:
       - name: Install conversion tools
         run: |
           python -m pip install --upgrade pip
-          python -m pip install coremltools onnx numpy
+          python -m pip install "coremltools==7.2" "numpy<2" onnx
 
       - name: Convert RawForge ONNX models to Core ML
         run: python scripts/convert_models.py
