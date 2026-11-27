@@ -60,18 +60,16 @@ struct DenoiseView: View {
                 }
             }
         }
-        .fileImporter(isPresented: $showImporter,
-                      allowedContentTypes: [.image, .rawImage, .item],
-                      allowsMultipleSelection: true) { result in
-            guard case .success(let urls) = result else { return }
-            // Return from the callback immediately so the picker can dismiss,
-            // then copy the (large) RAW files off the main thread.
-            Task {
-                let copied = await Task.detached(priority: .userInitiated) {
-                    ImportedFileStore.copy(urls: urls)
-                }.value
-                queue.add(urls: copied)
-            }
+        .sheet(isPresented: $showImporter) {
+            DocumentPicker(multiple: true, onPick: { urls in
+                showImporter = false
+                Task {
+                    let copied = await Task.detached(priority: .userInitiated) {
+                        ImportedFileStore.copy(urls: urls)
+                    }.value
+                    queue.add(urls: copied)
+                }
+            }, onCancel: { showImporter = false })
         }
         .sheet(isPresented: $showShare) {
             if let shareURL {

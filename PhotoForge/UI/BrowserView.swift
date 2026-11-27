@@ -119,12 +119,11 @@ struct BrowserView: View {
         } message: {
             Text(model.errorText ?? "")
         }
-        .fileImporter(isPresented: $showImporter,
-                      allowedContentTypes: [.item],
-                      allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result {
+        .sheet(isPresented: $showImporter) {
+            DocumentPicker(multiple: true, onPick: { urls in
+                showImporter = false
                 Task { await model.importFiles(urls) }
-            }
+            }, onCancel: { showImporter = false })
         }
         .sheet(isPresented: $showDestination) {
             DestinationPicker(initial: model.location, initialPath: model.path) { location, path in
