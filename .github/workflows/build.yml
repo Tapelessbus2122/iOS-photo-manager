@@ -9,6 +9,9 @@ on:
 permissions:
   contents: write
 
+env:
+  VERSION: "1.0.1"
+
 jobs:
   build:
     runs-on: macos-15
@@ -62,22 +65,42 @@ jobs:
       - name: Package unsigned IPA
         if: success()
         run: |
+          set -euo pipefail
           APP=build/Build/Products/Release-iphoneos/PhotoForge.app
+
+          # Xcode does not always copy SwiftPM dynamic frameworks when code
+          # signing is disabled, and the app needs AMSMB2 at @rpath.
+          mkdir -p "$APP/Frameworks"
+          for FRAMEWORK in build/Build/Products/Release-iphoneos/PackageFrameworks/*.framework; do
+            [ -d "$FRAMEWORK" ] || continue
+            NAME=$(basename "$FRAMEWORK")
+            if [ ! -d "$APP/Frameworks/$NAME" ]; then
+              echo "Embedding $NAME"
+              cp -R "$FRAMEWORK" "$APP/Frameworks/"
+            fi
+          done
+
+          if [ ! -f "$APP/Frameworks/AMSMB2.framework/AMSMB2" ]; then
+            echo "AMSMB2.framework is missing from the app bundle" >&2
+            exit 1
+          fi
+
           echo "Bundle contents:"
           ls -la "$APP"
+          ls -la "$APP/Frameworks"
           rm -rf build/Payload
           mkdir -p build/Payload
           cp -R "$APP" build/Payload/
           cd build
-          zip -qry PhotoForge-1.0.0-unsigned.ipa Payload
-          ls -lh PhotoForge-1.0.0-unsigned.ipa
+          zip -qry "PhotoForge-${VERSION}-unsigned.ipa" Payload
+          ls -lh "PhotoForge-${VERSION}-unsigned.ipa"
 
       - name: Upload IPA
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: PhotoForge-unsigned-ipa
-          path: build/PhotoForge-1.0.0-unsigned.ipa
+          path: build/PhotoForge-1.0.1-unsigned.ipa
           if-no-files-found: error
 
       - name: Upload build log
@@ -93,7 +116,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: PhotoForge ${{ github.ref_name }}
-          files: build/PhotoForge-1.0.0-unsigned.ipa
+          files: build/PhotoForge-1.0.1-unsigned.ipa
           fail_on_unmatched_files: true
           body: |
             Unsigned iOS build of PhotoForge — RAW denoising with RawForge's TreeNet models, 16-bit linear DNG export, and SMB / FTP / WebDAV file management.
