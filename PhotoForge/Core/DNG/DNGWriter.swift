@@ -13,8 +13,8 @@ struct DNGMetadata {
 
 /// Writes an uncompressed 16-bit linear (LinearRaw) DNG.
 ///
-/// The pixel data is linear Rec.2020, so ColorMatrix1 / ForwardMatrix1 carry the
-/// Rec.2020 to XYZ (D65) transform and the calibration illuminant is D65. This
+/// The pixel data is linear Rec.2020, so ColorMatrix1 is XYZ(D65) to Rec.2020 and
+/// ForwardMatrix1 is Rec.2020 to XYZ(D50) and the calibration illuminant is D65. This
 /// mirrors the non-CFA export path in RawForge's ImageSaver.
 enum DNGWriter {
     private enum TIFFType: UInt16 {
@@ -37,6 +37,20 @@ enum DNGWriter {
         0.6369580, 0.1446169, 0.1688810,
         0.2627002, 0.6779981, 0.0593017,
         0.0000000, 0.0280727, 1.0609851,
+    ]
+
+    // ColorMatrix1 maps XYZ (D65) -> camera (here: linear Rec.2020), i.e. the inverse.
+    private static let xyzToRec2020: [Double] = [
+        1.716651, -0.355671, -0.253366,
+        -0.666684, 1.616481, 0.015769,
+        0.017640, -0.042771, 0.942103,
+    ]
+
+    // ForwardMatrix1 maps camera -> XYZ with a D50 white point (DNG PCS).
+    private static let rec2020ToXYZD50: [Double] = [
+        0.673424, 0.165641, 0.125129,
+        0.279018, 0.675340, 0.045638,
+        -0.001930, 0.029978, 0.797333,
     ]
 
     static func write(image: PlanarImage, metadata: DNGMetadata, to url: URL) throws {
@@ -69,9 +83,9 @@ enum DNGWriter {
             ascii(50708, String("\(metadata.make) \(metadata.model)".prefix(63))),
             rational(50714, [(0, 1), (0, 1), (0, 1)]),                // BlackLevel
             longTag(50717, [65_535]),                                 // WhiteLevel
-            srational(50721, rec2020ToXYZ.map { (Int32(($0 * 1_000_000).rounded()), 1_000_000) }),
+            srational(50721, xyzToRec2020.map { (Int32(($0 * 1_000_000).rounded()), 1_000_000) }),
             rational(50728, [(1, 1), (1, 1), (1, 1)]),                // AsShotNeutral
-            srational(50764, rec2020ToXYZ.map { (Int32(($0 * 1_000_000).rounded()), 1_000_000) }),
+            srational(50764, rec2020ToXYZD50.map { (Int32(($0 * 1_000_000).rounded()), 1_000_000) }),
             shortTag(50778, [21]),                                    // D65
             ascii(36867, timestamp(metadata.captureDate ?? Date())),   // DateTimeOriginal
         ]
