@@ -31,6 +31,7 @@ struct DenoiseConfiguration {
 final class TiledDenoiser {
     private let configuration: DenoiseConfiguration
     private let model: MLModel
+    private var cpuModel: MLModel?
 
     init(configuration: DenoiseConfiguration) throws {
         self.configuration = configuration
@@ -116,24 +117,31 @@ final class TiledDenoiser {
                 rgba.withUnsafeBufferPointer { source in
                     for index in 0..<(tile * tile) {
                         let base = index * 4
-                        inputPointer[index] = Float16(bitPattern: source[base])
-                        inputPointer[tile * tile + index] = Float16(bitPattern: source[base + 1])
-                        inputPointer[2 * tile * tile + index] = Float16(bitPattern: source[base + 2])
+                        inputPointer[index] = Self.sanitise(Float16(bitPattern: source[base]))
+                        inputPointer[tile * tile + index] = Self.sanitise(Float16(bitPattern: source[base + 1]))
+                        inputPointer[2 * tile * tile + index] = Self.sanitise(Float16(bitPattern: source[base + 2]))
                     }
                 }
 
-                let provider = try MLDictionaryFeatureProvider(dictionary: [
-                    "input": MLFeatureValue(multiArray: input),
-                    "cond": MLFeatureValue(multiArray: conditioning),
-                ])
-                let result = try model.prediction(from: provider)
-                guard let outputArray = result.featureValue(for: "output")?.multiArrayValue else {
-                    throw DenoiseError.modelFailed("missing output tensor")
+                // Predict; if the Neural Engine / GPU returns garbage (NaN, Inf or
+                // values far from the input, which shows up as a coloured grid),
+                // redo the tile in full precision on the CPU, and as a last
+                // resort keep the original pixels.
+                var usable = try predict(model, input: input, conditioning: conditioning,
+                                         tile: tile, inputPointer: inputPointer, into: &tilePlane)
+                if !usable {
+                    if cpuModel == nil {
+                        cpuModel = try? Self.loadModel(configuration.model, computeUnits: .cpuOnly)
+                    }
+                    if let cpuModel {
+                        usable = try predict(cpuModel, input: input, conditioning: conditioning,
+                                             tile: tile, inputPointer: inputPointer, into: &tilePlane)
+                    }
                 }
-                let outputPointer = outputArray.dataPointer.bindMemory(to: Float16.self,
-                                                                      capacity: 3 * tile * tile)
-                for index in 0..<(3 * tile * tile) {
-                    tilePlane[index] = Float(outputPointer[index])
+                if !usable {
+                    for index in 0..<(3 * tile * tile) {
+                        tilePlane[index] = Float(inputPointer[index])
+                    }
                 }
 
                 let validWidth = min(tile, width - left)
@@ -157,6 +165,61 @@ final class TiledDenoiser {
             }
         }
         return output
+    }
+
+    private static func sanitise(_ value: Float16) -> Float16 {
+        guard value.isFinite else { return 0 }
+        return min(max(value, 0), 1)
+    }
+
+    /// Runs one tile. Returns false when the output is not trustworthy.
+    private func predict(_ model: MLModel,
+                         input: MLMultiArray,
+                         conditioning: MLMultiArray,
+                         tile: Int,
+                         inputPointer: UnsafeMutablePointer<Float16>,
+                         into plane: inout [Float]) throws -> Bool {
+        let provider = try MLDictionaryFeatureProvider(dictionary: [
+            "input": MLFeatureValue(multiArray: input),
+            "cond": MLFeatureValue(multiArray: conditioning),
+        ])
+        let result = try model.prediction(from: provider)
+        guard let array = result.featureValue(for: "output")?.multiArrayValue else {
+            throw DenoiseError.modelFailed("missing output tensor")
+        }
+        guard array.shape.count >= 3 else { return false }
+
+        // Honour the output strides: accelerators may pad rows or planes.
+        let rank = array.shape.count
+        let strides = array.strides.map { $0.intValue }
+        let channelStride = strides[rank - 3]
+        let rowStride = strides[rank - 2]
+        let columnStride = strides[rank - 1]
+
+        var totalDifference: Double = 0
+        var samples = 0
+        for channel in 0..<3 {
+            for row in 0..<tile {
+                for column in 0..<tile {
+                    let offset = channel * channelStride + row * rowStride + column * columnStride
+                    let value: Float
+                    switch array.dataType {
+                    case .float16: value = Float(array.dataPointer.bindMemory(to: Float16.self, capacity: offset + 1)[offset])
+                    case .float32: value = array.dataPointer.bindMemory(to: Float.self, capacity: offset + 1)[offset]
+                    default: value = Float(truncating: array[offset])
+                    }
+                    guard value.isFinite, value > -0.5, value < 1.5 else { return false }
+                    plane[channel * tile * tile + row * tile + column] = value
+                    if (row + column) % 7 == 0 {
+                        let reference = Float(inputPointer[channel * tile * tile + row * tile + column])
+                        totalDifference += Double(abs(value - reference))
+                        samples += 1
+                    }
+                }
+            }
+        }
+        // Denoising changes pixels slightly; a large mean change means garbage.
+        return samples == 0 || totalDifference / Double(samples) < 0.08
     }
 
     private static func raisedCosine(size: Int) -> [Float] {
