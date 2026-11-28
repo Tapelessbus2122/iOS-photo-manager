@@ -95,19 +95,24 @@ struct FilesView: View {
         .scrollContentBackground(.hidden)
         .background(Theme.background)
         .navigationTitle("Files")
-        .fullScreenCover(isPresented: $showExternalFolderPicker) {
-            ExternalFolderPicker(onPick: { url in
-                showExternalFolderPicker = false
-                Task { @MainActor in
-                    do {
-                        try externalFolders.add(url)
-                    } catch {
-                        externalFolderError = error.localizedDescription
-                    }
+        .fileImporter(
+            isPresented: $showExternalFolderPicker,
+            allowedContentTypes: [.folder],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                do {
+                    try externalFolders.add(url)
+                } catch {
+                    externalFolderError = error.localizedDescription
                 }
-            }, onCancel: {
-                showExternalFolderPicker = false
-            })
+            case .failure(let error):
+                if (error as? CocoaError)?.code != .userCancelled {
+                    externalFolderError = error.localizedDescription
+                }
+            }
         }
         .alert("External storage unavailable",
                isPresented: Binding(get: { externalFolderError != nil },
