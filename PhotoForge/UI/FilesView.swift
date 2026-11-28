@@ -65,7 +65,7 @@ struct FilesView: View {
                         }
                         .foregroundStyle(Theme.accent)
                     } else {
-                        Label("Add external drive folder", systemImage: "externaldrive")
+                        Label("Add external drive or folder", systemImage: "externaldrive")
                             .foregroundStyle(Theme.accent)
                     }
                 }
@@ -73,7 +73,7 @@ struct FilesView: View {
             } header: {
                 SectionLabel(text: "External storage")
             } footer: {
-                Text("Choose the connected SSD or a folder on it. PhotoForge indexes names only and reads file contents during transfers.")
+                Text("Select the connected SSD itself to index its root, or select a folder on it. PhotoForge indexes names only and reads file contents during transfers.")
                     .font(.system(size: 11, design: .rounded))
             }
 
@@ -112,32 +112,10 @@ struct FilesView: View {
                 BrowserView(location: .external(folderToBrowse), path: "/")
             }
         }
-        .fileImporter(
-            isPresented: $showExternalFolderPicker,
-            allowedContentTypes: [.folder],
-            allowsMultipleSelection: false
-        ) { result in
-            switch result {
-            case .success(let urls):
-                guard let url = urls.first else {
-                    externalFolderError = "Files did not return a folder. Choose the SSD or a folder on it, then tap Open."
-                    return
-                }
-                isIndexingExternalDrive = true
-                Task { @MainActor in
-                    do {
-                        folderToBrowse = try await externalFolders.add(url)
-                        showIndexedFolder = true
-                    } catch {
-                        externalFolderError = error.localizedDescription
-                    }
-                    isIndexingExternalDrive = false
-                }
-            case .failure(let error):
-                if (error as? CocoaError)?.code != .userCancelled {
-                    externalFolderError = error.localizedDescription
-                }
-            }
+        .fullScreenCover(isPresented: $showExternalFolderPicker) {
+            ExternalFolderPicker(onPick: handleExternalFolderSelection,
+                                 onCancel: { showExternalFolderPicker = false })
+                .ignoresSafeArea()
         }
         .alert("External storage unavailable",
                isPresented: Binding(get: { externalFolderError != nil },
@@ -145,6 +123,25 @@ struct FilesView: View {
             Button("OK", role: .cancel) { externalFolderError = nil }
         } message: {
             Text(externalFolderError ?? "")
+        }
+    }
+
+    private func handleExternalFolderSelection(_ urls: [URL]) {
+        showExternalFolderPicker = false
+        guard urls.count == 1, let url = urls.first else {
+            externalFolderError = "Select only the SSD volume or one folder."
+            return
+        }
+
+        isIndexingExternalDrive = true
+        Task { @MainActor in
+            do {
+                folderToBrowse = try await externalFolders.add(url)
+                showIndexedFolder = true
+            } catch {
+                externalFolderError = error.localizedDescription
+            }
+            isIndexingExternalDrive = false
         }
     }
 }
