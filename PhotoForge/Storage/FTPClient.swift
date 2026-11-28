@@ -9,6 +9,7 @@ final class FTPClient {
     private let port: UInt16
     private let username: String
     private let password: String
+    private let operationLock = FTPAsyncLock()
     private var control: FTPSocket?
     private var serverHost: String
 
@@ -21,6 +22,12 @@ final class FTPClient {
     }
 
     func connect() async throws {
+        try await withExclusiveAccess {
+            try await connectUnlocked()
+        }
+    }
+
+    private func connectUnlocked() async throws {
         guard control == nil else { return }
         let socket = FTPSocket(host: host, port: port)
         try await socket.start()
@@ -34,11 +41,25 @@ final class FTPClient {
     }
 
     func disconnect() async {
-        if let control {
-            _ = try? await command("QUIT", expecting: 200...299)
+        try? await withExclusiveAccess {
+            if control != nil {
+                _ = try? await command("QUIT", expecting: 200...299)
+            }
+            control?.close()
+            control = nil
         }
-        control?.close()
-        control = nil
+    }
+
+    private func withExclusiveAccess<T>(_ operation: () async throws -> T) async throws -> T {
+        await operationLock.acquire()
+        do {
+            let result = try await operation()
+            await operationLock.release()
+            return result
+        } catch {
+            await operationLock.release()
+            throw error
+        }
     }
 
     // MARK: - Commands
@@ -78,7 +99,7 @@ final class FTPClient {
     // MARK: - Data connections
 
     private func enterPassive() async throws -> FTPSocket {
-        let reply = try await command("PASV")
+        let reply = try await command("PASV", expecting: 227...227)
         guard let numbers = Self.passiveNumbers(from: reply.1), numbers.count == 6 else {
             throw RemoteError.protocolError("Could not parse PASV reply: \(reply.1)")
         }
@@ -100,10 +121,12 @@ final class FTPClient {
     // MARK: - Directory listing
 
     func list(path: String) async throws -> [RemoteItem] {
-        do {
-            return try await listing(path: path, command: "MLSD")
-        } catch {
-            return try await listing(path: path, command: "LIST")
+        try await withExclusiveAccess {
+            do {
+                return try await listing(path: path, command: "MLSD")
+            } catch {
+                return try await listing(path: path, command: "LIST")
+            }
         }
     }
 
@@ -185,62 +208,101 @@ final class FTPClient {
     // MARK: - File transfer
 
     func size(path: String) async throws -> Int64? {
+        try await withExclusiveAccess {
+            try await sizeUnlocked(path: path)
+        }
+    }
+
+    private func sizeUnlocked(path: String) async throws -> Int64? {
         let reply = try await command("SIZE \(path)", expecting: 200...299)
         let digits = reply.1.split(separator: " ").compactMap { Int64($0) }
         return digits.first
     }
 
     func download(path: String, to destination: URL, progress: @escaping @Sendable (Double) -> Void) async throws {
-        let total: Int64? = (try? await size(path: path)).flatMap { $0 }
-        let data = try await enterPassive()
-        _ = try await command("RETR \(path)", expecting: 125...150)
+        try await withExclusiveAccess {
+            let total = (try? await sizeUnlocked(path: path)).flatMap { $0 }
+            let data = try await enterPassive()
+            _ = try await command("RETR \(path)", expecting: 125...150)
 
-        FileManager.default.createFile(atPath: destination.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: destination)
-        var received: Int64 = 0
-        while true {
-            guard let chunk = try await data.readChunk(), !chunk.isEmpty else { break }
-            try handle.write(contentsOf: chunk)
-            received += Int64(chunk.count)
-            if let total, total > 0 { progress(min(1, Double(received) / Double(total))) }
+            FileManager.default.createFile(atPath: destination.path, contents: nil)
+            let handle = try FileHandle(forWritingTo: destination)
+            var received: Int64 = 0
+            while true {
+                guard let chunk = try await data.readChunk(), !chunk.isEmpty else { break }
+                try handle.write(contentsOf: chunk)
+                received += Int64(chunk.count)
+                if let total, total > 0 { progress(min(1, Double(received) / Double(total))) }
+            }
+            try handle.close()
+            data.close()
+            _ = try await readReply()
+            progress(1)
         }
-        try handle.close()
-        data.close()
-        _ = try await readReply()
-        progress(1)
     }
 
     func upload(file: URL, to path: String, progress: @escaping @Sendable (Double) -> Void) async throws {
-        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
-        let total = (attributes[.size] as? NSNumber)?.doubleValue ?? 0
-        let data = try await enterPassive()
-        _ = try await command("STOR \(path)", expecting: 125...150)
-        let handle = try FileHandle(forReadingFrom: file)
-        var sent: Double = 0
-        while true {
-            let chunk = try handle.read(upToCount: 1 << 16) ?? Data()
-            if chunk.isEmpty { break }
-            try await data.send(chunk)
-            sent += Double(chunk.count)
-            if total > 0 { progress(min(1, sent / total)) }
+        try await withExclusiveAccess {
+            let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+            let total = (attributes[.size] as? NSNumber)?.doubleValue ?? 0
+            let data = try await enterPassive()
+            _ = try await command("STOR \(path)", expecting: 125...150)
+            let handle = try FileHandle(forReadingFrom: file)
+            var sent: Double = 0
+            while true {
+                let chunk = try handle.read(upToCount: 1 << 16) ?? Data()
+                if chunk.isEmpty { break }
+                try await data.send(chunk)
+                sent += Double(chunk.count)
+                if total > 0 { progress(min(1, sent / total)) }
+            }
+            try handle.close()
+            data.close()
+            _ = try await readReply()
+            progress(1)
         }
-        try handle.close()
-        data.close()
-        _ = try await readReply()
-        progress(1)
     }
 
     func createDirectory(path: String) async throws {
-        try await command("MKD \(path)", expecting: 200...299)
+        _ = try await withExclusiveAccess {
+            try await command("MKD \(path)", expecting: 200...299)
+        }
     }
 
     func remove(path: String, isDirectory: Bool) async throws {
-        try await command(isDirectory ? "RMD \(path)" : "DELE \(path)", expecting: 200...299)
+        _ = try await withExclusiveAccess {
+            try await command(isDirectory ? "RMD \(path)" : "DELE \(path)", expecting: 200...299)
+        }
     }
 
     func rename(from: String, to: String) async throws {
-        try await command("RNFR \(from)", expecting: 300...399)
-        try await command("RNTO \(to)", expecting: 200...299)
+        try await withExclusiveAccess {
+            try await command("RNFR \(from)", expecting: 300...399)
+            try await command("RNTO \(to)", expecting: 200...299)
+        }
+    }
+}
+
+private actor FTPAsyncLock {
+    private var isLocked = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        guard isLocked else {
+            isLocked = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func release() {
+        if waiters.isEmpty {
+            isLocked = false
+        } else {
+            waiters.removeFirst().resume()
+        }
     }
 }
 
