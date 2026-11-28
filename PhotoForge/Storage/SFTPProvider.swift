@@ -79,25 +79,29 @@ final class SFTPProvider: RemoteProvider, @unchecked Sendable {
     func list(path: String) async throws -> [RemoteItem] {
         try await withSFTP { sftp in
             let listings = try await sftp.listDirectory(atPath: path)
-            return listings.flatMap(\.components).compactMap { entry in
-                let name = entry.filename
-                guard name != "." && name != ".." && !name.isEmpty else { return nil }
-                let mode = entry.attributes.permissions
-                let isDirectory = mode.map { ($0 & 0o170000) == 0o040000 }
-                    ?? entry.longname.hasPrefix("d")
-                let size = entry.attributes.size.map { Int64(clamping: $0) } ?? 0
-                return RemoteItem(
-                    name: name,
-                    path: RemotePath.join(path, name),
-                    isDirectory: isDirectory,
-                    size: isDirectory ? 0 : size,
-                    modified: entry.attributes.accessModificationTime?.modificationTime
-                )
-            }
-            .sorted { lhs, rhs in
-                if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
-                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-            }
+            return listings.flatMap(\.components)
+                .filter { entry in
+                    let name = entry.filename
+                    return name != "." && name != ".." && !name.isEmpty
+                }
+                .map { entry in
+                    let name = entry.filename
+                    let mode = entry.attributes.permissions
+                    let isDirectory = mode.map { ($0 & 0o170000) == 0o040000 }
+                        ?? entry.longname.hasPrefix("d")
+                    let size = entry.attributes.size.map { Int64(clamping: $0) } ?? 0
+                    return RemoteItem(
+                        name: name,
+                        path: RemotePath.join(path, name),
+                        isDirectory: isDirectory,
+                        size: isDirectory ? 0 : size,
+                        modified: entry.attributes.accessModificationTime?.modificationTime
+                    )
+                }
+                .sorted { lhs, rhs in
+                    if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
+                    return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+                }
         }
     }
 
