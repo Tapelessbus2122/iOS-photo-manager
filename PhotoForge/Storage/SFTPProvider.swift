@@ -86,9 +86,12 @@ final class SFTPProvider: RemoteProvider, @unchecked Sendable {
                 }
                 .map { entry in
                     let name = entry.filename
-                    let mode = entry.attributes.permissions
-                    let isDirectory = mode.map { ($0 & 0o170000) == 0o040000 }
-                        ?? entry.longname.hasPrefix("d")
+                    let isDirectory: Bool
+                    if let mode = entry.attributes.permissions {
+                        isDirectory = (mode & 0o170000) == 0o040000
+                    } else {
+                        isDirectory = entry.longname.hasPrefix("d")
+                    }
                     let size = entry.attributes.size.map { Int64(clamping: $0) } ?? 0
                     return RemoteItem(
                         name: name,
