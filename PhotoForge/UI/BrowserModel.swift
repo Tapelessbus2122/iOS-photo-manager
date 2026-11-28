@@ -36,7 +36,10 @@ final class BrowserModel: ObservableObject {
         defer { isLoading = false }
         do {
             switch location {
-            case .local, .external:
+            case .local:
+                items = try LocalStore.list(path: path, in: location)
+            case .external(let folder):
+                try await ExternalFolderStore.shared.ensureIndexed(folder)
                 items = try LocalStore.list(path: path, in: location)
             case .server:
                 guard let provider else { return }
@@ -50,6 +53,19 @@ final class BrowserModel: ObservableObject {
         }
     }
 
+    func refresh() async {
+        if case .external(let folder) = location {
+            do {
+                try await ExternalFolderStore.shared.reindex(folder)
+            } catch {
+                errorText = error.localizedDescription
+                items = []
+                return
+            }
+        }
+        await load()
+    }
+
     func createFolder(named name: String) async {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -61,7 +77,7 @@ final class BrowserModel: ObservableObject {
                 guard let provider else { return }
                 try await provider.createDirectory(path: RemotePath.join(path, trimmed))
             }
-            await load()
+            await refresh()
         } catch {
             errorText = error.localizedDescription
         }
@@ -79,10 +95,11 @@ final class BrowserModel: ObservableObject {
                 }
             } catch {
                 errorText = error.localizedDescription
+                await refresh()
                 return
             }
         }
-        await load()
+        await refresh()
     }
 
     func rename(_ item: RemoteItem, to newName: String) async {
@@ -96,7 +113,7 @@ final class BrowserModel: ObservableObject {
                 guard let provider else { return }
                 try await provider.rename(from: item.path, to: RemotePath.join(RemotePath.parent(of: item.path), trimmed))
             }
-            await load()
+            await refresh()
         } catch {
             errorText = error.localizedDescription
         }
@@ -112,7 +129,11 @@ final class BrowserModel: ObservableObject {
                 case .local, .external:
                     let targetDirectory = try LocalStore.scopedURL(path: path, in: location)
                     defer { targetDirectory.close() }
-                    let target = LocalStore.unique(targetDirectory.url.appendingPathComponent(url.lastPathComponent))
+                    let name = try LocalStore.uniqueName(url.lastPathComponent,
+                                                         in: path,
+                                                         location: location,
+                                                         directoryURL: targetDirectory.url)
+                    let target = targetDirectory.url.appendingPathComponent(name)
                     try FileManager.default.copyItem(at: url, to: target)
                 case .server:
                     guard let provider else { return }
@@ -127,6 +148,6 @@ final class BrowserModel: ObservableObject {
             }
         }
         statusText = nil
-        await load()
+        await refresh()
     }
 }

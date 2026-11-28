@@ -44,5 +44,12 @@ struct RootView: View {
                 .background(Theme.surface)
             }
         }
+        .alert("Drive index could not be updated",
+               isPresented: Binding(get: { transfers.indexError != nil },
+                                    set: { if !$0 { transfers.indexError = nil } })) {
+            Button("OK", role: .cancel) { transfers.indexError = nil }
+        } message: {
+            Text(transfers.indexError ?? "")
+        }
     }
 }

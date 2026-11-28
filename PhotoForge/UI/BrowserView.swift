@@ -72,8 +72,13 @@ struct BrowserView: View {
                 .foregroundStyle(Theme.textSecondary)
             }
         }
-        .refreshable { await model.load() }
+        .refreshable { await model.refresh() }
         .task { await model.load() }
+        .onChange(of: transfers.completionRevision) { _, _ in
+            if case .external = model.location {
+                Task { await model.load() }
+            }
+        }
         .navigationTitle(model.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { toolbarContent }
@@ -152,7 +157,7 @@ struct BrowserView: View {
                     if !editing { selection.removeAll() }
                 } label: { Label(editing ? "Done" : "Select", systemImage: "checkmark.circle") }
                 Button {
-                    Task { await model.load() }
+                    Task { await model.refresh() }
                 } label: { Label("Refresh", systemImage: "arrow.clockwise") }
             } label: {
                 Image(systemName: "ellipsis.circle")

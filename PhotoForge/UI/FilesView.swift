@@ -5,6 +5,9 @@ struct FilesView: View {
     @EnvironmentObject private var servers: ServerStore
     @EnvironmentObject private var externalFolders: ExternalFolderStore
     @State private var showExternalFolderPicker = false
+    @State private var isIndexingExternalDrive = false
+    @State private var folderToBrowse: ExternalFolder?
+    @State private var showIndexedFolder = false
     @State private var externalFolderError: String?
 
     var body: some View {
@@ -55,13 +58,22 @@ struct FilesView: View {
                 Button {
                     showExternalFolderPicker = true
                 } label: {
-                    Label("Add external drive folder", systemImage: "externaldrive")
+                    if isIndexingExternalDrive {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("Indexing external drive…")
+                        }
                         .foregroundStyle(Theme.accent)
+                    } else {
+                        Label("Add external drive folder", systemImage: "externaldrive")
+                            .foregroundStyle(Theme.accent)
+                    }
                 }
+                .disabled(isIndexingExternalDrive)
             } header: {
                 SectionLabel(text: "External storage")
             } footer: {
-                Text("Choose the connected SSD or a folder on it using Files. Removing it here only removes PhotoForge’s access.")
+                Text("Choose the connected SSD or a folder on it. PhotoForge indexes names only and reads file contents during transfers.")
                     .font(.system(size: 11, design: .rounded))
             }
 
@@ -95,6 +107,11 @@ struct FilesView: View {
         .scrollContentBackground(.hidden)
         .background(Theme.background)
         .navigationTitle("Files")
+        .navigationDestination(isPresented: $showIndexedFolder) {
+            if let folderToBrowse {
+                BrowserView(location: .external(folderToBrowse), path: "/")
+            }
+        }
         .fileImporter(
             isPresented: $showExternalFolderPicker,
             allowedContentTypes: [.folder],
@@ -106,10 +123,15 @@ struct FilesView: View {
                     externalFolderError = "Files did not return a folder. Choose the SSD or a folder on it, then tap Open."
                     return
                 }
-                do {
-                    try externalFolders.add(url)
-                } catch {
-                    externalFolderError = error.localizedDescription
+                isIndexingExternalDrive = true
+                Task { @MainActor in
+                    do {
+                        folderToBrowse = try await externalFolders.add(url)
+                        showIndexedFolder = true
+                    } catch {
+                        externalFolderError = error.localizedDescription
+                    }
+                    isIndexingExternalDrive = false
                 }
             case .failure(let error):
                 if (error as? CocoaError)?.code != .userCancelled {

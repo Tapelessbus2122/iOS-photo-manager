@@ -62,6 +62,9 @@ enum LocalStore {
 
     @MainActor
     static func list(path: String, in location: StorageLocation = .local) throws -> [RemoteItem] {
+        if case .external(let folder) = location {
+            return try ExternalFolderStore.shared.items(for: folder, at: path)
+        }
         let scoped = try scopedURL(path: path, in: location)
         defer { scoped.close() }
         let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
@@ -88,7 +91,8 @@ enum LocalStore {
         try validateComponent(name)
         let parent = try scopedURL(path: path, in: location)
         defer { parent.close() }
-        let target = unique(parent.url.appendingPathComponent(name, isDirectory: true))
+        let targetName = try uniqueName(name, in: path, location: location, directoryURL: parent.url)
+        let target = parent.url.appendingPathComponent(targetName, isDirectory: true)
         try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
         return itemPath(target, parent: path, in: location)
     }
@@ -110,7 +114,11 @@ enum LocalStore {
         defer { sourceFile.close() }
         let destinationFolder = try scopedURL(path: toDirectory, in: destination)
         defer { destinationFolder.close() }
-        let target = unique(destinationFolder.url.appendingPathComponent(sourceFile.url.lastPathComponent))
+        let targetName = try uniqueName(sourceFile.url.lastPathComponent,
+                                        in: toDirectory,
+                                        location: destination,
+                                        directoryURL: destinationFolder.url)
+        let target = destinationFolder.url.appendingPathComponent(targetName)
 
         if move && source.id == destination.id {
             try FileManager.default.moveItem(at: sourceFile.url, to: target)
@@ -138,20 +146,33 @@ enum LocalStore {
         defer { source.close() }
         let parent = try scopedURL(path: parentPath, in: location)
         defer { parent.close() }
-        let target = unique(parent.url.appendingPathComponent(name))
+        let targetName = try uniqueName(name, in: parentPath, location: location, directoryURL: parent.url)
+        let target = parent.url.appendingPathComponent(targetName)
         try FileManager.default.moveItem(at: source.url, to: target)
     }
 
     @MainActor
     static func uniqueTarget(name: String, in directory: String, location: StorageLocation) throws -> ScopedFileURL {
         let folder = try scopedURL(path: directory, in: location)
-        let target = unique(folder.url.appendingPathComponent(name))
+        let targetName = try uniqueName(name, in: directory, location: location, directoryURL: folder.url)
+        let target = folder.url.appendingPathComponent(targetName)
         folder.close()
-        guard case .external(let externalFolder) = location else {
-            return ScopedFileURL(url: target)
+        if case .external(let externalFolder) = location {
+            let targetPath = RemotePath.join(directory, targetName)
+            return try ExternalFolderStore.shared.access(externalFolder, path: targetPath)
         }
-        let targetPath = RemotePath.join(directory, target.lastPathComponent)
-        return try ExternalFolderStore.shared.access(externalFolder, path: targetPath)
+        return ScopedFileURL(url: target)
+    }
+
+    @MainActor
+    static func uniqueName(_ name: String,
+                          in directory: String,
+                          location: StorageLocation,
+                          directoryURL: URL) throws -> String {
+        if case .external(let folder) = location {
+            return try ExternalFolderStore.shared.uniqueName(name, in: folder, directory: directory)
+        }
+        return unique(directoryURL.appendingPathComponent(name)).lastPathComponent
     }
 
     static func unique(_ url: URL) -> URL {
@@ -198,6 +219,8 @@ final class TransferManager: ObservableObject {
 
     @Published private(set) var jobs: [Job] = []
     @Published private(set) var isBusy = false
+    @Published private(set) var completionRevision = 0
+    @Published var indexError: String?
 
     var activeText: String? {
         jobs.first(where: { $0.status == .running })?.title
@@ -230,6 +253,24 @@ final class TransferManager: ObservableObject {
                 update(id) { $0.status = .failed; $0.message = error.localizedDescription }
             }
         }
+
+        var foldersToReindex: [UUID: ExternalFolder] = [:]
+        if case .external(let folder) = destination {
+            foldersToReindex[folder.id] = folder
+        }
+        if move, case .external(let folder) = source {
+            foldersToReindex[folder.id] = folder
+        }
+        var indexErrors: [String] = []
+        for folder in foldersToReindex.values {
+            do {
+                try await ExternalFolderStore.shared.reindex(folder)
+            } catch {
+                indexErrors.append("\(folder.name): \(error.localizedDescription)")
+            }
+        }
+        indexError = indexErrors.isEmpty ? nil : indexErrors.joined(separator: "\n")
+        completionRevision += 1
     }
 
     private func copy(item: RemoteItem, source: StorageLocation, destination: StorageLocation,
