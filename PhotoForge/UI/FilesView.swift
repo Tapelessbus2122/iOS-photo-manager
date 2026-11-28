@@ -73,7 +73,7 @@ struct FilesView: View {
             } header: {
                 SectionLabel(text: "External storage")
             } footer: {
-                Text("Select the connected SSD itself to index its root, or select a folder on it. PhotoForge indexes names only and reads file contents during transfers.")
+                Text("In Files, select the SSD or folder itself and tap Done to index it. Don’t tap Open to enter it. PhotoForge indexes names only and reads file contents during transfers.")
                     .font(.system(size: 11, design: .rounded))
             }
 
