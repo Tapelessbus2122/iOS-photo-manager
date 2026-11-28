@@ -99,7 +99,13 @@ final class FTPClient {
     // MARK: - Data connections
 
     private func enterPassive() async throws -> FTPSocket {
-        let reply = try await command("PASV", expecting: 227...227)
+        var reply = try await command("PASV", expecting: 226...227)
+        if reply.0 == 226 {
+            reply = try await readReply()
+        }
+        guard reply.0 == 227 else {
+            throw RemoteError.protocolError("PASV failed (\(reply.0)): \(reply.1)")
+        }
         guard let numbers = Self.passiveNumbers(from: reply.1), numbers.count == 6 else {
             throw RemoteError.protocolError("Could not parse PASV reply: \(reply.1)")
         }
