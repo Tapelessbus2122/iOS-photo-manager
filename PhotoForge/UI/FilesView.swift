@@ -95,13 +95,15 @@ struct FilesView: View {
         .scrollContentBackground(.hidden)
         .background(Theme.background)
         .navigationTitle("Files")
-        .sheet(isPresented: $showExternalFolderPicker) {
+        .fullScreenCover(isPresented: $showExternalFolderPicker) {
             ExternalFolderPicker(onPick: { url in
                 showExternalFolderPicker = false
-                do {
-                    try externalFolders.add(url)
-                } catch {
-                    externalFolderError = error.localizedDescription
+                Task { @MainActor in
+                    do {
+                        try externalFolders.add(url)
+                    } catch {
+                        externalFolderError = error.localizedDescription
+                    }
                 }
             }, onCancel: {
                 showExternalFolderPicker = false
