@@ -151,7 +151,7 @@ struct DestinationPicker: View {
             case .local:
                 items = try LocalStore.list(path: path, in: location)
             case .external(let folder):
-                try await externalFolders.ensureIndexed(folder)
+                try await externalFolders.ensureIndexed(folder, at: path)
                 items = try LocalStore.list(path: path, in: location)
             case .server(let profile):
                 let provider = ServerStore.shared.provider(for: profile)

@@ -12,6 +12,11 @@ struct ExternalFolderEntry: Codable, Hashable, Identifiable, Sendable {
     var id: String { path }
 }
 
+private struct ExternalFolderIndex: Codable, Sendable {
+    let entries: [ExternalFolderEntry]
+    let indexedDirectories: Set<String>
+}
+
 struct ExternalFolder: Identifiable, Codable, Hashable {
     let id: UUID
     var name: String
@@ -30,6 +35,7 @@ final class ExternalFolderStore: ObservableObject {
 
     @Published private(set) var folders: [ExternalFolder] = []
     @Published private(set) var indexes: [UUID: [ExternalFolderEntry]] = [:]
+    private var indexedDirectories: [UUID: Set<String>] = [:]
 
     private let defaultsKey = "photoforge.externalFolders"
     private var indexDirectoryURL: URL {
@@ -52,57 +58,75 @@ final class ExternalFolderStore: ObservableObject {
         }
 
         let bookmarkData = try url.bookmarkData(options: [])
-        let entries = try await Task.detached(priority: .utility) {
-            try Self.scan(root: url)
-        }.value
         let folderName = url.lastPathComponent.isEmpty ? "External Drive" : url.lastPathComponent
         let folder = ExternalFolder(name: folderName, bookmarkData: bookmarkData)
-        try writeIndex(entries, for: folder.id)
 
         var updated = folders
         updated.append(folder)
-        do {
-            try persist(updated)
-        } catch {
-            try? FileManager.default.removeItem(at: indexURL(for: folder.id))
-            throw error
-        }
-        indexes[folder.id] = entries
+        try persist(updated)
         return folder
     }
 
     func remove(_ folder: ExternalFolder) throws {
         try persist(folders.filter { $0.id != folder.id })
         indexes.removeValue(forKey: folder.id)
+        indexedDirectories.removeValue(forKey: folder.id)
         let indexURL = indexURL(for: folder.id)
         if FileManager.default.fileExists(atPath: indexURL.path) {
             try FileManager.default.removeItem(at: indexURL)
         }
     }
 
-    func ensureIndexed(_ folder: ExternalFolder) async throws {
-        guard indexes[folder.id] == nil else { return }
-        let url = indexURL(for: folder.id)
-        if FileManager.default.fileExists(atPath: url.path),
-           let entries = try? await Task.detached(priority: .utility, operation: {
-               let data = try Data(contentsOf: url)
-               return try JSONDecoder().decode([ExternalFolderEntry].self, from: data)
-           }).value {
-            indexes[folder.id] = entries
-            return
-        }
-        try await reindex(folder)
+    func ensureIndexed(_ folder: ExternalFolder, at path: String = "/") async throws {
+        try await loadIndexIfNeeded(for: folder)
+        guard indexedDirectories[folder.id]?.contains(path) != true else { return }
+
+        let directory = try access(folder, path: path)
+        defer { directory.close() }
+        let directoryURL = directory.url
+        let entries = try await Task.detached(priority: .utility) {
+            try Self.scan(root: directoryURL, at: path)
+        }.value
+
+        try await replaceDirectoryContents(entries, at: path, for: folder)
     }
 
-    func reindex(_ folder: ExternalFolder) async throws {
-        let root = try access(folder, path: "/")
-        defer { root.close() }
-        let rootURL = root.url
-        let entries = try await Task.detached(priority: .utility) {
-            try Self.scan(root: rootURL)
+    private func loadIndexIfNeeded(for folder: ExternalFolder) async throws {
+        guard indexes[folder.id] == nil else { return }
+        let url = indexURL(for: folder.id)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            indexes[folder.id] = []
+            indexedDirectories[folder.id] = []
+            return
+        }
+
+        let savedIndex = try await Task.detached(priority: .utility) {
+            let data = try Data(contentsOf: url)
+            if let index = try? JSONDecoder().decode(ExternalFolderIndex.self, from: data) {
+                return index
+            }
+            let legacyEntries = try JSONDecoder().decode([ExternalFolderEntry].self, from: data)
+            let scannedDirectories = Set(legacyEntries.lazy
+                .filter(\.isDirectory)
+                .map(\.path))
+                .union(["/"])
+            return ExternalFolderIndex(entries: legacyEntries,
+                                       indexedDirectories: scannedDirectories)
         }.value
-        try writeIndex(entries, for: folder.id)
-        indexes[folder.id] = entries
+        indexes[folder.id] = savedIndex.entries
+        indexedDirectories[folder.id] = savedIndex.indexedDirectories
+    }
+
+    func reindex(_ folder: ExternalFolder, at path: String) async throws {
+        try await loadIndexIfNeeded(for: folder)
+        let directory = try access(folder, path: path)
+        defer { directory.close() }
+        let directoryURL = directory.url
+        let entries = try await Task.detached(priority: .utility) {
+            try Self.scan(root: directoryURL, at: path)
+        }.value
+
+        try await replaceDirectoryContents(entries, at: path, for: folder)
     }
 
     func items(for folder: ExternalFolder, at path: String) throws -> [RemoteItem] {
@@ -188,14 +212,49 @@ final class ExternalFolderStore: ObservableObject {
         indexDirectoryURL.appendingPathComponent("\(id.uuidString).json")
     }
 
-    private func writeIndex(_ entries: [ExternalFolderEntry], for id: UUID) throws {
-        try FileManager.default.createDirectory(at: indexDirectoryURL,
-                                                withIntermediateDirectories: true)
-        let data = try JSONEncoder().encode(entries)
-        try data.write(to: indexURL(for: id), options: .atomic)
+    private func writeIndex(_ entries: [ExternalFolderEntry],
+                            indexedDirectories: Set<String>,
+                            for id: UUID) async throws {
+        let indexURL = indexURL(for: id)
+        let directoryURL = indexDirectoryURL
+        let index = ExternalFolderIndex(entries: entries, indexedDirectories: indexedDirectories)
+        try await Task.detached(priority: .utility) {
+            try FileManager.default.createDirectory(at: directoryURL,
+                                                    withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(index)
+            try data.write(to: indexURL, options: .atomic)
+        }.value
     }
 
-    nonisolated private static func scan(root: URL) throws -> [ExternalFolderEntry] {
+    private func replaceDirectoryContents(_ children: [ExternalFolderEntry],
+                                          at path: String,
+                                          for folder: ExternalFolder) async throws {
+        let currentEntries = indexes[folder.id] ?? []
+        let oldChildren = currentEntries.filter { RemotePath.parent(of: $0.path) == path }
+        let invalidatedSubtrees = oldChildren.filter(\.isDirectory).map(\.path)
+
+        var updatedEntries = currentEntries.filter { entry in
+            RemotePath.parent(of: entry.path) != path
+                && !invalidatedSubtrees.contains(where: { Self.isSameOrDescendant(entry.path, of: $0) })
+        }
+        updatedEntries.append(contentsOf: children)
+
+        let currentDirectories = indexedDirectories[folder.id] ?? []
+        var updatedDirectories = Set(currentDirectories.filter { directory in
+            !invalidatedSubtrees.contains(where: { Self.isSameOrDescendant(directory, of: $0) })
+        })
+        updatedDirectories.insert(path)
+
+        try await writeIndex(updatedEntries, indexedDirectories: updatedDirectories, for: folder.id)
+        indexes[folder.id] = updatedEntries
+        indexedDirectories[folder.id] = updatedDirectories
+    }
+
+    private nonisolated static func isSameOrDescendant(_ path: String, of ancestor: String) -> Bool {
+        path == ancestor || path.hasPrefix(ancestor == "/" ? "/" : ancestor + "/")
+    }
+
+    nonisolated private static func scan(root: URL, at rootPath: String) throws -> [ExternalFolderEntry] {
         let keys: Set<URLResourceKey> = [
             .isDirectoryKey,
             .isSymbolicLinkKey,
@@ -230,13 +289,10 @@ final class ExternalFolderStore: ObservableObject {
                     size: Int64(values?.fileSize ?? 0),
                     modified: values?.contentModificationDate
                 ))
-                if isDirectory {
-                    try visit(child, at: childPath)
-                }
             }
         }
 
-        try visit(root, at: "/")
+        try visit(root, at: rootPath)
         return entries.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
     }
 }

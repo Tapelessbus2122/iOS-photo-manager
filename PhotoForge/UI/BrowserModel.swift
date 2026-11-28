@@ -39,7 +39,7 @@ final class BrowserModel: ObservableObject {
             case .local:
                 items = try LocalStore.list(path: path, in: location)
             case .external(let folder):
-                try await ExternalFolderStore.shared.ensureIndexed(folder)
+                try await ExternalFolderStore.shared.ensureIndexed(folder, at: path)
                 items = try LocalStore.list(path: path, in: location)
             case .server:
                 guard let provider else { return }
@@ -56,7 +56,7 @@ final class BrowserModel: ObservableObject {
     func refresh() async {
         if case .external(let folder) = location {
             do {
-                try await ExternalFolderStore.shared.reindex(folder)
+                try await ExternalFolderStore.shared.reindex(folder, at: path)
             } catch {
                 errorText = error.localizedDescription
                 items = []

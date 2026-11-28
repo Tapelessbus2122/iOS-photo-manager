@@ -61,7 +61,7 @@ struct FilesView: View {
                     if isIndexingExternalDrive {
                         HStack(spacing: 8) {
                             ProgressView()
-                            Text("Indexing external drive…")
+                            Text("Connecting external drive…")
                         }
                         .foregroundStyle(Theme.accent)
                     } else {

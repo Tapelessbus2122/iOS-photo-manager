@@ -254,19 +254,32 @@ final class TransferManager: ObservableObject {
             }
         }
 
-        var foldersToReindex: [UUID: ExternalFolder] = [:]
+        var foldersToReindex: [UUID: (folder: ExternalFolder, paths: Set<String>)] = [:]
+        func addIndexPath(_ path: String, for folder: ExternalFolder) {
+            if var current = foldersToReindex[folder.id] {
+                current.paths.insert(path)
+                foldersToReindex[folder.id] = current
+            } else {
+                foldersToReindex[folder.id] = (folder, [path])
+            }
+        }
+
         if case .external(let folder) = destination {
-            foldersToReindex[folder.id] = folder
+            addIndexPath(destinationPath, for: folder)
         }
         if move, case .external(let folder) = source {
-            foldersToReindex[folder.id] = folder
+            for (item, _) in entries {
+                addIndexPath(RemotePath.parent(of: item.path), for: folder)
+            }
         }
         var indexErrors: [String] = []
-        for folder in foldersToReindex.values {
-            do {
-                try await ExternalFolderStore.shared.reindex(folder)
-            } catch {
-                indexErrors.append("\(folder.name): \(error.localizedDescription)")
+        for target in foldersToReindex.values {
+            for path in target.paths.sorted() {
+                do {
+                    try await ExternalFolderStore.shared.reindex(target.folder, at: path)
+                } catch {
+                    indexErrors.append("\(target.folder.name) \(path): \(error.localizedDescription)")
+                }
             }
         }
         indexError = indexErrors.isEmpty ? nil : indexErrors.joined(separator: "\n")
