@@ -2,11 +2,13 @@ import Foundation
 
 enum StorageLocation: Hashable, Identifiable {
     case local
+    case external(ExternalFolder)
     case server(ServerProfile)
 
     var id: String {
         switch self {
         case .local: return "local"
+        case .external(let folder): return folder.id.uuidString
         case .server(let profile): return profile.id.uuidString
         }
     }
@@ -14,6 +16,7 @@ enum StorageLocation: Hashable, Identifiable {
     var title: String {
         switch self {
         case .local: return "On My iPhone"
+        case .external(let folder): return folder.name
         case .server(let profile): return profile.displayName
         }
     }
@@ -21,6 +24,7 @@ enum StorageLocation: Hashable, Identifiable {
     var symbol: String {
         switch self {
         case .local: return "iphone"
+        case .external: return "externaldrive"
         case .server(let profile): return profile.kind.symbol
         }
     }
@@ -44,17 +48,31 @@ enum LocalStore {
         try? FileManager.default.createDirectory(at: exports, withIntermediateDirectories: true)
     }
 
-    static func list(path: String) throws -> [RemoteItem] {
-        let url = path == "/" ? root : URL(fileURLWithPath: path)
+    @MainActor
+    static func scopedURL(path: String, in location: StorageLocation) throws -> ScopedFileURL {
+        switch location {
+        case .local:
+            return ScopedFileURL(url: path == "/" ? root : URL(fileURLWithPath: path))
+        case .external(let folder):
+            return try ExternalFolderStore.shared.access(folder, path: path)
+        case .server:
+            throw RemoteError.unsupported("Local file access is unavailable for network servers")
+        }
+    }
+
+    @MainActor
+    static func list(path: String, in location: StorageLocation = .local) throws -> [RemoteItem] {
+        let scoped = try scopedURL(path: path, in: location)
+        defer { scoped.close() }
         let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
-        let contents = try FileManager.default.contentsOfDirectory(at: url,
+        let contents = try FileManager.default.contentsOfDirectory(at: scoped.url,
                                                                    includingPropertiesForKeys: keys,
                                                                    options: [.skipsHiddenFiles])
         return contents.compactMap { item in
             let values = try? item.resourceValues(forKeys: Set(keys))
             let isDirectory = values?.isDirectory ?? false
             return RemoteItem(name: item.lastPathComponent,
-                              path: item.path,
+                              path: itemPath(item, parent: path, in: location),
                               isDirectory: isDirectory,
                               size: Int64(values?.fileSize ?? 0),
                               modified: values?.contentModificationDate)
@@ -65,27 +83,75 @@ enum LocalStore {
         }
     }
 
-    static func createDirectory(path: String, name: String) throws -> String {
-        let parent = path == "/" ? root : URL(fileURLWithPath: path)
-        let target = unique(parent.appendingPathComponent(name, isDirectory: true))
+    @MainActor
+    static func createDirectory(path: String, name: String, in location: StorageLocation = .local) throws -> String {
+        try validateComponent(name)
+        let parent = try scopedURL(path: path, in: location)
+        defer { parent.close() }
+        let target = unique(parent.url.appendingPathComponent(name, isDirectory: true))
         try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
-        return target.path
+        return itemPath(target, parent: path, in: location)
     }
 
-    static func delete(_ path: String) throws {
-        try FileManager.default.removeItem(atPath: path)
+    @MainActor
+    static func delete(_ path: String, in location: StorageLocation = .local) throws {
+        let item = try scopedURL(path: path, in: location)
+        defer { item.close() }
+        try FileManager.default.removeItem(at: item.url)
     }
 
-    static func move(from: String, toDirectory: String) throws -> String {
-        let destination = unique(URL(fileURLWithPath: toDirectory).appendingPathComponent(URL(fileURLWithPath: from).lastPathComponent))
-        try FileManager.default.moveItem(atPath: from, toPath: destination.path)
-        return destination.path
+    @MainActor
+    static func transfer(from path: String,
+                         source: StorageLocation,
+                         toDirectory: String,
+                         destination: StorageLocation,
+                         move: Bool) throws {
+        let sourceFile = try scopedURL(path: path, in: source)
+        defer { sourceFile.close() }
+        let destinationFolder = try scopedURL(path: toDirectory, in: destination)
+        defer { destinationFolder.close() }
+        let target = unique(destinationFolder.url.appendingPathComponent(sourceFile.url.lastPathComponent))
+
+        if move && source.id == destination.id {
+            try FileManager.default.moveItem(at: sourceFile.url, to: target)
+        } else {
+            try FileManager.default.copyItem(at: sourceFile.url, to: target)
+            if move {
+                try FileManager.default.removeItem(at: sourceFile.url)
+            }
+        }
     }
 
-    static func copy(from: String, toDirectory: String) throws -> String {
-        let destination = unique(URL(fileURLWithPath: toDirectory).appendingPathComponent(URL(fileURLWithPath: from).lastPathComponent))
-        try FileManager.default.copyItem(atPath: from, toPath: destination.path)
-        return destination.path
+    @MainActor
+    static func rename(path: String, to name: String, in location: StorageLocation) throws {
+        try validateComponent(name)
+        let parentPath: String
+        switch location {
+        case .local:
+            parentPath = URL(fileURLWithPath: path).deletingLastPathComponent().path
+        case .external:
+            parentPath = RemotePath.parent(of: path)
+        case .server:
+            throw RemoteError.unsupported("Local file access is unavailable for network servers")
+        }
+        let source = try scopedURL(path: path, in: location)
+        defer { source.close() }
+        let parent = try scopedURL(path: parentPath, in: location)
+        defer { parent.close() }
+        let target = unique(parent.url.appendingPathComponent(name))
+        try FileManager.default.moveItem(at: source.url, to: target)
+    }
+
+    @MainActor
+    static func uniqueTarget(name: String, in directory: String, location: StorageLocation) throws -> ScopedFileURL {
+        let folder = try scopedURL(path: directory, in: location)
+        let target = unique(folder.url.appendingPathComponent(name))
+        folder.close()
+        guard case .external(let externalFolder) = location else {
+            return ScopedFileURL(url: target)
+        }
+        let targetPath = RemotePath.join(directory, target.lastPathComponent)
+        return try ExternalFolderStore.shared.access(externalFolder, path: targetPath)
     }
 
     static func unique(_ url: URL) -> URL {
@@ -101,8 +167,21 @@ enum LocalStore {
         }
     }
 
-    static func siblingPath(for path: String, in directory: String) -> String {
-        RemotePath.join(directory, URL(fileURLWithPath: path).lastPathComponent)
+    private static func itemPath(_ item: URL, parent: String, in location: StorageLocation) -> String {
+        switch location {
+        case .local:
+            return item.path
+        case .external:
+            return RemotePath.join(parent, item.lastPathComponent)
+        case .server:
+            return item.path
+        }
+    }
+
+    private static func validateComponent(_ name: String) throws {
+        guard !name.isEmpty, !name.contains("/"), !name.contains("\0"), name != ".", name != ".." else {
+            throw RemoteError.protocolError("Enter a valid file or folder name")
+        }
     }
 }
 
@@ -155,25 +234,34 @@ final class TransferManager: ObservableObject {
 
     private func copy(item: RemoteItem, source: StorageLocation, destination: StorageLocation,
                       destinationPath: String, move: Bool, jobID: UUID) async throws {
-        let destinationItemPath = uniqueRemotePath(name: item.name, in: destinationPath, location: destination)
-
         switch (source, destination) {
-        case (.local, .local):
-            _ = move ? try LocalStore.move(from: item.path, toDirectory: destinationPath)
-                     : try LocalStore.copy(from: item.path, toDirectory: destinationPath)
+        case (.local, .local),
+             (.local, .external(_)),
+             (.external(_), .local),
+             (.external(_), .external(_)):
+            try LocalStore.transfer(from: item.path,
+                                    source: source,
+                                    toDirectory: destinationPath,
+                                    destination: destination,
+                                    move: move)
 
-        case (.local, .server(let profile)):
+        case (.local, .server(let profile)),
+             (.external(_), .server(let profile)):
             guard !item.isDirectory else { throw RemoteError.unsupported("folder upload") }
-            try await provider(profile).upload(localURL: URL(fileURLWithPath: item.path),
-                                               to: destinationItemPath) { [weak self] value in
+            let sourceFile = try LocalStore.scopedURL(path: item.path, in: source)
+            defer { sourceFile.close() }
+            try await provider(profile).upload(localURL: sourceFile.url,
+                                               to: RemotePath.join(destinationPath, item.name)) { [weak self] value in
                 Task { @MainActor in self?.update(jobID) { $0.progress = value } }
             }
-            if move { try? LocalStore.delete(item.path) }
+            if move { try LocalStore.delete(item.path, in: source) }
 
-        case (.server(let profile), .local):
+        case (.server(let profile), .local),
+             (.server(let profile), .external(_)):
             guard !item.isDirectory else { throw RemoteError.unsupported("folder download") }
-            let target = LocalStore.unique(URL(fileURLWithPath: destinationPath).appendingPathComponent(item.name))
-            try await provider(profile).download(path: item.path, to: target) { [weak self] value in
+            let target = try LocalStore.uniqueTarget(name: item.name, in: destinationPath, location: destination)
+            defer { target.close() }
+            try await provider(profile).download(path: item.path, to: target.url) { [weak self] value in
                 Task { @MainActor in self?.update(jobID) { $0.progress = value } }
             }
             if move { try? await provider(profile).remove(path: item.path, isDirectory: false) }
@@ -181,6 +269,8 @@ final class TransferManager: ObservableObject {
         case (.server(let sourceProfile), .server(let destinationProfile)):
             guard !item.isDirectory else { throw RemoteError.unsupported("folder copy between servers") }
             let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(item.name)
+            defer { try? FileManager.default.removeItem(at: temporary) }
+            let destinationItemPath = RemotePath.join(destinationPath, item.name)
             try await provider(sourceProfile).download(path: item.path, to: temporary) { [weak self] value in
                 Task { @MainActor in self?.update(jobID) { $0.progress = value * 0.5 } }
             }
@@ -192,22 +282,11 @@ final class TransferManager: ObservableObject {
                 }
                 if move { try? await provider(sourceProfile).remove(path: item.path, isDirectory: false) }
             }
-            try? FileManager.default.removeItem(at: temporary)
         }
     }
 
     private func provider(_ profile: ServerProfile) -> RemoteProvider {
         ServerStore.shared.provider(for: profile)
-    }
-
-    private func uniqueRemotePath(name: String, in directory: String, location: StorageLocation) -> String {
-        switch location {
-        case .local:
-            let directoryURL = URL(fileURLWithPath: directory)
-            return LocalStore.unique(directoryURL.appendingPathComponent(name)).path
-        case .server:
-            return RemotePath.join(directory, name)
-        }
     }
 
     private func update(_ id: UUID, _ body: (inout Job) -> Void) {

@@ -37,6 +37,8 @@ struct DenoiseView: View {
     @State private var showImporter = false
     @State private var shareURL: URL?
     @State private var showShare = false
+    @State private var exportURL: URL?
+    @State private var showExporter = false
 
     var body: some View {
         ScrollView {
@@ -74,6 +76,14 @@ struct DenoiseView: View {
         .sheet(isPresented: $showShare) {
             if let shareURL {
                 ShareSheet(items: [shareURL])
+            }
+        }
+        .sheet(isPresented: $showExporter) {
+            if let exportURL {
+                DocumentExporter(documentURL: exportURL) {
+                    showExporter = false
+                    self.exportURL = nil
+                }
             }
         }
     }
@@ -205,7 +215,7 @@ struct DenoiseView: View {
                         Text("Nothing queued")
                             .font(.system(size: 14, weight: .semibold, design: .rounded))
                             .foregroundStyle(Theme.textPrimary)
-                        Text("Add RAW files, choose a model, then start the batch. Exports land in Files → Exports.")
+                        Text("Add RAW files, choose a model, then start the batch. Exports land in Files → Exports; use Save to Files to copy a DNG to an external SSD.")
                             .font(.system(size: 12, design: .rounded))
                             .foregroundStyle(Theme.textSecondary)
                     }
@@ -218,6 +228,10 @@ struct DenoiseView: View {
                            shareURL = job.outputURL
                            showShare = true
                        },
+                       onExportToFiles: {
+                           exportURL = job.outputURL
+                           showExporter = true
+                       },
                        onRemove: { queue.remove(job) })
             }
         }
@@ -227,6 +241,7 @@ struct DenoiseView: View {
 private struct JobRow: View {
     let job: DenoiseJob
     let onShare: () -> Void
+    let onExportToFiles: () -> Void
     let onRemove: () -> Void
 
     @EnvironmentObject private var queue: DenoiseQueue
@@ -283,6 +298,9 @@ private struct JobRow: View {
                         Button(action: onShare) {
                             Label("Share", systemImage: "square.and.arrow.up")
                         }
+                        Button(action: onExportToFiles) {
+                            Label("Save to Files", systemImage: "externaldrive")
+                        }
                         Spacer()
                     }
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
@@ -300,6 +318,7 @@ private struct JobRow: View {
             if job.status == .finished {
                 Button("Save to Photos") { queue.exportToPhotoLibrary(job) }
                 Button("Share") { onShare() }
+                Button("Save to Files") { onExportToFiles() }
             }
             Button("Remove", role: .destructive) { onRemove() }
         }

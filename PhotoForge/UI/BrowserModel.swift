@@ -15,7 +15,7 @@ final class BrowserModel: ObservableObject {
             self.path = path
         } else {
             switch location {
-            case .local: self.path = "/"
+            case .local, .external: self.path = "/"
             case .server(let profile): self.path = profile.basePath.isEmpty ? "/" : profile.basePath
             }
         }
@@ -36,8 +36,8 @@ final class BrowserModel: ObservableObject {
         defer { isLoading = false }
         do {
             switch location {
-            case .local:
-                items = try LocalStore.list(path: path)
+            case .local, .external:
+                items = try LocalStore.list(path: path, in: location)
             case .server:
                 guard let provider else { return }
                 try await provider.connect()
@@ -55,8 +55,8 @@ final class BrowserModel: ObservableObject {
         guard !trimmed.isEmpty else { return }
         do {
             switch location {
-            case .local:
-                _ = try LocalStore.createDirectory(path: path, name: trimmed)
+            case .local, .external:
+                _ = try LocalStore.createDirectory(path: path, name: trimmed, in: location)
             case .server:
                 guard let provider else { return }
                 try await provider.createDirectory(path: RemotePath.join(path, trimmed))
@@ -71,8 +71,8 @@ final class BrowserModel: ObservableObject {
         for item in targets {
             do {
                 switch location {
-                case .local:
-                    try LocalStore.delete(item.path)
+                case .local, .external:
+                    try LocalStore.delete(item.path, in: location)
                 case .server:
                     guard let provider else { return }
                     try await provider.remove(path: item.path, isDirectory: item.isDirectory)
@@ -90,10 +90,8 @@ final class BrowserModel: ObservableObject {
         guard !trimmed.isEmpty, trimmed != item.name else { return }
         do {
             switch location {
-            case .local:
-                let parent = URL(fileURLWithPath: item.path).deletingLastPathComponent()
-                let destination = LocalStore.unique(parent.appendingPathComponent(trimmed))
-                try FileManager.default.moveItem(atPath: item.path, toPath: destination.path)
+            case .local, .external:
+                try LocalStore.rename(path: item.path, to: trimmed, in: location)
             case .server:
                 guard let provider else { return }
                 try await provider.rename(from: item.path, to: RemotePath.join(RemotePath.parent(of: item.path), trimmed))
@@ -104,16 +102,17 @@ final class BrowserModel: ObservableObject {
         }
     }
 
-    /// Copies picked files into the current folder (local) or uploads them.
+    /// Copies picked files into local or external storage, or uploads them to a server.
     func importFiles(_ urls: [URL]) async {
         for url in urls {
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             do {
                 switch location {
-                case .local:
-                    let target = LocalStore.unique(URL(fileURLWithPath: path == "/" ? LocalStore.root.path : path)
-                        .appendingPathComponent(url.lastPathComponent))
+                case .local, .external:
+                    let targetDirectory = try LocalStore.scopedURL(path: path, in: location)
+                    defer { targetDirectory.close() }
+                    let target = LocalStore.unique(targetDirectory.url.appendingPathComponent(url.lastPathComponent))
                     try FileManager.default.copyItem(at: url, to: target)
                 case .server:
                     guard let provider else { return }

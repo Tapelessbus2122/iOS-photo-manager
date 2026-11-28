@@ -3,6 +3,9 @@ import UniformTypeIdentifiers
 
 struct FilesView: View {
     @EnvironmentObject private var servers: ServerStore
+    @EnvironmentObject private var externalFolders: ExternalFolderStore
+    @State private var showExternalFolderPicker = false
+    @State private var externalFolderError: String?
 
     var body: some View {
         List {
@@ -25,6 +28,41 @@ struct FilesView: View {
                 }
             } header: {
                 SectionLabel(text: "This device")
+            }
+
+            Section {
+                ForEach(externalFolders.folders) { folder in
+                    NavigationLink {
+                        BrowserView(location: .external(folder), path: "/")
+                    } label: {
+                        LocationRow(title: folder.name,
+                                    subtitle: "External storage folder",
+                                    symbol: "externaldrive",
+                                    tint: Theme.accent)
+                    }
+                    .swipeActions {
+                        Button(role: .destructive) {
+                            do {
+                                try externalFolders.remove(folder)
+                            } catch {
+                                externalFolderError = error.localizedDescription
+                            }
+                        } label: {
+                            Label("Remove", systemImage: "link.badge.minus")
+                        }
+                    }
+                }
+                Button {
+                    showExternalFolderPicker = true
+                } label: {
+                    Label("Add external drive folder", systemImage: "externaldrive")
+                        .foregroundStyle(Theme.accent)
+                }
+            } header: {
+                SectionLabel(text: "External storage")
+            } footer: {
+                Text("Choose a folder on a connected SSD using Files. Removing it here only removes PhotoForge’s access.")
+                    .font(.system(size: 11, design: .rounded))
             }
 
             Section {
@@ -57,6 +95,25 @@ struct FilesView: View {
         .scrollContentBackground(.hidden)
         .background(Theme.background)
         .navigationTitle("Files")
+        .sheet(isPresented: $showExternalFolderPicker) {
+            ExternalFolderPicker(onPick: { url in
+                showExternalFolderPicker = false
+                do {
+                    try externalFolders.add(url)
+                } catch {
+                    externalFolderError = error.localizedDescription
+                }
+            }, onCancel: {
+                showExternalFolderPicker = false
+            })
+        }
+        .alert("External storage unavailable",
+               isPresented: Binding(get: { externalFolderError != nil },
+                                    set: { if !$0 { externalFolderError = nil } })) {
+            Button("OK", role: .cancel) { externalFolderError = nil }
+        } message: {
+            Text(externalFolderError ?? "")
+        }
     }
 }
 
