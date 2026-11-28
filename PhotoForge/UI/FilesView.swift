@@ -61,7 +61,7 @@ struct FilesView: View {
             } header: {
                 SectionLabel(text: "External storage")
             } footer: {
-                Text("Choose a folder on a connected SSD using Files. Removing it here only removes PhotoForge’s access.")
+                Text("Choose the connected SSD or a folder on it using Files. Removing it here only removes PhotoForge’s access.")
                     .font(.system(size: 11, design: .rounded))
             }
 
@@ -102,7 +102,10 @@ struct FilesView: View {
         ) { result in
             switch result {
             case .success(let urls):
-                guard let url = urls.first else { return }
+                guard let url = urls.first else {
+                    externalFolderError = "Files did not return a folder. Choose the SSD or a folder on it, then tap Open."
+                    return
+                }
                 do {
                     try externalFolders.add(url)
                 } catch {

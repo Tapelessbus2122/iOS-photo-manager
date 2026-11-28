@@ -28,13 +28,11 @@ final class ExternalFolderStore: ObservableObject {
     }
 
     func add(_ url: URL) throws {
-        guard url.startAccessingSecurityScopedResource() else {
-            throw ExternalFolderError.accessDenied
-        }
-        defer { url.stopAccessingSecurityScopedResource() }
-
-        guard try url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
-            throw ExternalFolderError.notDirectory
+        let didStartAccessing = url.startAccessingSecurityScopedResource()
+        defer {
+            if didStartAccessing {
+                url.stopAccessingSecurityScopedResource()
+            }
         }
 
         let bookmarkData = try url.bookmarkData(options: [])
@@ -61,12 +59,10 @@ final class ExternalFolderStore: ObservableObject {
             relativeTo: nil,
             bookmarkDataIsStale: &isStale
         )
-        guard root.startAccessingSecurityScopedResource() else {
-            throw ExternalFolderError.accessDenied
-        }
+        let didStartAccessing = root.startAccessingSecurityScopedResource()
 
         let target = components.reduce(root) { $0.appendingPathComponent($1) }
-        let scopedURL = ScopedFileURL(url: target, scopeURL: root, alreadyAccessing: true)
+        let scopedURL = ScopedFileURL(url: target, scopeURL: root, alreadyAccessing: didStartAccessing)
         if isStale {
             do {
                 let refreshedData = try root.bookmarkData(options: [])
@@ -114,16 +110,10 @@ final class ScopedFileURL {
 }
 
 private enum ExternalFolderError: LocalizedError {
-    case accessDenied
-    case notDirectory
     case invalidPath
 
     var errorDescription: String? {
         switch self {
-        case .accessDenied:
-            return "PhotoForge could not access this folder. Re-add it from the Files picker."
-        case .notDirectory:
-            return "Choose a folder on the external drive."
         case .invalidPath:
             return "The selected path is invalid."
         }
