@@ -37,7 +37,7 @@ final class ExternalFolderStore: ObservableObject {
             throw ExternalFolderError.notDirectory
         }
 
-        let bookmarkData = try url.bookmarkData(options: [.withSecurityScope])
+        let bookmarkData = try url.bookmarkData(options: [])
         var updated = folders
         updated.append(ExternalFolder(name: url.lastPathComponent, bookmarkData: bookmarkData))
         try persist(updated)
@@ -57,7 +57,7 @@ final class ExternalFolderStore: ObservableObject {
         var isStale = false
         let root = try URL(
             resolvingBookmarkData: currentFolder.bookmarkData,
-            options: [.withSecurityScope],
+            options: [],
             relativeTo: nil,
             bookmarkDataIsStale: &isStale
         )
@@ -69,7 +69,7 @@ final class ExternalFolderStore: ObservableObject {
         let scopedURL = ScopedFileURL(url: target, scopeURL: root, alreadyAccessing: true)
         if isStale {
             do {
-                let refreshedData = try root.bookmarkData(options: [.withSecurityScope])
+                let refreshedData = try root.bookmarkData(options: [])
                 var updated = folders
                 if let index = updated.firstIndex(where: { $0.id == folder.id }) {
                     updated[index].bookmarkData = refreshedData
