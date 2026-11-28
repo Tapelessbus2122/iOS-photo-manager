@@ -39,7 +39,7 @@ struct ServersView: View {
                     }
                 }
             } footer: {
-                Text("Credentials are stored in the iOS keychain. FTP is unencrypted; use SMB or WebDAV over HTTPS when the server supports it.")
+                Text("Credentials are stored in the iOS keychain. FTP is unencrypted. SFTP encrypts transfers with SSH and asks you to verify the server's host key.")
                     .font(.system(size: 11, design: .rounded))
             }
         }
@@ -68,7 +68,7 @@ struct ServersView: View {
                 ContentUnavailableView {
                     Label("No servers", systemImage: "server.rack")
                 } description: {
-                    Text("Add an SMB share, an FTP server, or a WebDAV endpoint.")
+                    Text("Add an SMB share, an FTP or SFTP server, or a WebDAV endpoint.")
                 }
             }
         }
@@ -84,6 +84,7 @@ struct ServerEditor: View {
     @State private var testing = false
     @State private var testMessage: String?
     @State private var testSucceeded: Bool?
+    @State private var sftpHostKeyChallenge: SFTPHostKeyChallenge?
 
     init(profile: ServerProfile) {
         _profile = State(initialValue: profile)
@@ -149,6 +150,27 @@ struct ServerEditor: View {
                             .font(.system(size: 12, design: .rounded))
                             .foregroundStyle(testSucceeded == true ? Theme.success : Theme.danger)
                     }
+                    if let challenge = sftpHostKeyChallenge {
+                        Text("SSH fingerprint: \(challenge.fingerprint)")
+                            .font(.system(size: 12, design: .monospaced))
+                            .textSelection(.enabled)
+                        if let previousFingerprint = challenge.previousFingerprint {
+                            Text("Previously trusted fingerprint: \(previousFingerprint)")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(Theme.danger)
+                                .textSelection(.enabled)
+                        }
+                        Text(challenge.previousFingerprint == nil
+                             ? "Verify this fingerprint with your server administrator before trusting it."
+                             : "Verify the new fingerprint with your server administrator before replacing the trusted key.")
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                        Button(challenge.previousFingerprint == nil ? "Trust SSH host key" : "Trust changed SSH host key") {
+                            profile.sftpHostKey = challenge.openSSHKey
+                            sftpHostKeyChallenge = nil
+                            Task { await testConnection() }
+                        }
+                    }
                 }
             }
             .scrollContentBackground(.hidden)
@@ -172,6 +194,7 @@ struct ServerEditor: View {
 
     private func testConnection() async {
         testing = true
+        sftpHostKeyChallenge = nil
         defer { testing = false }
         let provider = RemoteProviderFactory.make(profile: profile, password: password)
         do {
@@ -179,6 +202,10 @@ struct ServerEditor: View {
             let items = try await provider.list(path: profile.basePath.isEmpty ? "/" : profile.basePath)
             testSucceeded = true
             testMessage = "Connected. \(items.count) item\(items.count == 1 ? "" : "s") found."
+        } catch let challenge as SFTPHostKeyChallenge {
+            testSucceeded = false
+            testMessage = challenge.errorDescription
+            sftpHostKeyChallenge = challenge
         } catch {
             testSucceeded = false
             testMessage = error.localizedDescription

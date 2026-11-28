@@ -1,6 +1,6 @@
 import Foundation
 
-struct RemoteItem: Identifiable, Hashable {
+struct RemoteItem: Identifiable, Hashable, Sendable {
     var id: String { path }
     let name: String
     let path: String
@@ -49,13 +49,15 @@ enum RemoteProviderFactory {
             return SMBProvider(profile: profile, password: password)
         case .ftp:
             return FTPProvider(profile: profile, password: password)
+        case .sftp:
+            return SFTPProvider(profile: profile, password: password)
         case .webdav:
             return WebDAVProvider(profile: profile, password: password)
         }
     }
 }
 
-/// Shared helpers for POSIX style paths used by FTP and WebDAV.
+/// Shared helpers for POSIX style paths used by FTP, SFTP and WebDAV.
 enum RemotePath {
     static func join(_ base: String, _ component: String) -> String {
         let trimmed = component.trimmingCharacters(in: CharacterSet(charactersIn: "/"))

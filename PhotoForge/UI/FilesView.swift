@@ -33,7 +33,7 @@ struct FilesView: View {
                         Text("No servers yet")
                             .font(.system(size: 14, weight: .semibold, design: .rounded))
                             .foregroundStyle(Theme.textPrimary)
-                        Text("Add an SMB, FTP or WebDAV server in the Servers tab to browse a NAS from here.")
+                        Text("Add an SMB, FTP, SFTP or WebDAV server in the Servers tab to browse a NAS from here.")
                             .font(.system(size: 12, design: .rounded))
                             .foregroundStyle(Theme.textSecondary)
                     }

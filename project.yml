@@ -10,6 +10,15 @@ packages:
   AMSMB2:
     url: https://github.com/amosavian/AMSMB2
     from: "3.0.0"
+  Citadel:
+    url: https://github.com/orlandos-nl/Citadel
+    from: "0.12.1"
+  swift-nio-ssh:
+    url: https://github.com/Wellz26/swift-nio-ssh.git
+    from: "0.3.4"
+  swift-nio:
+    url: https://github.com/apple/swift-nio.git
+    from: "2.81.0"
 
 settings:
   base:
@@ -32,12 +41,18 @@ targets:
         product: AMSMB2
         embed: true
         codeSign: false
+      - package: Citadel
+        product: Citadel
+      - package: swift-nio-ssh
+        product: NIOSSH
+      - package: swift-nio
+        product: NIO
     info:
       path: PhotoForge/Resources/Info.plist
       properties:
         CFBundleDisplayName: PhotoForge
-        CFBundleShortVersionString: "1.0.3"
-        CFBundleVersion: "4"
+        CFBundleShortVersionString: "1.0.4"
+        CFBundleVersion: "5"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -45,7 +60,7 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
-        NSLocalNetworkUsageDescription: PhotoForge connects to SMB, FTP and WebDAV servers on your local network to browse and transfer photos.
+        NSLocalNetworkUsageDescription: PhotoForge connects to SMB, FTP, SFTP and WebDAV servers on your local network to browse and transfer photos.
         NSPhotoLibraryAddUsageDescription: PhotoForge can save exported DNG files to your photo library.
         NSPhotoLibraryUsageDescription: PhotoForge can import RAW photos from your photo library.
         UIBackgroundModes:
@@ -56,8 +71,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tapelessbus.photoforge
-        MARKETING_VERSION: "1.0.3"
-        CURRENT_PROJECT_VERSION: "4"
+        MARKETING_VERSION: "1.0.4"
+        CURRENT_PROJECT_VERSION: "5"
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor

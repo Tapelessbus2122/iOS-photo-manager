@@ -4,6 +4,7 @@ import Security
 enum ServerKind: String, Codable, CaseIterable, Identifiable {
     case smb
     case ftp
+    case sftp
     case webdav
 
     var id: String { rawValue }
@@ -12,6 +13,7 @@ enum ServerKind: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .smb: return "SMB"
         case .ftp: return "FTP"
+        case .sftp: return "SFTP"
         case .webdav: return "WebDAV"
         }
     }
@@ -20,6 +22,7 @@ enum ServerKind: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .smb: return "externaldrive.connected.to.line.below"
         case .ftp: return "arrow.up.arrow.down.square"
+        case .sftp: return "lock.shield"
         case .webdav: return "globe"
         }
     }
@@ -28,6 +31,7 @@ enum ServerKind: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .smb: return 445
         case .ftp: return 21
+        case .sftp: return 22
         case .webdav: return 443
         }
     }
@@ -36,6 +40,7 @@ enum ServerKind: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .smb: return "/"
         case .ftp: return "/"
+        case .sftp: return "/"
         case .webdav: return "/"
         }
     }
@@ -51,6 +56,7 @@ struct ServerProfile: Identifiable, Codable, Hashable {
     var basePath: String = "/"
     var useTLS: Bool = true
     var smbDomain: String = ""
+    var sftpHostKey: String? = nil
 
     var subtitle: String {
         "\(kind.title) · \(host)\(port == kind.defaultPort ? "" : ":\(port)")"
