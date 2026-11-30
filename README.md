@@ -6,7 +6,7 @@ PhotoForge does three things:
 
 1. **RAW denoising with RawForge, exported as 16-bit linear DNG.** Batch import RAW files, pick one of the four TreeNet denoisers (`TreeNetDenoise`, `TreeNetDenoiseLight`, `TreeNetDenoiseSuperLight`, `TreeNetDenoiseHeavy`), and export uncompressed 16-bit LinearRaw DNG files.
 2. **Network storage.** Browse and transfer files over SMB (SMB2/3), FTP, SFTP and WebDAV, with credentials kept in the iOS keychain.
-3. **Fast file management.** Browse and transfer files between local storage, external SSD folders and network servers, with a destination picker and progress reporting.
+3. **Fast file management.** Browse, rename, copy, move and delete files in local storage and network servers, with a destination picker and progress reporting.
 
 The app is written in SwiftUI, has no analytics and does all inference on device.
 
@@ -18,7 +18,7 @@ PhotoForge/
   Core/Pipeline/        RAW decode, tiled Core ML inference, planar buffers
   Core/DNG/             16-bit LinearRaw DNG writer (TIFF container, pure Swift)
   Core/DenoiseQueue     Batch queue, progress, cancellation
-  Storage/              External folders, SMB, FTP, SFTP, WebDAV + transfer manager
+  Storage/              SMB, FTP, SFTP, WebDAV + transfer manager
   UI/                   Files browser, destination picker, denoise screen, servers
 scripts/convert_models.py   ONNX → Core ML at build time
 ```
@@ -54,5 +54,5 @@ The GitHub Actions workflow builds an unsigned IPA on every push to `main`, and 
 - **Unsigned IPA.** The release artifact is not code signed. Install it with AltStore, Sideloadly, or sign it with your own team in Xcode. A free Apple ID requires re-signing every seven days.
 - **Decoding.** Apple's RAW decoder is used instead of LibRaw, so tone controls are zeroed but the decoder still applies its own baseline exposure and demosaic. The denoiser itself runs the unmodified TreeNet weights in linear Rec.2020.
 - **FTP** is plain FTP (no FTPS). SFTP uses SSH with password authentication and requires explicit verification of the server host key on first connection.
-- **External SSDs** are selected through the iOS Files picker. Select the drive itself to browse its root, or select a folder inside it. PhotoForge indexes each directory when opened, without loading file contents. Transfers read or write file contents only when requested; refreshing a folder rebuilds that directory’s index.
+- **Diagnostic logs** can be exported from Files > Troubleshooting > Export App Logs. The log omits file names and folder paths.
 - **Network folders** are not mounted in the Files app; transfers happen inside PhotoForge. Background time is limited by iOS, so very large transfers should be kept in the foreground.

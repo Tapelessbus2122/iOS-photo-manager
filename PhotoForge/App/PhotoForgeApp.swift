@@ -6,6 +6,10 @@ struct PhotoForgeApp: App {
     @StateObject private var queue = DenoiseQueue()
     @StateObject private var transfers = TransferManager()
 
+    init() {
+        AppDiagnostics.record("app.started")
+    }
+
     var body: some Scene {
         WindowGroup {
             RootView()

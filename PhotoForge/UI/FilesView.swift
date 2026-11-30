@@ -3,6 +3,9 @@ import UniformTypeIdentifiers
 
 struct FilesView: View {
     @EnvironmentObject private var servers: ServerStore
+    @State private var showDiagnosticsShare = false
+    @State private var diagnosticsExportURL: URL?
+    @State private var errorMessage: String?
 
     var body: some View {
         List {
@@ -25,6 +28,27 @@ struct FilesView: View {
                 }
             } header: {
                 SectionLabel(text: "This device")
+            }
+
+            Section {
+                Button {
+                    AppDiagnostics.record("diagnostics.export_button_tapped")
+                    do {
+                        diagnosticsExportURL = try AppDiagnostics.exportFile()
+                        showDiagnosticsShare = true
+                        AppDiagnostics.record("diagnostics.export_ready")
+                    } catch {
+                        AppDiagnostics.recordError("diagnostics.export_failed", error: error)
+                        errorMessage = error.localizedDescription
+                    }
+                } label: {
+                    Label("Export App Logs", systemImage: "square.and.arrow.up")
+                        .foregroundStyle(Theme.accent)
+                }
+            } header: {
+                SectionLabel(text: "Troubleshooting")
+            } footer: {
+                Text("Exports diagnostic events for troubleshooting. File names and folder paths are not included.")
             }
 
             Section {
@@ -57,6 +81,18 @@ struct FilesView: View {
         .scrollContentBackground(.hidden)
         .background(Theme.background)
         .navigationTitle("Files")
+        .sheet(isPresented: $showDiagnosticsShare, onDismiss: { diagnosticsExportURL = nil }) {
+            if let diagnosticsExportURL {
+                ShareSheet(items: [diagnosticsExportURL])
+            }
+        }
+        .alert("Could not export logs",
+               isPresented: Binding(get: { errorMessage != nil },
+                                    set: { if !$0 { errorMessage = nil } })) {
+            Button("OK", role: .cancel) { errorMessage = nil }
+        } message: {
+            Text(errorMessage ?? "")
+        }
     }
 }
 

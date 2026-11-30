@@ -99,7 +99,8 @@ final class BrowserModel: ObservableObject {
                 try LocalStore.rename(path: item.path, to: trimmed, in: location)
             case .server:
                 guard let provider else { return }
-                try await provider.rename(from: item.path, to: RemotePath.join(RemotePath.parent(of: item.path), trimmed))
+                try await provider.rename(from: item.path,
+                                          to: RemotePath.join(RemotePath.parent(of: item.path), trimmed))
             }
             await refresh()
         } catch {
@@ -115,13 +116,10 @@ final class BrowserModel: ObservableObject {
             do {
                 switch location {
                 case .local:
-                    let targetDirectory = try LocalStore.scopedURL(path: path, in: location)
-                    defer { targetDirectory.close() }
+                    let targetDirectory = try LocalStore.localURL(path: path, in: location)
                     let name = try LocalStore.uniqueName(url.lastPathComponent,
-                                                         in: path,
-                                                         location: location,
-                                                         directoryURL: targetDirectory.url)
-                    let target = targetDirectory.url.appendingPathComponent(name)
+                                                         in: targetDirectory)
+                    let target = targetDirectory.appendingPathComponent(name)
                     try FileManager.default.copyItem(at: url, to: target)
                 case .server:
                     guard let provider else { return }
