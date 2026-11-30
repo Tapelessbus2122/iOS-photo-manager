@@ -15,6 +15,26 @@ struct ExternalFolderEntry: Codable, Hashable, Identifiable, Sendable {
 private struct ExternalFolderIndex: Codable, Sendable {
     let entries: [ExternalFolderEntry]
     let indexedDirectories: Set<String>
+    let version: Int
+
+    init(entries: [ExternalFolderEntry], indexedDirectories: Set<String>, version: Int = 2) {
+        self.entries = entries
+        self.indexedDirectories = indexedDirectories
+        self.version = version
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case entries
+        case indexedDirectories
+        case version
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        entries = try container.decode([ExternalFolderEntry].self, forKey: .entries)
+        indexedDirectories = try container.decode(Set<String>.self, forKey: .indexedDirectories)
+        version = try container.decodeIfPresent(Int.self, forKey: .version) ?? 1
+    }
 }
 
 struct ExternalFolder: Identifiable, Codable, Hashable {
@@ -103,15 +123,13 @@ final class ExternalFolderStore: ObservableObject {
         let savedIndex = try await Task.detached(priority: .utility) {
             let data = try Data(contentsOf: url)
             if let index = try? JSONDecoder().decode(ExternalFolderIndex.self, from: data) {
-                return index
+                return ExternalFolderIndex(entries: index.entries,
+                                           indexedDirectories: index.version >= 2
+                                               ? index.indexedDirectories
+                                               : [])
             }
             let legacyEntries = try JSONDecoder().decode([ExternalFolderEntry].self, from: data)
-            let scannedDirectories = Set(legacyEntries.lazy
-                .filter(\.isDirectory)
-                .map(\.path))
-                .union(["/"])
-            return ExternalFolderIndex(entries: legacyEntries,
-                                       indexedDirectories: scannedDirectories)
+            return ExternalFolderIndex(entries: legacyEntries, indexedDirectories: [], version: 1)
         }.value
         indexes[folder.id] = savedIndex.entries
         indexedDirectories[folder.id] = savedIndex.indexedDirectories
@@ -173,7 +191,28 @@ final class ExternalFolderStore: ObservableObject {
         guard components.allSatisfy({ $0 != "." && $0 != ".." }) else {
             throw ExternalFolderError.invalidPath
         }
+        guard path == "/" || indexes[folder.id]?.contains(where: { $0.path == path }) == true else {
+            throw ExternalFolderError.pathNotIndexed
+        }
 
+        return try scopedURL(folder, components: components)
+    }
+
+    func accessTarget(_ folder: ExternalFolder, path: String) throws -> ScopedFileURL {
+        let components = path.split(separator: "/").map(String.init)
+        guard !components.isEmpty,
+              components.allSatisfy({ $0 != "." && $0 != ".." }) else {
+            throw ExternalFolderError.invalidPath
+        }
+        let parentPath = RemotePath.parent(of: path)
+        guard indexedDirectories[folder.id]?.contains(parentPath) == true else {
+            throw ExternalFolderError.indexUnavailable
+        }
+
+        return try scopedURL(folder, components: components)
+    }
+
+    private func scopedURL(_ folder: ExternalFolder, components: [String]) throws -> ScopedFileURL {
         let currentFolder = folders.first(where: { $0.id == folder.id }) ?? folder
         var isStale = false
         let root = try URL(
@@ -244,6 +283,7 @@ final class ExternalFolderStore: ObservableObject {
             !invalidatedSubtrees.contains(where: { Self.isSameOrDescendant(directory, of: $0) })
         })
         updatedDirectories.insert(path)
+        updatedDirectories.formUnion(children.lazy.filter(\.isDirectory).map(\.path))
 
         try await writeIndex(updatedEntries, indexedDirectories: updatedDirectories, for: folder.id)
         indexes[folder.id] = updatedEntries
@@ -289,6 +329,9 @@ final class ExternalFolderStore: ObservableObject {
                     size: Int64(values?.fileSize ?? 0),
                     modified: values?.contentModificationDate
                 ))
+                if isDirectory {
+                    try visit(child, at: childPath)
+                }
             }
         }
 
@@ -323,6 +366,7 @@ final class ScopedFileURL {
 private enum ExternalFolderError: LocalizedError {
     case invalidPath
     case indexUnavailable
+    case pathNotIndexed
 
     var errorDescription: String? {
         switch self {
@@ -330,6 +374,8 @@ private enum ExternalFolderError: LocalizedError {
             return "The selected path is invalid."
         case .indexUnavailable:
             return "This drive has not been indexed yet. Refresh the drive and try again."
+        case .pathNotIndexed:
+            return "The selected item is not in the external drive index. Refresh the drive and try again."
         }
     }
 }

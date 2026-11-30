@@ -159,7 +159,7 @@ enum LocalStore {
         folder.close()
         if case .external(let externalFolder) = location {
             let targetPath = RemotePath.join(directory, targetName)
-            return try ExternalFolderStore.shared.access(externalFolder, path: targetPath)
+            return try ExternalFolderStore.shared.accessTarget(externalFolder, path: targetPath)
         }
         return ScopedFileURL(url: target)
     }
