@@ -51,6 +51,10 @@ final class ExternalDriveStore: ObservableObject {
         AppDiagnostics.record("external_drive.add_access_granted")
 
         do {
+            let values = try url.resourceValues(forKeys: [.isDirectoryKey])
+            guard values.isDirectory == true else {
+                throw RemoteError.protocolError("Select an external folder to continue")
+            }
             let name = url.lastPathComponent.isEmpty ? "External Drive" : url.lastPathComponent
             let bookmark = try url.bookmarkData(options: .minimalBookmark,
                                                 includingResourceValuesForKeys: nil,
@@ -113,21 +117,23 @@ final class ExternalDriveStore: ObservableObject {
         let directory = try access(drive, path: path)
         defer { directory.close() }
 
-        let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
-        let contents = try FileManager.default.contentsOfDirectory(at: directory.url,
-                                                                   includingPropertiesForKeys: keys,
-                                                                   options: [.skipsHiddenFiles])
-        let items = contents.compactMap { item in
-            let values = try? item.resourceValues(forKeys: Set(keys))
-            return RemoteItem(name: item.lastPathComponent,
-                              path: RemotePath.join(path, item.lastPathComponent),
-                              isDirectory: values?.isDirectory ?? false,
-                              size: Int64(values?.fileSize ?? 0),
-                              modified: values?.contentModificationDate)
-        }
-        .sorted { lhs, rhs in
-            if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
-            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        let items = try Self.coordinateRead(at: directory.url) { coordinatedURL in
+            let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
+            let contents = try FileManager.default.contentsOfDirectory(at: coordinatedURL,
+                                                                       includingPropertiesForKeys: keys,
+                                                                       options: [.skipsHiddenFiles])
+            return contents.compactMap { item in
+                let values = try? item.resourceValues(forKeys: Set(keys))
+                return RemoteItem(name: item.lastPathComponent,
+                                  path: RemotePath.join(path, item.lastPathComponent),
+                                  isDirectory: values?.isDirectory ?? false,
+                                  size: Int64(values?.fileSize ?? 0),
+                                  modified: values?.contentModificationDate)
+            }
+            .sorted { lhs, rhs in
+                if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
         }
         AppDiagnostics.record("external_drive.list_succeeded item_count=\(items.count)")
         return items
@@ -139,25 +145,84 @@ final class ExternalDriveStore: ObservableObject {
         defer { directory.close() }
 
         let target = uniqueURL(named: name, in: directory.url)
-        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
-        return RemotePath.join(path, target.lastPathComponent)
+        let targetName = target.lastPathComponent
+        try Self.coordinateWrite(at: directory.url) { coordinatedDirectory in
+            try FileManager.default.createDirectory(at: coordinatedDirectory.appendingPathComponent(targetName),
+                                                    withIntermediateDirectories: false)
+        }
+        return RemotePath.join(path, targetName)
     }
 
-    func delete(_ drive: ExternalDrive, path: String) throws {
+    func delete(_ drive: ExternalDrive, path: String) async throws {
         let item = try access(drive, path: path)
         defer { item.close() }
-        try FileManager.default.removeItem(at: item.url)
+        let itemURL = item.url
+        try await Task.detached(priority: .userInitiated) {
+            try Self.coordinateDelete(at: itemURL)
+        }.value
     }
 
-    func rename(_ drive: ExternalDrive, path: String, to name: String) throws {
+    func rename(_ drive: ExternalDrive, path: String, to name: String) async throws {
         try validateComponent(name)
-        let parentPath = RemotePath.parent(of: path)
-        let directory = try access(drive, path: parentPath)
-        defer { directory.close() }
+        try await copyWithin(drive,
+                             path: path,
+                             directory: RemotePath.parent(of: path),
+                             name: name,
+                             move: true)
+    }
 
-        let source = directory.url.appendingPathComponent(RemotePath.lastComponent(path))
-        let target = uniqueURL(named: name, in: directory.url)
-        try FileManager.default.moveItem(at: source, to: target)
+    @discardableResult
+    func copyOut(_ drive: ExternalDrive, path: String, to destination: URL) async throws -> URL {
+        let source = try access(drive, path: path)
+        defer { source.close() }
+        let sourceURL = source.url
+        try await Task.detached(priority: .userInitiated) {
+            try Self.coordinateRead(at: sourceURL) { coordinatedURL in
+                try FileManager.default.copyItem(at: coordinatedURL, to: destination)
+            }
+        }.value
+        return destination
+    }
+
+    @discardableResult
+    func copyIn(_ source: URL,
+                to drive: ExternalDrive,
+                directory: String,
+                name: String) async throws -> String {
+        try validateComponent(name)
+        let parent = try access(drive, path: directory)
+        defer { parent.close() }
+        let target = uniqueURL(named: name, in: parent.url)
+        let sourceURL = source
+        try await Task.detached(priority: .userInitiated) {
+            try Self.coordinateWrite(at: target) { coordinatedURL in
+                try FileManager.default.copyItem(at: sourceURL, to: coordinatedURL)
+            }
+        }.value
+        return RemotePath.join(directory, target.lastPathComponent)
+    }
+
+    @discardableResult
+    func copyWithin(_ drive: ExternalDrive,
+                    path: String,
+                    directory: String,
+                    name: String,
+                    move: Bool) async throws -> String {
+        try validateComponent(name)
+        let source = try access(drive, path: path)
+        defer { source.close() }
+        let parent = try access(drive, path: directory)
+        defer { parent.close() }
+        let target = uniqueURL(named: name, in: parent.url)
+        let sourceURL = source.url
+        try await Task.detached(priority: .userInitiated) {
+            if move {
+                try Self.coordinateMove(from: sourceURL, to: target)
+            } else {
+                try Self.coordinateCopy(from: sourceURL, to: target)
+            }
+        }.value
+        return RemotePath.join(directory, target.lastPathComponent)
     }
 
     private func persist(_ updated: [ExternalDrive]) throws {
@@ -188,11 +253,94 @@ final class ExternalDriveStore: ObservableObject {
         }
     }
 
+    nonisolated private static func coordinateRead<T>(at url: URL, operation: (URL) throws -> T) throws -> T {
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var coordinationError: NSError?
+        var result: Result<T, Error>?
+        coordinator.coordinate(readingItemAt: url, options: [], error: &coordinationError) { coordinatedURL in
+            result = Result { try operation(coordinatedURL) }
+        }
+        if let coordinationError { throw coordinationError }
+        guard let result else { throw ExternalDriveError.coordinationFailed }
+        return try result.get()
+    }
+
+    nonisolated private static func coordinateWrite<T>(at url: URL, operation: (URL) throws -> T) throws -> T {
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var coordinationError: NSError?
+        var result: Result<T, Error>?
+        coordinator.coordinate(writingItemAt: url, options: [], error: &coordinationError) { coordinatedURL in
+            result = Result { try operation(coordinatedURL) }
+        }
+        if let coordinationError { throw coordinationError }
+        guard let result else { throw ExternalDriveError.coordinationFailed }
+        return try result.get()
+    }
+
+    nonisolated private static func coordinateDelete(at url: URL) throws {
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var coordinationError: NSError?
+        var operationError: Error?
+        coordinator.coordinate(writingItemAt: url, options: .forDeleting, error: &coordinationError) { coordinatedURL in
+            do {
+                try FileManager.default.removeItem(at: coordinatedURL)
+            } catch {
+                operationError = error
+            }
+        }
+        if let coordinationError { throw coordinationError }
+        if let operationError { throw operationError }
+    }
+
+    nonisolated private static func coordinateCopy(from source: URL, to destination: URL) throws {
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var coordinationError: NSError?
+        var operationError: Error?
+        coordinator.coordinate(readingItemAt: source,
+                                options: [],
+                                writingItemAt: destination,
+                                options: [],
+                                error: &coordinationError) { coordinatedSource, coordinatedDestination in
+            do {
+                try FileManager.default.copyItem(at: coordinatedSource, to: coordinatedDestination)
+            } catch {
+                operationError = error
+            }
+        }
+        if let coordinationError { throw coordinationError }
+        if let operationError { throw operationError }
+    }
+
+    nonisolated private static func coordinateMove(from source: URL, to destination: URL) throws {
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var coordinationError: NSError?
+        var operationError: Error?
+        coordinator.coordinate(writingItemAt: source,
+                               options: .forMoving,
+                               writingItemAt: destination,
+                               options: [],
+                               error: &coordinationError) { coordinatedSource, coordinatedDestination in
+            do {
+                try FileManager.default.moveItem(at: coordinatedSource, to: coordinatedDestination)
+            } catch {
+                operationError = error
+            }
+        }
+        if let coordinationError { throw coordinationError }
+        if let operationError { throw operationError }
+    }
+
     private enum ExternalDriveError: LocalizedError {
         case accessDenied
+        case coordinationFailed
 
         var errorDescription: String? {
-            "PhotoForge could not access this folder. Select it again in Files to restore permission."
+            switch self {
+            case .accessDenied:
+                return "PhotoForge could not access this folder. Select it again in Files to restore permission."
+            case .coordinationFailed:
+                return "The Files app could not coordinate access to this item. Try again."
+            }
         }
     }
 }

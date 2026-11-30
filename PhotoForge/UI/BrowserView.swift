@@ -101,7 +101,9 @@ struct BrowserView: View {
                 }, onCancel: { showImporter = false })
             }
             .sheet(isPresented: $showDestination) {
-                DestinationPicker(initial: model.location, initialPath: model.path) { location, path in
+                DestinationPicker(initial: model.location,
+                                  initialPath: model.path,
+                                  isMove: destinationIsMove) { location, path in
                     let items = selectedItems
                     selection.removeAll()
                     editing = false

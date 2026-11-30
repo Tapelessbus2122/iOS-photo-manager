@@ -11,12 +11,15 @@ struct DestinationPicker: View {
     @State private var isLoading = false
     @State private var errorText: String?
 
+    let isMove: Bool
     let onChoose: (StorageLocation, String) -> Void
 
     init(initial: StorageLocation, initialPath: String,
+         isMove: Bool,
          onChoose: @escaping (StorageLocation, String) -> Void) {
         _location = State(initialValue: initial)
         _path = State(initialValue: initialPath)
+        self.isMove = isMove
         self.onChoose = onChoose
     }
 
@@ -110,7 +113,7 @@ struct DestinationPicker: View {
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(Theme.background)
-            .navigationTitle("Copy to")
+            .navigationTitle(isMove ? "Move to" : "Copy to")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

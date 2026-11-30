@@ -6,7 +6,7 @@ PhotoForge does three things:
 
 1. **RAW denoising with RawForge, exported as 16-bit linear DNG.** Batch import RAW files, pick one of the four TreeNet denoisers (`TreeNetDenoise`, `TreeNetDenoiseLight`, `TreeNetDenoiseSuperLight`, `TreeNetDenoiseHeavy`), and export uncompressed 16-bit LinearRaw DNG files.
 2. **Network storage.** Browse and transfer files over SMB (SMB2/3), FTP, SFTP and WebDAV, with credentials kept in the iOS keychain.
-3. **Fast file management.** Browse and transfer files between local storage, external SSDs selected in Files, and network servers, with a destination picker and progress reporting.
+3. **Fast file management.** Browse, rename, copy, move and delete files on external SSDs selected in Files; transfer files between local storage, external SSDs and network servers with a destination picker and progress reporting.
 
 The app is written in SwiftUI, has no analytics and does all inference on device.
 

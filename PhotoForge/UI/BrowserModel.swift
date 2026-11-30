@@ -88,7 +88,7 @@ final class BrowserModel: ObservableObject {
                 case .local:
                     try LocalStore.delete(item.path, in: location)
                 case .external(let drive):
-                    try ExternalDriveStore.shared.delete(drive, path: item.path)
+                    try await ExternalDriveStore.shared.delete(drive, path: item.path)
                 case .server:
                     guard let provider else { return }
                     try await provider.remove(path: item.path, isDirectory: item.isDirectory)
@@ -110,7 +110,7 @@ final class BrowserModel: ObservableObject {
             case .local:
                 try LocalStore.rename(path: item.path, to: trimmed, in: location)
             case .external(let drive):
-                try ExternalDriveStore.shared.rename(drive, path: item.path, to: trimmed)
+                try await ExternalDriveStore.shared.rename(drive, path: item.path, to: trimmed)
             case .server:
                 guard let provider else { return }
                 try await provider.rename(from: item.path, to: RemotePath.join(RemotePath.parent(of: item.path), trimmed))
@@ -136,10 +136,10 @@ final class BrowserModel: ObservableObject {
                     let target = targetDirectory.appendingPathComponent(name)
                     try FileManager.default.copyItem(at: url, to: target)
                 case .external(let drive):
-                    let targetDirectory = try ExternalDriveStore.shared.access(drive, path: path)
-                    defer { targetDirectory.close() }
-                    let target = LocalStore.unique(targetDirectory.url.appendingPathComponent(url.lastPathComponent))
-                    try FileManager.default.copyItem(at: url, to: target)
+                    try await ExternalDriveStore.shared.copyIn(url,
+                                                               to: drive,
+                                                               directory: path,
+                                                               name: url.lastPathComponent)
                 case .server:
                     guard let provider else { return }
                     let target = RemotePath.join(path, url.lastPathComponent)

@@ -247,6 +247,15 @@ final class TransferManager: ObservableObject {
 
     private func copy(item: RemoteItem, source: StorageLocation, destination: StorageLocation,
                       destinationPath: String, move: Bool, jobID: UUID) async throws {
+        if move,
+           source.id == destination.id,
+           source.externalDrive != nil,
+           RemotePath.parent(of: item.path) == destinationPath {
+            return
+        }
+        if move, source == destination, RemotePath.parent(of: item.path) == destinationPath {
+            return
+        }
         switch (source, destination) {
         case (.local, .local):
             try LocalStore.transfer(from: item.path,
@@ -257,50 +266,64 @@ final class TransferManager: ObservableObject {
 
         case (.local, .external(let drive)):
             let sourceFile = try LocalStore.localURL(path: item.path, in: source)
-            let destinationFolder = try ExternalDriveStore.shared.access(drive, path: destinationPath)
-            defer { destinationFolder.close() }
-            let target = LocalStore.unique(destinationFolder.url.appendingPathComponent(item.name))
-            try FileManager.default.copyItem(at: sourceFile, to: target)
+            try await ExternalDriveStore.shared.copyIn(sourceFile,
+                                                       to: drive,
+                                                       directory: destinationPath,
+                                                       name: item.name)
             if move { try LocalStore.delete(item.path, in: source) }
 
         case (.external(let drive), .local):
-            let sourceFile = try ExternalDriveStore.shared.access(drive, path: item.path)
-            defer { sourceFile.close() }
             let target = try LocalStore.uniqueTarget(name: item.name, in: destinationPath, location: destination)
-            try FileManager.default.copyItem(at: sourceFile.url, to: target)
-            if move { try FileManager.default.removeItem(at: sourceFile.url) }
+            try await ExternalDriveStore.shared.copyOut(drive, path: item.path, to: target)
+            if move { try await ExternalDriveStore.shared.delete(drive, path: item.path) }
 
         case (.external(let sourceDrive), .external(let destinationDrive)):
-            let sourceFile = try ExternalDriveStore.shared.access(sourceDrive, path: item.path)
-            defer { sourceFile.close() }
-            let destinationFolder = try ExternalDriveStore.shared.access(destinationDrive, path: destinationPath)
-            defer { destinationFolder.close() }
-            let target = LocalStore.unique(destinationFolder.url.appendingPathComponent(item.name))
-            if move && sourceDrive.id == destinationDrive.id {
-                try FileManager.default.moveItem(at: sourceFile.url, to: target)
+            if item.isDirectory, sourceDrive.id == destinationDrive.id {
+                let sourcePath = item.path
+                let destinationPrefix = sourcePath.hasSuffix("/") ? sourcePath : sourcePath + "/"
+                if destinationPath == sourcePath || destinationPath.hasPrefix(destinationPrefix) {
+                    throw RemoteError.protocolError("A folder cannot be copied into itself or one of its subfolders.")
+                }
+            }
+            if sourceDrive.id == destinationDrive.id {
+                try await ExternalDriveStore.shared.copyWithin(sourceDrive,
+                                                               path: item.path,
+                                                               directory: destinationPath,
+                                                               name: item.name,
+                                                               move: move)
             } else {
-                try FileManager.default.copyItem(at: sourceFile.url, to: target)
-                if move { try FileManager.default.removeItem(at: sourceFile.url) }
+                let temporary = temporaryURL(for: item.name)
+                defer { try? FileManager.default.removeItem(at: temporary) }
+                try await ExternalDriveStore.shared.copyOut(sourceDrive, path: item.path, to: temporary)
+                try await ExternalDriveStore.shared.copyIn(temporary,
+                                                           to: destinationDrive,
+                                                           directory: destinationPath,
+                                                           name: item.name)
+                if move { try await ExternalDriveStore.shared.delete(sourceDrive, path: item.path) }
             }
 
         case (.external(let drive), .server(let profile)):
             guard !item.isDirectory else { throw RemoteError.unsupported("folder upload") }
-            let sourceFile = try ExternalDriveStore.shared.access(drive, path: item.path)
-            defer { sourceFile.close() }
-            try await provider(profile).upload(localURL: sourceFile.url,
+            let temporary = temporaryURL(for: item.name)
+            defer { try? FileManager.default.removeItem(at: temporary) }
+            try await ExternalDriveStore.shared.copyOut(drive, path: item.path, to: temporary)
+            try await provider(profile).upload(localURL: temporary,
                                                to: RemotePath.join(destinationPath, item.name)) { [weak self] value in
                 Task { @MainActor in self?.update(jobID) { $0.progress = value } }
             }
-            if move { try FileManager.default.removeItem(at: sourceFile.url) }
+            if move { try await ExternalDriveStore.shared.delete(drive, path: item.path) }
 
         case (.server(let profile), .external(let drive)):
             guard !item.isDirectory else { throw RemoteError.unsupported("folder download") }
-            let destinationFolder = try ExternalDriveStore.shared.access(drive, path: destinationPath)
-            defer { destinationFolder.close() }
-            let target = LocalStore.unique(destinationFolder.url.appendingPathComponent(item.name))
-            try await provider(profile).download(path: item.path, to: target) { [weak self] value in
+            let temporary = temporaryURL(for: item.name)
+            defer { try? FileManager.default.removeItem(at: temporary) }
+            try await provider(profile).download(path: item.path, to: temporary) { [weak self] value in
                 Task { @MainActor in self?.update(jobID) { $0.progress = value } }
             }
+            try await ExternalDriveStore.shared.copyIn(temporary,
+                                                       to: drive,
+                                                       directory: destinationPath,
+                                                       name: item.name)
             if move { try? await provider(profile).remove(path: item.path, isDirectory: false) }
 
         case (.local, .server(let profile)):
@@ -341,6 +364,12 @@ final class TransferManager: ObservableObject {
 
     private func provider(_ profile: ServerProfile) -> RemoteProvider {
         ServerStore.shared.provider(for: profile)
+    }
+
+    private func temporaryURL(for name: String) -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let ext = URL(fileURLWithPath: name).pathExtension
+        return ext.isEmpty ? url : url.appendingPathExtension(ext)
     }
 
     private func update(_ id: UUID, _ body: (inout Job) -> Void) {
