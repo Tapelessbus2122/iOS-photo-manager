@@ -1,14 +1,23 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct FilesView: View {
     @EnvironmentObject private var servers: ServerStore
-    @EnvironmentObject private var externalFolders: ExternalFolderStore
-    @State private var showExternalFolderPicker = false
-    @State private var isIndexingExternalDrive = false
-    @State private var folderToBrowse: ExternalFolder?
-    @State private var showIndexedFolder = false
-    @State private var externalFolderError: String?
+    @EnvironmentObject private var externalDrives: ExternalDriveStore
+    @State private var activeSheet: ActiveSheet?
+    @State private var dismissedSheet: ActiveSheet?
+    @State private var pendingExternalDriveURL: URL?
+    @State private var errorAlertTitle = "External storage unavailable"
+    @State private var errorMessage: String?
+    @State private var driveToOpen: ExternalDrive?
+    @State private var showConnectedDrive = false
+    @State private var diagnosticsExportURL: URL?
+
+    private enum ActiveSheet: String, Identifiable, Equatable {
+        case externalPicker
+        case diagnosticsShare
+
+        var id: String { rawValue }
+    }
 
     var body: some View {
         List {
@@ -34,47 +43,61 @@ struct FilesView: View {
             }
 
             Section {
-                ForEach(externalFolders.folders) { folder in
+                Button {
+                    AppDiagnostics.record("external_picker.open_button_tapped")
+                    activeSheet = .externalPicker
+                    AppDiagnostics.record("external_picker.presentation_state_changed is_presented=true")
+                } label: {
+                    Label("Connect External SSD", systemImage: "externaldrive.badge.plus")
+                        .foregroundStyle(Theme.accent)
+                }
+                ForEach(externalDrives.drives) { drive in
                     NavigationLink {
-                        BrowserView(location: .external(folder), path: "/")
+                        BrowserView(location: .external(drive), path: "/")
                     } label: {
-                        LocationRow(title: folder.name,
-                                    subtitle: "External storage folder",
+                        LocationRow(title: drive.name,
+                                    subtitle: "Browse and transfer files",
                                     symbol: "externaldrive",
                                     tint: Theme.accent)
                     }
-                    .swipeActions {
+                    .contextMenu {
                         Button(role: .destructive) {
                             do {
-                                try externalFolders.remove(folder)
+                                try externalDrives.remove(drive)
                             } catch {
-                                externalFolderError = error.localizedDescription
+                                AppDiagnostics.recordError("external_drive.remove_failed", error: error)
+                                presentError("External storage unavailable", message: error.localizedDescription)
                             }
                         } label: {
-                            Label("Remove", systemImage: "link.badge.minus")
+                            Label("Forget Drive", systemImage: "trash")
                         }
                     }
                 }
-                Button {
-                    showExternalFolderPicker = true
-                } label: {
-                    if isIndexingExternalDrive {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                            Text("Connecting external drive…")
-                        }
-                        .foregroundStyle(Theme.accent)
-                    } else {
-                        Label("Add external drive or folder", systemImage: "externaldrive")
-                            .foregroundStyle(Theme.accent)
-                    }
-                }
-                .disabled(isIndexingExternalDrive)
             } header: {
                 SectionLabel(text: "External storage")
             } footer: {
-                Text("In Files, select the SSD or folder itself and tap Done to index it. Don’t tap Open to enter it. PhotoForge indexes names only and reads file contents during transfers.")
-                    .font(.system(size: 11, design: .rounded))
+                Text("Connect a drive, then choose its root or a folder in Files.")
+            }
+
+            Section {
+                Button {
+                    AppDiagnostics.record("diagnostics.export_button_tapped")
+                    do {
+                        diagnosticsExportURL = try AppDiagnostics.exportFile()
+                        activeSheet = .diagnosticsShare
+                        AppDiagnostics.record("diagnostics.export_ready")
+                    } catch {
+                        AppDiagnostics.recordError("diagnostics.export_failed", error: error)
+                        presentError("Could not export logs", message: error.localizedDescription)
+                    }
+                } label: {
+                    Label("Export App Logs", systemImage: "square.and.arrow.up")
+                        .foregroundStyle(Theme.accent)
+                }
+            } header: {
+                SectionLabel(text: "Troubleshooting")
+            } footer: {
+                Text("Exports diagnostic events for troubleshooting. File names and folder paths are not included.")
             }
 
             Section {
@@ -107,36 +130,100 @@ struct FilesView: View {
         .scrollContentBackground(.hidden)
         .background(Theme.background)
         .navigationTitle("Files")
-        .navigationDestination(isPresented: $showIndexedFolder) {
-            if let folderToBrowse {
-                BrowserView(location: .external(folderToBrowse), path: "/")
+        .navigationDestination(isPresented: $showConnectedDrive) {
+            if let driveToOpen {
+                BrowserView(location: .external(driveToOpen), path: "/")
+                    .onAppear {
+                        AppDiagnostics.record("external_drive.browser_screen_appeared")
+                    }
             }
         }
-        .sheet(isPresented: $showExternalFolderPicker) {
-            ExternalFolderPicker(onPick: handleExternalFolderSelection,
-                                 onCancel: { showExternalFolderPicker = false })
+        .sheet(item: activeSheetBinding, onDismiss: handleActiveSheetDismissal) { sheet in
+            switch sheet {
+            case .externalPicker:
+                ExternalDrivePicker(isPresented: Binding(
+                    get: { activeSheet == .externalPicker },
+                    set: { isPresented in
+                        if !isPresented {
+                            dismissSheet(.externalPicker)
+                        }
+                    }
+                ), onPick: { url in
+                    pendingExternalDriveURL = url
+                    AppDiagnostics.record("external_picker.selection_stored")
+                }, onCancel: {
+                    AppDiagnostics.record("external_picker.cancelled")
+                })
+            case .diagnosticsShare:
+                if let diagnosticsExportURL {
+                    ShareSheet(items: [diagnosticsExportURL])
+                } else {
+                    EmptyView()
+                }
+            }
         }
-        .alert("External storage unavailable",
-               isPresented: Binding(get: { externalFolderError != nil },
-                                    set: { if !$0 { externalFolderError = nil } })) {
-            Button("OK", role: .cancel) { externalFolderError = nil }
+        .alert(errorAlertTitle,
+               isPresented: Binding(get: { errorMessage != nil },
+                                    set: { if !$0 { errorMessage = nil } })) {
+            Button("OK", role: .cancel) { errorMessage = nil }
         } message: {
-            Text(externalFolderError ?? "")
+            Text(errorMessage ?? "")
         }
     }
 
-    private func handleExternalFolderSelection(_ url: URL) {
-        showExternalFolderPicker = false
+    private func presentError(_ title: String, message: String) {
+        errorAlertTitle = title
+        errorMessage = message
+    }
 
-        isIndexingExternalDrive = true
-        Task { @MainActor in
-            do {
-                folderToBrowse = try await externalFolders.add(url)
-                showIndexedFolder = true
-            } catch {
-                externalFolderError = error.localizedDescription
+    private var activeSheetBinding: Binding<ActiveSheet?> {
+        Binding(
+            get: { activeSheet },
+            set: { newValue in
+                if newValue == nil, let activeSheet {
+                    dismissedSheet = activeSheet
+                    if activeSheet == .externalPicker {
+                        AppDiagnostics.record("external_picker.presentation_state_changed is_presented=false")
+                    }
+                }
+                activeSheet = newValue
             }
-            isIndexingExternalDrive = false
+        )
+    }
+
+    private func dismissSheet(_ sheet: ActiveSheet) {
+        guard activeSheet == sheet else { return }
+        dismissedSheet = sheet
+        activeSheet = nil
+        if sheet == .externalPicker {
+            AppDiagnostics.record("external_picker.presentation_state_changed is_presented=false")
+        }
+    }
+
+    private func handleActiveSheetDismissal() {
+        guard let dismissedSheet else { return }
+        self.dismissedSheet = nil
+
+        guard dismissedSheet == .externalPicker else {
+            diagnosticsExportURL = nil
+            return
+        }
+
+        guard let url = pendingExternalDriveURL else {
+            AppDiagnostics.record("external_picker.sheet_dismissed_without_selection")
+            return
+        }
+
+        pendingExternalDriveURL = nil
+        AppDiagnostics.record("external_picker.selection_processing_started")
+        do {
+            driveToOpen = try externalDrives.add(url)
+            AppDiagnostics.record("external_picker.drive_added")
+            AppDiagnostics.record("external_picker.navigation_requested")
+            showConnectedDrive = true
+        } catch {
+            AppDiagnostics.recordError("external_picker.add_failed", error: error)
+            presentError("External storage unavailable", message: error.localizedDescription)
         }
     }
 }

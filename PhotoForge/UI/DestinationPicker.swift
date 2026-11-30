@@ -3,7 +3,7 @@ import SwiftUI
 struct DestinationPicker: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var servers: ServerStore
-    @EnvironmentObject private var externalFolders: ExternalFolderStore
+    @EnvironmentObject private var externalDrives: ExternalDriveStore
 
     @State private var location: StorageLocation
     @State private var path: String
@@ -11,12 +11,15 @@ struct DestinationPicker: View {
     @State private var isLoading = false
     @State private var errorText: String?
 
+    let isMove: Bool
     let onChoose: (StorageLocation, String) -> Void
 
     init(initial: StorageLocation, initialPath: String,
+         isMove: Bool,
          onChoose: @escaping (StorageLocation, String) -> Void) {
         _location = State(initialValue: initial)
         _path = State(initialValue: initialPath)
+        self.isMove = isMove
         self.onChoose = onChoose
     }
 
@@ -28,11 +31,11 @@ struct DestinationPicker: View {
                         Button {
                             switchLocation(.local)
                         } label: { Label("On My iPhone", systemImage: "iphone") }
-                        ForEach(externalFolders.folders) { folder in
+                        ForEach(externalDrives.drives) { drive in
                             Button {
-                                switchLocation(.external(folder))
+                                switchLocation(.external(drive))
                             } label: {
-                                Label(folder.name, systemImage: "externaldrive")
+                                Label(drive.name, systemImage: "externaldrive")
                             }
                         }
                         ForEach(servers.profiles) { profile in
@@ -110,7 +113,7 @@ struct DestinationPicker: View {
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(Theme.background)
-            .navigationTitle("Copy to")
+            .navigationTitle(isMove ? "Move to" : "Copy to")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -150,9 +153,8 @@ struct DestinationPicker: View {
             switch location {
             case .local:
                 items = try LocalStore.list(path: path, in: location)
-            case .external(let folder):
-                try await externalFolders.ensureIndexed(folder, at: path)
-                items = try LocalStore.list(path: path, in: location)
+            case .external(let drive):
+                items = try ExternalDriveStore.shared.list(drive, path: path)
             case .server(let profile):
                 let provider = ServerStore.shared.provider(for: profile)
                 try await provider.connect()
