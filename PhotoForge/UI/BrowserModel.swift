@@ -16,6 +16,7 @@ final class BrowserModel: ObservableObject {
         } else {
             switch location {
             case .local: self.path = "/"
+            case .external: self.path = "/"
             case .server(let profile): self.path = profile.basePath.isEmpty ? "/" : profile.basePath
             }
         }
@@ -36,7 +37,7 @@ final class BrowserModel: ObservableObject {
         defer { isLoading = false }
         do {
             switch location {
-            case .local:
+            case .local, .external:
                 items = try LocalStore.list(path: path, in: location)
             case .server:
                 guard let provider else { return }
@@ -59,7 +60,7 @@ final class BrowserModel: ObservableObject {
         guard !trimmed.isEmpty else { return }
         do {
             switch location {
-            case .local:
+            case .local, .external:
                 _ = try LocalStore.createDirectory(path: path, name: trimmed, in: location)
             case .server:
                 guard let provider else { return }
@@ -75,7 +76,7 @@ final class BrowserModel: ObservableObject {
         for item in targets {
             do {
                 switch location {
-                case .local:
+                case .local, .external:
                     try LocalStore.delete(item.path, in: location)
                 case .server:
                     guard let provider else { return }
@@ -95,7 +96,7 @@ final class BrowserModel: ObservableObject {
         guard !trimmed.isEmpty, trimmed != item.name else { return }
         do {
             switch location {
-            case .local:
+            case .local, .external:
                 try LocalStore.rename(path: item.path, to: trimmed, in: location)
             case .server:
                 guard let provider else { return }
@@ -115,12 +116,8 @@ final class BrowserModel: ObservableObject {
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             do {
                 switch location {
-                case .local:
-                    let targetDirectory = try LocalStore.localURL(path: path, in: location)
-                    let name = try LocalStore.uniqueName(url.lastPathComponent,
-                                                         in: targetDirectory)
-                    let target = targetDirectory.appendingPathComponent(name)
-                    try FileManager.default.copyItem(at: url, to: target)
+                case .local, .external:
+                    try LocalStore.importFile(url, to: path, in: location)
                 case .server:
                     guard let provider else { return }
                     let target = RemotePath.join(path, url.lastPathComponent)

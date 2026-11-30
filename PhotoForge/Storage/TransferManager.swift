@@ -2,11 +2,13 @@ import Foundation
 
 enum StorageLocation: Hashable, Identifiable {
     case local
+    case external(ExternalDrive)
     case server(ServerProfile)
 
     var id: String {
         switch self {
         case .local: return "local"
+        case .external(let drive): return "external-\(drive.id.uuidString)"
         case .server(let profile): return profile.id.uuidString
         }
     }
@@ -14,6 +16,7 @@ enum StorageLocation: Hashable, Identifiable {
     var title: String {
         switch self {
         case .local: return "On My iPhone"
+        case .external(let drive): return drive.name
         case .server(let profile): return profile.displayName
         }
     }
@@ -21,6 +24,7 @@ enum StorageLocation: Hashable, Identifiable {
     var symbol: String {
         switch self {
         case .local: return "iphone"
+        case .external: return "externaldrive"
         case .server(let profile): return profile.kind.symbol
         }
     }
@@ -28,6 +32,18 @@ enum StorageLocation: Hashable, Identifiable {
     var profile: ServerProfile? {
         if case .server(let profile) = self { return profile }
         return nil
+    }
+
+    var drive: ExternalDrive? {
+        if case .external(let drive) = self { return drive }
+        return nil
+    }
+
+    var isLocalFilesystem: Bool {
+        switch self {
+        case .local, .external: return true
+        case .server: return false
+        }
     }
 }
 
@@ -49,6 +65,11 @@ enum LocalStore {
         switch location {
         case .local:
             return path == "/" ? root : URL(fileURLWithPath: path)
+        case .external(let drive):
+            guard let rootURL = ExternalDriveStore.shared.resolvedURL(for: drive) else {
+                throw RemoteError.connection("Drive “\(drive.name)” is not available. Reconnect it and try again.")
+            }
+            return externalURL(path: path, root: rootURL)
         case .server:
             throw RemoteError.unsupported("Local file access is unavailable for network servers")
         }
@@ -56,40 +77,45 @@ enum LocalStore {
 
     @MainActor
     static func list(path: String, in location: StorageLocation = .local) throws -> [RemoteItem] {
-        let directory = try localURL(path: path, in: location)
-        let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
-        let contents = try FileManager.default.contentsOfDirectory(at: directory,
-                                                                   includingPropertiesForKeys: keys,
-                                                                   options: [.skipsHiddenFiles])
-        return contents.compactMap { item in
-            let values = try? item.resourceValues(forKeys: Set(keys))
-            let isDirectory = values?.isDirectory ?? false
-            return RemoteItem(name: item.lastPathComponent,
-                              path: itemPath(item),
-                              isDirectory: isDirectory,
-                              size: Int64(values?.fileSize ?? 0),
-                              modified: values?.contentModificationDate)
-        }
-        .sorted { lhs, rhs in
-            if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
-            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        try withLocalAccess(location) { root in
+            let directory = url(path: path, root: root, location: location)
+            let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
+            let contents = try FileManager.default.contentsOfDirectory(at: directory,
+                                                                       includingPropertiesForKeys: keys,
+                                                                       options: [.skipsHiddenFiles])
+            return contents.compactMap { item in
+                let values = try? item.resourceValues(forKeys: Set(keys))
+                let isDirectory = values?.isDirectory ?? false
+                return RemoteItem(name: item.lastPathComponent,
+                                  path: itemPath(item, location: location, root: root),
+                                  isDirectory: isDirectory,
+                                  size: Int64(values?.fileSize ?? 0),
+                                  modified: values?.contentModificationDate)
+            }
+            .sorted { lhs, rhs in
+                if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
         }
     }
 
     @MainActor
     static func createDirectory(path: String, name: String, in location: StorageLocation = .local) throws -> String {
         try validateComponent(name)
-        let parent = try localURL(path: path, in: location)
-        let targetName = try uniqueName(name, in: parent)
-        let target = parent.appendingPathComponent(targetName, isDirectory: true)
-        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
-        return itemPath(target)
+        return try withLocalAccess(location) { root in
+            let parent = url(path: path, root: root, location: location)
+            let targetName = try uniqueName(name, in: parent)
+            let target = parent.appendingPathComponent(targetName, isDirectory: true)
+            try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+            return itemPath(target, location: location, root: root)
+        }
     }
 
     @MainActor
     static func delete(_ path: String, in location: StorageLocation = .local) throws {
-        let item = try localURL(path: path, in: location)
-        try FileManager.default.removeItem(at: item)
+        try withLocalAccess(location) { root in
+            try FileManager.default.removeItem(at: url(path: path, root: root, location: location))
+        }
     }
 
     @MainActor
@@ -98,17 +124,21 @@ enum LocalStore {
                          toDirectory: String,
                          destination: StorageLocation,
                          move: Bool) throws {
-        let sourceFile = try localURL(path: path, in: source)
-        let destinationFolder = try localURL(path: toDirectory, in: destination)
-        let targetName = try uniqueName(sourceFile.lastPathComponent, in: destinationFolder)
-        let target = destinationFolder.appendingPathComponent(targetName)
+        try withLocalAccess(source) { sourceRoot in
+            try withLocalAccess(destination) { destinationRoot in
+                let sourceFile = url(path: path, root: sourceRoot, location: source)
+                let destinationFolder = url(path: toDirectory, root: destinationRoot, location: destination)
+                let targetName = try uniqueName(sourceFile.lastPathComponent, in: destinationFolder)
+                let target = destinationFolder.appendingPathComponent(targetName)
 
-        if move && source.id == destination.id {
-            try FileManager.default.moveItem(at: sourceFile, to: target)
-        } else {
-            try FileManager.default.copyItem(at: sourceFile, to: target)
-            if move {
-                try FileManager.default.removeItem(at: sourceFile)
+                if move && source.id == destination.id {
+                    try FileManager.default.moveItem(at: sourceFile, to: target)
+                } else {
+                    try FileManager.default.copyItem(at: sourceFile, to: target)
+                    if move {
+                        try FileManager.default.removeItem(at: sourceFile)
+                    }
+                }
             }
         }
     }
@@ -116,18 +146,33 @@ enum LocalStore {
     @MainActor
     static func rename(path: String, to name: String, in location: StorageLocation) throws {
         try validateComponent(name)
-        let source = try localURL(path: path, in: location)
-        let parent = source.deletingLastPathComponent()
-        let targetName = try uniqueName(name, in: parent)
-        let target = parent.appendingPathComponent(targetName)
-        try FileManager.default.moveItem(at: source, to: target)
+        try withLocalAccess(location) { root in
+            let source = url(path: path, root: root, location: location)
+            let parent = source.deletingLastPathComponent()
+            let targetName = try uniqueName(name, in: parent)
+            let target = parent.appendingPathComponent(targetName)
+            try FileManager.default.moveItem(at: source, to: target)
+        }
     }
 
     @MainActor
     static func uniqueTarget(name: String, in directory: String, location: StorageLocation) throws -> URL {
-        let folder = try localURL(path: directory, in: location)
-        let targetName = try uniqueName(name, in: folder)
-        return folder.appendingPathComponent(targetName)
+        try withLocalAccess(location) { root in
+            let folder = url(path: directory, root: root, location: location)
+            let targetName = try uniqueName(name, in: folder)
+            return folder.appendingPathComponent(targetName)
+        }
+    }
+
+    /// Copies a file (typically from the document picker) into the given folder.
+    @MainActor
+    static func importFile(_ source: URL, to path: String, in location: StorageLocation) throws {
+        try withLocalAccess(location) { root in
+            let targetDirectory = url(path: path, root: root, location: location)
+            let targetName = try uniqueName(source.lastPathComponent, in: targetDirectory)
+            let target = targetDirectory.appendingPathComponent(targetName)
+            try FileManager.default.copyItem(at: source, to: target)
+        }
     }
 
     private static func uniqueName(_ name: String, in directory: URL) throws -> String {
@@ -147,8 +192,54 @@ enum LocalStore {
         }
     }
 
-    private static func itemPath(_ item: URL) -> String {
-        item.path
+    // MARK: - URL helpers
+
+    /// Runs `body` with the location's root URL, holding security-scoped access
+    /// open for external drives while the body executes.
+    @MainActor
+    private static func withLocalAccess<T>(_ location: StorageLocation, _ body: (URL) throws -> T) throws -> T {
+        switch location {
+        case .local:
+            return try body(root)
+        case .external(let drive):
+            let rootURL = try ExternalDriveStore.shared.beginAccess(drive)
+            defer { ExternalDriveStore.shared.endAccess(drive) }
+            return try body(rootURL)
+        case .server:
+            throw RemoteError.unsupported("Local file access is unavailable for network servers")
+        }
+    }
+
+    private static func url(path: String, root: URL, location: StorageLocation) -> URL {
+        switch location {
+        case .local:
+            return path == "/" ? root : URL(fileURLWithPath: path)
+        case .external:
+            return externalURL(path: path, root: root)
+        case .server:
+            return root
+        }
+    }
+
+    private static func externalURL(path: String, root: URL) -> URL {
+        guard path != "/" && !path.isEmpty else { return root }
+        return path.split(separator: "/").map(String.init).reduce(root) { $0.appendingPathComponent($1) }
+    }
+
+    private static func itemPath(_ item: URL, location: StorageLocation, root: URL) -> String {
+        switch location {
+        case .local:
+            return item.path
+        case .external:
+            let rootPath = root.standardizedFileURL.path
+            let itemPathString = item.standardizedFileURL.path
+            guard itemPathString.hasPrefix(rootPath) else { return "/" + item.lastPathComponent }
+            let relative = itemPathString.dropFirst(rootPath.count)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            return relative.isEmpty ? "/" : "/" + relative
+        case .server:
+            return item.path
+        }
     }
 
     private static func validateComponent(_ name: String) throws {
@@ -214,15 +305,23 @@ final class TransferManager: ObservableObject {
             return
         }
 
-        switch (source, destination) {
-        case (.local, .local):
+        let sourceAcquired = acquire(source)
+        let destinationAcquired = acquire(destination)
+        defer {
+            if sourceAcquired { release(source) }
+            if destinationAcquired { release(destination) }
+        }
+
+        switch (source.isLocalFilesystem, destination.isLocalFilesystem) {
+        case (true, true):
             try LocalStore.transfer(from: item.path,
                                     source: source,
                                     toDirectory: destinationPath,
                                     destination: destination,
                                     move: move)
 
-        case (.local, .server(let profile)):
+        case (true, false):
+            guard let profile = destination.profile else { return }
             guard !item.isDirectory else { throw RemoteError.unsupported("folder upload") }
             let sourceFile = try LocalStore.localURL(path: item.path, in: source)
             try await provider(profile).upload(localURL: sourceFile,
@@ -231,7 +330,8 @@ final class TransferManager: ObservableObject {
             }
             if move { try LocalStore.delete(item.path, in: source) }
 
-        case (.server(let profile), .local):
+        case (false, true):
+            guard let profile = source.profile else { return }
             guard !item.isDirectory else { throw RemoteError.unsupported("folder download") }
             let target = try LocalStore.uniqueTarget(name: item.name, in: destinationPath, location: destination)
             try await provider(profile).download(path: item.path, to: target) { [weak self] value in
@@ -239,7 +339,8 @@ final class TransferManager: ObservableObject {
             }
             if move { try? await provider(profile).remove(path: item.path, isDirectory: false) }
 
-        case (.server(let sourceProfile), .server(let destinationProfile)):
+        case (false, false):
+            guard let sourceProfile = source.profile, let destinationProfile = destination.profile else { return }
             guard !item.isDirectory else { throw RemoteError.unsupported("folder copy between servers") }
             let temporary = temporaryURL(for: item.name)
             defer { try? FileManager.default.removeItem(at: temporary) }
@@ -257,6 +358,23 @@ final class TransferManager: ObservableObject {
                 if move { try? await provider(sourceProfile).remove(path: item.path, isDirectory: false) }
             }
         }
+    }
+
+    /// Holds security-scoped access open for an external drive while an async
+    /// network operation reads from or writes to it.
+    private func acquire(_ location: StorageLocation) -> Bool {
+        guard case .external(let drive) = location else { return false }
+        do {
+            _ = try ExternalDriveStore.shared.beginAccess(drive)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func release(_ location: StorageLocation) {
+        guard case .external(let drive) = location else { return }
+        ExternalDriveStore.shared.endAccess(drive)
     }
 
     private func provider(_ profile: ServerProfile) -> RemoteProvider {

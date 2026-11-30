@@ -3,7 +3,9 @@ import UniformTypeIdentifiers
 
 struct FilesView: View {
     @EnvironmentObject private var servers: ServerStore
+    @EnvironmentObject private var drives: ExternalDriveStore
     @State private var showDiagnosticsShare = false
+    @State private var showDrivePicker = false
     @State private var diagnosticsExportURL: URL?
     @State private var errorMessage: String?
 
@@ -28,6 +30,34 @@ struct FilesView: View {
                 }
             } header: {
                 SectionLabel(text: "This device")
+            }
+
+            Section {
+                Button {
+                    showDrivePicker = true
+                } label: {
+                    Label("Add External Drive", systemImage: "externaldrive.badge.plus")
+                        .foregroundStyle(Theme.accent)
+                }
+                ForEach(drives.drives) { drive in
+                    NavigationLink {
+                        BrowserView(location: .external(drive), path: "/")
+                    } label: {
+                        LocationRow(title: drive.name,
+                                    subtitle: "External drive",
+                                    symbol: "externaldrive",
+                                    tint: Theme.textPrimary)
+                    }
+                    .swipeActions {
+                        Button(role: .destructive) {
+                            drives.delete(drive)
+                        } label: { Label("Remove", systemImage: "eject") }
+                    }
+                }
+            } header: {
+                SectionLabel(text: "External storage")
+            } footer: {
+                Text("Plug in a USB-C or Lightning drive and grant access to browse, copy, move and delete files on it.")
             }
 
             Section {
@@ -85,6 +115,18 @@ struct FilesView: View {
             if let diagnosticsExportURL {
                 ShareSheet(items: [diagnosticsExportURL])
             }
+        }
+        .sheet(isPresented: $showDrivePicker) {
+            DrivePicker(onPick: { url in
+                showDrivePicker = false
+                do {
+                    try drives.register(url: url)
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
+            }, onCancel: {
+                showDrivePicker = false
+            })
         }
         .alert("Could not export logs",
                isPresented: Binding(get: { errorMessage != nil },
