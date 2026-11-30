@@ -130,9 +130,7 @@ struct FilesView: View {
             }
         }
         .onChange(of: showExternalDrivePicker) { _, isPresented in
-            if isPresented {
-                AppDiagnostics.record("external_picker.presentation_requested")
-            }
+            AppDiagnostics.record("external_picker.presentation_state_changed is_presented=\(isPresented)")
         }
         .background {
             ExternalDrivePicker(isPresented: $showExternalDrivePicker, onPick: { url in
