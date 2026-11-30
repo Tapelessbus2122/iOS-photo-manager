@@ -5,9 +5,12 @@ struct FilesView: View {
     @EnvironmentObject private var servers: ServerStore
     @EnvironmentObject private var externalDrives: ExternalDriveStore
     @State private var showExternalDrivePicker = false
-    @State private var externalDriveError: String?
+    @State private var errorAlertTitle = "External storage unavailable"
+    @State private var errorMessage: String?
     @State private var driveToOpen: ExternalDrive?
     @State private var showConnectedDrive = false
+    @State private var diagnosticsExportURL: URL?
+    @State private var showDiagnosticsShare = false
 
     var body: some View {
         List {
@@ -34,6 +37,7 @@ struct FilesView: View {
 
             Section {
                 Button {
+                    AppDiagnostics.record("external_picker.open_button_tapped")
                     showExternalDrivePicker = true
                 } label: {
                     Label("Connect External SSD", systemImage: "externaldrive.badge.plus")
@@ -53,7 +57,8 @@ struct FilesView: View {
                             do {
                                 try externalDrives.remove(drive)
                             } catch {
-                                externalDriveError = error.localizedDescription
+                                AppDiagnostics.recordError("external_drive.remove_failed", error: error)
+                                presentError("External storage unavailable", message: error.localizedDescription)
                             }
                         } label: {
                             Label("Forget Drive", systemImage: "trash")
@@ -64,6 +69,27 @@ struct FilesView: View {
                 SectionLabel(text: "External storage")
             } footer: {
                 Text("Connect a drive, then choose its root or a folder in Files.")
+            }
+
+            Section {
+                Button {
+                    AppDiagnostics.record("diagnostics.export_button_tapped")
+                    do {
+                        diagnosticsExportURL = try AppDiagnostics.exportFile()
+                        showDiagnosticsShare = true
+                        AppDiagnostics.record("diagnostics.export_ready")
+                    } catch {
+                        AppDiagnostics.recordError("diagnostics.export_failed", error: error)
+                        presentError("Could not export logs", message: error.localizedDescription)
+                    }
+                } label: {
+                    Label("Export App Logs", systemImage: "square.and.arrow.up")
+                        .foregroundStyle(Theme.accent)
+                }
+            } header: {
+                SectionLabel(text: "Troubleshooting")
+            } footer: {
+                Text("Exports diagnostic events for troubleshooting. File names and folder paths are not included.")
             }
 
             Section {
@@ -99,6 +125,14 @@ struct FilesView: View {
         .navigationDestination(isPresented: $showConnectedDrive) {
             if let driveToOpen {
                 BrowserView(location: .external(driveToOpen), path: "/")
+                    .onAppear {
+                        AppDiagnostics.record("external_drive.browser_screen_appeared")
+                    }
+            }
+        }
+        .onChange(of: showExternalDrivePicker) { _, isPresented in
+            if isPresented {
+                AppDiagnostics.record("external_picker.presentation_requested")
             }
         }
         .fileImporter(isPresented: $showExternalDrivePicker,
@@ -106,26 +140,44 @@ struct FilesView: View {
                       allowsMultipleSelection: false) { result in
             switch result {
             case .success(let urls):
-                guard let url = urls.first else { return }
+                AppDiagnostics.record("external_picker.selection_received url_count=\(urls.count)")
+                guard let url = urls.first else {
+                    AppDiagnostics.record("external_picker.selection_empty")
+                    return
+                }
                 do {
                     driveToOpen = try externalDrives.add(url)
+                    AppDiagnostics.record("external_picker.drive_added_navigation_requested")
                     showConnectedDrive = true
                 } catch {
-                    externalDriveError = error.localizedDescription
+                    AppDiagnostics.recordError("external_picker.add_failed", error: error)
+                    presentError("External storage unavailable", message: error.localizedDescription)
                 }
             case .failure(let error):
-                externalDriveError = error.localizedDescription
+                AppDiagnostics.recordError("external_picker.failed", error: error)
+                presentError("External storage unavailable", message: error.localizedDescription)
             }
         } onCancellation: {
+            AppDiagnostics.record("external_picker.cancelled")
             showExternalDrivePicker = false
         }
-        .alert("External storage unavailable",
-               isPresented: Binding(get: { externalDriveError != nil },
-                                    set: { if !$0 { externalDriveError = nil } })) {
-            Button("OK", role: .cancel) { externalDriveError = nil }
-        } message: {
-            Text(externalDriveError ?? "")
+        .sheet(isPresented: $showDiagnosticsShare) {
+            if let diagnosticsExportURL {
+                ShareSheet(items: [diagnosticsExportURL])
+            }
         }
+        .alert(errorAlertTitle,
+               isPresented: Binding(get: { errorMessage != nil },
+                                    set: { if !$0 { errorMessage = nil } })) {
+            Button("OK", role: .cancel) { errorMessage = nil }
+        } message: {
+            Text(errorMessage ?? "")
+        }
+    }
+
+    private func presentError(_ title: String, message: String) {
+        errorAlertTitle = title
+        errorMessage = message
     }
 }
 

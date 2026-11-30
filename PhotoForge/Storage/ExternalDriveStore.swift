@@ -42,18 +42,28 @@ final class ExternalDriveStore: ObservableObject {
     }
 
     func add(_ url: URL) throws -> ExternalDrive {
+        AppDiagnostics.record("external_drive.add_access_request")
         guard url.startAccessingSecurityScopedResource() else {
+            AppDiagnostics.record("external_drive.add_access_denied")
             throw ExternalDriveError.accessDenied
         }
         defer { url.stopAccessingSecurityScopedResource() }
+        AppDiagnostics.record("external_drive.add_access_granted")
 
-        let name = url.lastPathComponent.isEmpty ? "External Drive" : url.lastPathComponent
-        let drive = ExternalDrive(name: name,
-                                  bookmarkData: try url.bookmarkData(options: .minimalBookmark,
-                                                                     includingResourceValuesForKeys: nil,
-                                                                     relativeTo: nil))
-        try persist(drives + [drive])
-        return drive
+        do {
+            let name = url.lastPathComponent.isEmpty ? "External Drive" : url.lastPathComponent
+            let bookmark = try url.bookmarkData(options: .minimalBookmark,
+                                                includingResourceValuesForKeys: nil,
+                                                relativeTo: nil)
+            let drive = ExternalDrive(name: name, bookmarkData: bookmark)
+            AppDiagnostics.record("external_drive.bookmark_created")
+            try persist(drives + [drive])
+            AppDiagnostics.record("external_drive.saved")
+            return drive
+        } catch {
+            AppDiagnostics.recordError("external_drive.add_failed", error: error)
+            throw error
+        }
     }
 
     func remove(_ drive: ExternalDrive) throws {
@@ -72,9 +82,12 @@ final class ExternalDriveStore: ObservableObject {
                            options: [],
                            relativeTo: nil,
                            bookmarkDataIsStale: &isStale)
+        AppDiagnostics.record("external_drive.bookmark_resolved stale=\(isStale)")
         guard root.startAccessingSecurityScopedResource() else {
+            AppDiagnostics.record("external_drive.access_denied")
             throw ExternalDriveError.accessDenied
         }
+        AppDiagnostics.record("external_drive.access_granted")
 
         do {
             if isStale {
@@ -89,12 +102,14 @@ final class ExternalDriveStore: ObservableObject {
             let target = components.reduce(root) { $0.appendingPathComponent($1) }
             return ExternalDriveAccess(url: target, scopeURL: root)
         } catch {
+            AppDiagnostics.recordError("external_drive.access_failed", error: error)
             root.stopAccessingSecurityScopedResource()
             throw error
         }
     }
 
     func list(_ drive: ExternalDrive, path: String) throws -> [RemoteItem] {
+        AppDiagnostics.record("external_drive.list_started")
         let directory = try access(drive, path: path)
         defer { directory.close() }
 
@@ -102,7 +117,7 @@ final class ExternalDriveStore: ObservableObject {
         let contents = try FileManager.default.contentsOfDirectory(at: directory.url,
                                                                    includingPropertiesForKeys: keys,
                                                                    options: [.skipsHiddenFiles])
-        return contents.compactMap { item in
+        let items = contents.compactMap { item in
             let values = try? item.resourceValues(forKeys: Set(keys))
             return RemoteItem(name: item.lastPathComponent,
                               path: RemotePath.join(path, item.lastPathComponent),
@@ -114,6 +129,8 @@ final class ExternalDriveStore: ObservableObject {
             if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
             return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
         }
+        AppDiagnostics.record("external_drive.list_succeeded item_count=\(items.count)")
+        return items
     }
 
     func createDirectory(_ drive: ExternalDrive, path: String, name: String) throws -> String {

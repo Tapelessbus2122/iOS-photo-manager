@@ -40,7 +40,9 @@ final class BrowserModel: ObservableObject {
             case .local:
                 items = try LocalStore.list(path: path, in: location)
             case .external(let drive):
+                AppDiagnostics.record("external_drive.browser_load_started")
                 items = try ExternalDriveStore.shared.list(drive, path: path)
+                AppDiagnostics.record("external_drive.browser_load_succeeded item_count=\(items.count)")
             case .server:
                 guard let provider else { return }
                 try await provider.connect()
@@ -48,6 +50,9 @@ final class BrowserModel: ObservableObject {
             }
             errorText = nil
         } catch {
+            if case .external = location {
+                AppDiagnostics.recordError("external_drive.browser_load_failed", error: error)
+            }
             errorText = error.localizedDescription
             items = []
         }
