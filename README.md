@@ -54,5 +54,5 @@ The GitHub Actions workflow builds an unsigned IPA on every push to `main`, and 
 - **Unsigned IPA.** The release artifact is not code signed. Install it with AltStore, Sideloadly, or sign it with your own team in Xcode. A free Apple ID requires re-signing every seven days.
 - **Decoding.** Apple's RAW decoder is used instead of LibRaw, so tone controls are zeroed but the decoder still applies its own baseline exposure and demosaic. The denoiser itself runs the unmodified TreeNet weights in linear Rec.2020.
 - **FTP** is plain FTP (no FTPS). SFTP uses SSH with password authentication and requires explicit verification of the server host key on first connection.
-- **External SSDs** are opened through the iOS Files folder picker. Choose a drive root or folder once; PhotoForge saves a security-scoped bookmark and accesses file contents only during browsing and transfers.
+- **External SSDs** are opened through the iOS Files folder picker. Choose a drive root or folder once; PhotoForge saves a security-scoped bookmark and opens the selected folder for browsing and transfers.
 - **Network folders** are not mounted in the Files app; transfers happen inside PhotoForge. Background time is limited by iOS, so very large transfers should be kept in the foreground.

@@ -5,6 +5,10 @@ struct FilesView: View {
     @EnvironmentObject private var externalDrives: ExternalDriveStore
     @State private var showExternalDrivePicker = false
     @State private var externalDriveError: String?
+    @State private var pendingExternalDriveError: String?
+    @State private var pendingDriveToOpen: ExternalDrive?
+    @State private var driveToOpen: ExternalDrive?
+    @State private var showConnectedDrive = false
 
     var body: some View {
         List {
@@ -93,14 +97,29 @@ struct FilesView: View {
         .scrollContentBackground(.hidden)
         .background(Theme.background)
         .navigationTitle("Files")
-        .sheet(isPresented: $showExternalDrivePicker) {
+        .navigationDestination(isPresented: $showConnectedDrive) {
+            if let driveToOpen {
+                BrowserView(location: .external(driveToOpen), path: "/")
+            }
+        }
+        .sheet(isPresented: $showExternalDrivePicker, onDismiss: {
+            if let pendingDriveToOpen {
+                self.pendingDriveToOpen = nil
+                driveToOpen = pendingDriveToOpen
+                showConnectedDrive = true
+            }
+            if let pendingExternalDriveError {
+                self.pendingExternalDriveError = nil
+                externalDriveError = pendingExternalDriveError
+            }
+        }) {
             ExternalDrivePicker(onPick: { url in
-                showExternalDrivePicker = false
                 do {
-                    _ = try externalDrives.add(url)
+                    pendingDriveToOpen = try externalDrives.add(url)
                 } catch {
-                    externalDriveError = error.localizedDescription
+                    pendingExternalDriveError = error.localizedDescription
                 }
+                showExternalDrivePicker = false
             }, onCancel: { showExternalDrivePicker = false })
         }
         .alert("External storage unavailable",
