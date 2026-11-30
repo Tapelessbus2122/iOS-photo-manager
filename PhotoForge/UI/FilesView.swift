@@ -1,5 +1,4 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct FilesView: View {
     @EnvironmentObject private var servers: ServerStore
@@ -7,6 +6,8 @@ struct FilesView: View {
     @State private var showExternalDrivePicker = false
     @State private var errorAlertTitle = "External storage unavailable"
     @State private var errorMessage: String?
+    @State private var pendingDriveToOpen: ExternalDrive?
+    @State private var pendingPickerError: String?
     @State private var driveToOpen: ExternalDrive?
     @State private var showConnectedDrive = false
     @State private var diagnosticsExportURL: URL?
@@ -135,31 +136,32 @@ struct FilesView: View {
                 AppDiagnostics.record("external_picker.presentation_requested")
             }
         }
-        .fileImporter(isPresented: $showExternalDrivePicker,
-                      allowedContentTypes: [.folder],
-                      allowsMultipleSelection: false) { result in
-            switch result {
-            case .success(let urls):
-                AppDiagnostics.record("external_picker.selection_received url_count=\(urls.count)")
-                guard let url = urls.first else {
-                    AppDiagnostics.record("external_picker.selection_empty")
-                    return
-                }
+        .sheet(isPresented: $showExternalDrivePicker, onDismiss: {
+            AppDiagnostics.record("external_picker.sheet_dismissed")
+            if let pendingDriveToOpen {
+                self.pendingDriveToOpen = nil
+                driveToOpen = pendingDriveToOpen
+                AppDiagnostics.record("external_picker.navigation_requested")
+                showConnectedDrive = true
+            }
+            if let pendingPickerError {
+                self.pendingPickerError = nil
+                presentError("External storage unavailable", message: pendingPickerError)
+            }
+        }) {
+            ExternalDrivePicker(onPick: { url in
                 do {
-                    driveToOpen = try externalDrives.add(url)
-                    AppDiagnostics.record("external_picker.drive_added_navigation_requested")
-                    showConnectedDrive = true
+                    pendingDriveToOpen = try externalDrives.add(url)
+                    AppDiagnostics.record("external_picker.drive_added")
                 } catch {
                     AppDiagnostics.recordError("external_picker.add_failed", error: error)
-                    presentError("External storage unavailable", message: error.localizedDescription)
+                    pendingPickerError = error.localizedDescription
                 }
-            case .failure(let error):
-                AppDiagnostics.recordError("external_picker.failed", error: error)
-                presentError("External storage unavailable", message: error.localizedDescription)
-            }
-        } onCancellation: {
-            AppDiagnostics.record("external_picker.cancelled")
-            showExternalDrivePicker = false
+                showExternalDrivePicker = false
+            }, onCancel: {
+                AppDiagnostics.record("external_picker.cancel_requested_dismissal")
+                showExternalDrivePicker = false
+            })
         }
         .sheet(isPresented: $showDiagnosticsShare) {
             if let diagnosticsExportURL {
