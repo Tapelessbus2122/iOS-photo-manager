@@ -16,6 +16,7 @@ final class BrowserModel: ObservableObject {
         } else {
             switch location {
             case .local: self.path = "/"
+            case .external: self.path = "/"
             case .server(let profile): self.path = profile.basePath.isEmpty ? "/" : profile.basePath
             }
         }
@@ -38,6 +39,8 @@ final class BrowserModel: ObservableObject {
             switch location {
             case .local:
                 items = try LocalStore.list(path: path, in: location)
+            case .external(let drive):
+                items = try ExternalDriveStore.shared.list(drive, path: path)
             case .server:
                 guard let provider else { return }
                 try await provider.connect()
@@ -61,6 +64,8 @@ final class BrowserModel: ObservableObject {
             switch location {
             case .local:
                 _ = try LocalStore.createDirectory(path: path, name: trimmed, in: location)
+            case .external(let drive):
+                _ = try ExternalDriveStore.shared.createDirectory(drive, path: path, name: trimmed)
             case .server:
                 guard let provider else { return }
                 try await provider.createDirectory(path: RemotePath.join(path, trimmed))
@@ -77,6 +82,8 @@ final class BrowserModel: ObservableObject {
                 switch location {
                 case .local:
                     try LocalStore.delete(item.path, in: location)
+                case .external(let drive):
+                    try ExternalDriveStore.shared.delete(drive, path: item.path)
                 case .server:
                     guard let provider else { return }
                     try await provider.remove(path: item.path, isDirectory: item.isDirectory)
@@ -97,6 +104,8 @@ final class BrowserModel: ObservableObject {
             switch location {
             case .local:
                 try LocalStore.rename(path: item.path, to: trimmed, in: location)
+            case .external(let drive):
+                try ExternalDriveStore.shared.rename(drive, path: item.path, to: trimmed)
             case .server:
                 guard let provider else { return }
                 try await provider.rename(from: item.path, to: RemotePath.join(RemotePath.parent(of: item.path), trimmed))
@@ -107,7 +116,7 @@ final class BrowserModel: ObservableObject {
         }
     }
 
-    /// Copies picked files into local storage or uploads them to a server.
+    /// Copies picked files into local or external storage, or uploads them to a server.
     func importFiles(_ urls: [URL]) async {
         for url in urls {
             let accessed = url.startAccessingSecurityScopedResource()
@@ -120,6 +129,11 @@ final class BrowserModel: ObservableObject {
                                                          location: location,
                                                          directoryURL: targetDirectory)
                     let target = targetDirectory.appendingPathComponent(name)
+                    try FileManager.default.copyItem(at: url, to: target)
+                case .external(let drive):
+                    let targetDirectory = try ExternalDriveStore.shared.access(drive, path: path)
+                    defer { targetDirectory.close() }
+                    let target = LocalStore.unique(targetDirectory.url.appendingPathComponent(url.lastPathComponent))
                     try FileManager.default.copyItem(at: url, to: target)
                 case .server:
                     guard let provider else { return }

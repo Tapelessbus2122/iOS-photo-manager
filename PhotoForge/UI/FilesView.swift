@@ -2,6 +2,9 @@ import SwiftUI
 
 struct FilesView: View {
     @EnvironmentObject private var servers: ServerStore
+    @EnvironmentObject private var externalDrives: ExternalDriveStore
+    @State private var showExternalDrivePicker = false
+    @State private var externalDriveError: String?
 
     var body: some View {
         List {
@@ -24,6 +27,40 @@ struct FilesView: View {
                 }
             } header: {
                 SectionLabel(text: "This device")
+            }
+
+            Section {
+                Button {
+                    showExternalDrivePicker = true
+                } label: {
+                    Label("Connect External SSD", systemImage: "externaldrive.badge.plus")
+                        .foregroundStyle(Theme.accent)
+                }
+                ForEach(externalDrives.drives) { drive in
+                    NavigationLink {
+                        BrowserView(location: .external(drive), path: "/")
+                    } label: {
+                        LocationRow(title: drive.name,
+                                    subtitle: "Browse and transfer files",
+                                    symbol: "externaldrive",
+                                    tint: Theme.accent)
+                    }
+                    .contextMenu {
+                        Button(role: .destructive) {
+                            do {
+                                try externalDrives.remove(drive)
+                            } catch {
+                                externalDriveError = error.localizedDescription
+                            }
+                        } label: {
+                            Label("Forget Drive", systemImage: "trash")
+                        }
+                    }
+                }
+            } header: {
+                SectionLabel(text: "External storage")
+            } footer: {
+                Text("Connect a drive, then choose its root or a folder in Files.")
             }
 
             Section {
@@ -56,6 +93,23 @@ struct FilesView: View {
         .scrollContentBackground(.hidden)
         .background(Theme.background)
         .navigationTitle("Files")
+        .sheet(isPresented: $showExternalDrivePicker) {
+            ExternalDrivePicker(onPick: { url in
+                showExternalDrivePicker = false
+                do {
+                    _ = try externalDrives.add(url)
+                } catch {
+                    externalDriveError = error.localizedDescription
+                }
+            }, onCancel: { showExternalDrivePicker = false })
+        }
+        .alert("External storage unavailable",
+               isPresented: Binding(get: { externalDriveError != nil },
+                                    set: { if !$0 { externalDriveError = nil } })) {
+            Button("OK", role: .cancel) { externalDriveError = nil }
+        } message: {
+            Text(externalDriveError ?? "")
+        }
     }
 }
 

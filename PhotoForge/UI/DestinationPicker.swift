@@ -3,6 +3,7 @@ import SwiftUI
 struct DestinationPicker: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var servers: ServerStore
+    @EnvironmentObject private var externalDrives: ExternalDriveStore
 
     @State private var location: StorageLocation
     @State private var path: String
@@ -27,6 +28,13 @@ struct DestinationPicker: View {
                         Button {
                             switchLocation(.local)
                         } label: { Label("On My iPhone", systemImage: "iphone") }
+                        ForEach(externalDrives.drives) { drive in
+                            Button {
+                                switchLocation(.external(drive))
+                            } label: {
+                                Label(drive.name, systemImage: "externaldrive")
+                            }
+                        }
                         ForEach(servers.profiles) { profile in
                             Button {
                                 switchLocation(.server(profile))
@@ -128,6 +136,7 @@ struct DestinationPicker: View {
         location = newLocation
         switch newLocation {
         case .local: path = "/"
+        case .external: path = "/"
         case .server(let profile): path = profile.basePath.isEmpty ? "/" : profile.basePath
         }
         Task { await load() }
@@ -141,6 +150,8 @@ struct DestinationPicker: View {
             switch location {
             case .local:
                 items = try LocalStore.list(path: path, in: location)
+            case .external(let drive):
+                items = try ExternalDriveStore.shared.list(drive, path: path)
             case .server(let profile):
                 let provider = ServerStore.shared.provider(for: profile)
                 try await provider.connect()

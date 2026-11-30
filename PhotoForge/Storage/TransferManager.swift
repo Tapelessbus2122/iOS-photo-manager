@@ -2,11 +2,13 @@ import Foundation
 
 enum StorageLocation: Hashable, Identifiable {
     case local
+    case external(ExternalDrive)
     case server(ServerProfile)
 
     var id: String {
         switch self {
         case .local: return "local"
+        case .external(let drive): return "external:\(drive.id.uuidString)"
         case .server(let profile): return profile.id.uuidString
         }
     }
@@ -14,6 +16,7 @@ enum StorageLocation: Hashable, Identifiable {
     var title: String {
         switch self {
         case .local: return "On My iPhone"
+        case .external(let drive): return drive.name
         case .server(let profile): return profile.displayName
         }
     }
@@ -21,12 +24,18 @@ enum StorageLocation: Hashable, Identifiable {
     var symbol: String {
         switch self {
         case .local: return "iphone"
+        case .external: return "externaldrive"
         case .server(let profile): return profile.kind.symbol
         }
     }
 
     var profile: ServerProfile? {
         if case .server(let profile) = self { return profile }
+        return nil
+    }
+
+    var externalDrive: ExternalDrive? {
+        if case .external(let drive) = self { return drive }
         return nil
     }
 }
@@ -49,6 +58,8 @@ enum LocalStore {
         switch location {
         case .local:
             return path == "/" ? root : URL(fileURLWithPath: path)
+        case .external:
+            throw RemoteError.unsupported("Local file access is unavailable for external drives")
         case .server:
             throw RemoteError.unsupported("Local file access is unavailable for network servers")
         }
@@ -122,6 +133,8 @@ enum LocalStore {
         switch location {
         case .local:
             parentPath = URL(fileURLWithPath: path).deletingLastPathComponent().path
+        case .external:
+            throw RemoteError.unsupported("Use the external drive browser to rename files")
         case .server:
             throw RemoteError.unsupported("Local file access is unavailable for network servers")
         }
@@ -141,7 +154,12 @@ enum LocalStore {
 
     @MainActor
     static func uniqueName(_ name: String, location: StorageLocation, directoryURL: URL) throws -> String {
-        if case .server = location {
+        switch location {
+        case .local:
+            break
+        case .external:
+            throw RemoteError.unsupported("Use the external drive browser for external storage")
+        case .server:
             throw RemoteError.unsupported("Local file access is unavailable for network servers")
         }
         return unique(directoryURL.appendingPathComponent(name)).lastPathComponent
@@ -163,6 +181,8 @@ enum LocalStore {
     private static func itemPath(_ item: URL, in location: StorageLocation) -> String {
         switch location {
         case .local:
+            return item.path
+        case .external:
             return item.path
         case .server:
             return item.path
@@ -189,6 +209,7 @@ final class TransferManager: ObservableObject {
 
     @Published private(set) var jobs: [Job] = []
     @Published private(set) var isBusy = false
+    @Published private(set) var completionRevision = 0
 
     var activeText: String? {
         jobs.first(where: { $0.status == .running })?.title
@@ -220,6 +241,7 @@ final class TransferManager: ObservableObject {
             } catch {
                 update(id) { $0.status = .failed; $0.message = error.localizedDescription }
             }
+            completionRevision += 1
         }
     }
 
@@ -232,6 +254,54 @@ final class TransferManager: ObservableObject {
                                     toDirectory: destinationPath,
                                     destination: destination,
                                     move: move)
+
+        case (.local, .external(let drive)):
+            let sourceFile = try LocalStore.localURL(path: item.path, in: source)
+            let destinationFolder = try ExternalDriveStore.shared.access(drive, path: destinationPath)
+            defer { destinationFolder.close() }
+            let target = LocalStore.unique(destinationFolder.url.appendingPathComponent(item.name))
+            try FileManager.default.copyItem(at: sourceFile, to: target)
+            if move { try LocalStore.delete(item.path, in: source) }
+
+        case (.external(let drive), .local):
+            let sourceFile = try ExternalDriveStore.shared.access(drive, path: item.path)
+            defer { sourceFile.close() }
+            let target = try LocalStore.uniqueTarget(name: item.name, in: destinationPath, location: destination)
+            try FileManager.default.copyItem(at: sourceFile.url, to: target)
+            if move { try FileManager.default.removeItem(at: sourceFile.url) }
+
+        case (.external(let sourceDrive), .external(let destinationDrive)):
+            let sourceFile = try ExternalDriveStore.shared.access(sourceDrive, path: item.path)
+            defer { sourceFile.close() }
+            let destinationFolder = try ExternalDriveStore.shared.access(destinationDrive, path: destinationPath)
+            defer { destinationFolder.close() }
+            let target = LocalStore.unique(destinationFolder.url.appendingPathComponent(item.name))
+            if move && sourceDrive.id == destinationDrive.id {
+                try FileManager.default.moveItem(at: sourceFile.url, to: target)
+            } else {
+                try FileManager.default.copyItem(at: sourceFile.url, to: target)
+                if move { try FileManager.default.removeItem(at: sourceFile.url) }
+            }
+
+        case (.external(let drive), .server(let profile)):
+            guard !item.isDirectory else { throw RemoteError.unsupported("folder upload") }
+            let sourceFile = try ExternalDriveStore.shared.access(drive, path: item.path)
+            defer { sourceFile.close() }
+            try await provider(profile).upload(localURL: sourceFile.url,
+                                               to: RemotePath.join(destinationPath, item.name)) { [weak self] value in
+                Task { @MainActor in self?.update(jobID) { $0.progress = value } }
+            }
+            if move { try FileManager.default.removeItem(at: sourceFile.url) }
+
+        case (.server(let profile), .external(let drive)):
+            guard !item.isDirectory else { throw RemoteError.unsupported("folder download") }
+            let destinationFolder = try ExternalDriveStore.shared.access(drive, path: destinationPath)
+            defer { destinationFolder.close() }
+            let target = LocalStore.unique(destinationFolder.url.appendingPathComponent(item.name))
+            try await provider(profile).download(path: item.path, to: target) { [weak self] value in
+                Task { @MainActor in self?.update(jobID) { $0.progress = value } }
+            }
+            if move { try? await provider(profile).remove(path: item.path, isDirectory: false) }
 
         case (.local, .server(let profile)):
             guard !item.isDirectory else { throw RemoteError.unsupported("folder upload") }
