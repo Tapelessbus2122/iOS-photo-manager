@@ -4,6 +4,7 @@ struct FilesView: View {
     @EnvironmentObject private var servers: ServerStore
     @EnvironmentObject private var externalDrives: ExternalDriveStore
     @State private var showExternalDrivePicker = false
+    @State private var pendingExternalDriveURL: URL?
     @State private var errorAlertTitle = "External storage unavailable"
     @State private var errorMessage: String?
     @State private var driveToOpen: ExternalDrive?
@@ -41,6 +42,14 @@ struct FilesView: View {
                 } label: {
                     Label("Connect External SSD", systemImage: "externaldrive.badge.plus")
                         .foregroundStyle(Theme.accent)
+                }
+                .sheet(isPresented: $showExternalDrivePicker, onDismiss: handleExternalPickerDismissal) {
+                    ExternalDrivePicker(isPresented: $showExternalDrivePicker, onPick: { url in
+                        pendingExternalDriveURL = url
+                        AppDiagnostics.record("external_picker.selection_stored")
+                    }, onCancel: {
+                        AppDiagnostics.record("external_picker.cancelled")
+                    })
                 }
                 ForEach(externalDrives.drives) { drive in
                     NavigationLink {
@@ -132,24 +141,6 @@ struct FilesView: View {
         .onChange(of: showExternalDrivePicker) { _, isPresented in
             AppDiagnostics.record("external_picker.presentation_state_changed is_presented=\(isPresented)")
         }
-        .background {
-            ExternalDrivePicker(isPresented: $showExternalDrivePicker, onPick: { url in
-                do {
-                    driveToOpen = try externalDrives.add(url)
-                    AppDiagnostics.record("external_picker.drive_added")
-                    AppDiagnostics.record("external_picker.navigation_requested")
-                    showConnectedDrive = true
-                } catch {
-                    AppDiagnostics.recordError("external_picker.add_failed", error: error)
-                    presentError("External storage unavailable", message: error.localizedDescription)
-                }
-            }, onCancel: {
-                AppDiagnostics.record("external_picker.cancelled")
-            })
-            .frame(width: 1, height: 1)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-        }
         .sheet(isPresented: $showDiagnosticsShare) {
             if let diagnosticsExportURL {
                 ShareSheet(items: [diagnosticsExportURL])
@@ -167,6 +158,25 @@ struct FilesView: View {
     private func presentError(_ title: String, message: String) {
         errorAlertTitle = title
         errorMessage = message
+    }
+
+    private func handleExternalPickerDismissal() {
+        guard let url = pendingExternalDriveURL else {
+            AppDiagnostics.record("external_picker.sheet_dismissed_without_selection")
+            return
+        }
+
+        pendingExternalDriveURL = nil
+        AppDiagnostics.record("external_picker.selection_processing_started")
+        do {
+            driveToOpen = try externalDrives.add(url)
+            AppDiagnostics.record("external_picker.drive_added")
+            AppDiagnostics.record("external_picker.navigation_requested")
+            showConnectedDrive = true
+        } catch {
+            AppDiagnostics.recordError("external_picker.add_failed", error: error)
+            presentError("External storage unavailable", message: error.localizedDescription)
+        }
     }
 }
 
