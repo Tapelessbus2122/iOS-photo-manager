@@ -3,14 +3,21 @@ import SwiftUI
 struct FilesView: View {
     @EnvironmentObject private var servers: ServerStore
     @EnvironmentObject private var externalDrives: ExternalDriveStore
-    @State private var showExternalDrivePicker = false
+    @State private var activeSheet: ActiveSheet?
+    @State private var dismissedSheet: ActiveSheet?
     @State private var pendingExternalDriveURL: URL?
     @State private var errorAlertTitle = "External storage unavailable"
     @State private var errorMessage: String?
     @State private var driveToOpen: ExternalDrive?
     @State private var showConnectedDrive = false
     @State private var diagnosticsExportURL: URL?
-    @State private var showDiagnosticsShare = false
+
+    private enum ActiveSheet: String, Identifiable, Equatable {
+        case externalPicker
+        case diagnosticsShare
+
+        var id: String { rawValue }
+    }
 
     var body: some View {
         List {
@@ -38,18 +45,11 @@ struct FilesView: View {
             Section {
                 Button {
                     AppDiagnostics.record("external_picker.open_button_tapped")
-                    showExternalDrivePicker = true
+                    activeSheet = .externalPicker
+                    AppDiagnostics.record("external_picker.presentation_state_changed is_presented=true")
                 } label: {
                     Label("Connect External SSD", systemImage: "externaldrive.badge.plus")
                         .foregroundStyle(Theme.accent)
-                }
-                .sheet(isPresented: $showExternalDrivePicker, onDismiss: handleExternalPickerDismissal) {
-                    ExternalDrivePicker(isPresented: $showExternalDrivePicker, onPick: { url in
-                        pendingExternalDriveURL = url
-                        AppDiagnostics.record("external_picker.selection_stored")
-                    }, onCancel: {
-                        AppDiagnostics.record("external_picker.cancelled")
-                    })
                 }
                 ForEach(externalDrives.drives) { drive in
                     NavigationLink {
@@ -84,7 +84,7 @@ struct FilesView: View {
                     AppDiagnostics.record("diagnostics.export_button_tapped")
                     do {
                         diagnosticsExportURL = try AppDiagnostics.exportFile()
-                        showDiagnosticsShare = true
+                        activeSheet = .diagnosticsShare
                         AppDiagnostics.record("diagnostics.export_ready")
                     } catch {
                         AppDiagnostics.recordError("diagnostics.export_failed", error: error)
@@ -138,12 +138,28 @@ struct FilesView: View {
                     }
             }
         }
-        .onChange(of: showExternalDrivePicker) { _, isPresented in
-            AppDiagnostics.record("external_picker.presentation_state_changed is_presented=\(isPresented)")
-        }
-        .sheet(isPresented: $showDiagnosticsShare) {
-            if let diagnosticsExportURL {
-                ShareSheet(items: [diagnosticsExportURL])
+        .sheet(item: activeSheetBinding, onDismiss: handleActiveSheetDismissal) { sheet in
+            switch sheet {
+            case .externalPicker:
+                ExternalDrivePicker(isPresented: Binding(
+                    get: { activeSheet == .externalPicker },
+                    set: { isPresented in
+                        if !isPresented {
+                            dismissSheet(.externalPicker)
+                        }
+                    }
+                ), onPick: { url in
+                    pendingExternalDriveURL = url
+                    AppDiagnostics.record("external_picker.selection_stored")
+                }, onCancel: {
+                    AppDiagnostics.record("external_picker.cancelled")
+                })
+            case .diagnosticsShare:
+                if let diagnosticsExportURL {
+                    ShareSheet(items: [diagnosticsExportURL])
+                } else {
+                    EmptyView()
+                }
             }
         }
         .alert(errorAlertTitle,
@@ -160,7 +176,39 @@ struct FilesView: View {
         errorMessage = message
     }
 
-    private func handleExternalPickerDismissal() {
+    private var activeSheetBinding: Binding<ActiveSheet?> {
+        Binding(
+            get: { activeSheet },
+            set: { newValue in
+                if newValue == nil, let activeSheet {
+                    dismissedSheet = activeSheet
+                    if activeSheet == .externalPicker {
+                        AppDiagnostics.record("external_picker.presentation_state_changed is_presented=false")
+                    }
+                }
+                activeSheet = newValue
+            }
+        )
+    }
+
+    private func dismissSheet(_ sheet: ActiveSheet) {
+        guard activeSheet == sheet else { return }
+        dismissedSheet = sheet
+        activeSheet = nil
+        if sheet == .externalPicker {
+            AppDiagnostics.record("external_picker.presentation_state_changed is_presented=false")
+        }
+    }
+
+    private func handleActiveSheetDismissal() {
+        guard let dismissedSheet else { return }
+        self.dismissedSheet = nil
+
+        guard dismissedSheet == .externalPicker else {
+            diagnosticsExportURL = nil
+            return
+        }
+
         guard let url = pendingExternalDriveURL else {
             AppDiagnostics.record("external_picker.sheet_dismissed_without_selection")
             return
