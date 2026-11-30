@@ -39,11 +39,12 @@ final class ExternalDriveStore: ObservableObject {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
 
+        // On iOS the bookmark is security scoped implicitly; `.withSecurityScope`
+        // is macOS only, so create and resolve with the default options.
         let bookmark = try url.bookmarkData(options: .minimalBookmark,
                                             includingResourceValuesForKeys: nil,
                                             relativeTo: nil)
-        let values = try? url.resourceValues(forKeys: [.volumeNameKey, .localizedNameKey])
-        let name = values?.volumeName ?? values?.localizedName ?? url.lastPathComponent
+        let name = url.lastPathComponent.isEmpty ? "External Drive" : url.lastPathComponent
 
         drives.append(ExternalDrive(name: name, bookmarkData: bookmark))
         persist()
@@ -61,7 +62,7 @@ final class ExternalDriveStore: ObservableObject {
         if let cached = resolvedURLs[drive.id] { return cached }
         var stale = false
         guard let url = try? URL(resolvingBookmarkData: drive.bookmarkData,
-                                 options: [.withSecurityScope],
+                                 options: [],
                                  relativeTo: nil,
                                  bookmarkDataIsStale: &stale) else {
             resolvedURLs.removeValue(forKey: drive.id)
