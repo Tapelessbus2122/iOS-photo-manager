@@ -36,18 +36,29 @@ final class ExternalDriveStore: ObservableObject {
 
     /// Creates a bookmark for the folder the user picked and remembers the drive.
     func register(url: URL) throws {
+        AppDiagnostics.record("external_drive.register_requested is_file_url=\(url.isFileURL) has_directory_path=\(url.hasDirectoryPath)")
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        guard accessed else {
+            AppDiagnostics.record("external_drive.register_access_denied")
+            throw RemoteError.connection("PhotoForge could not access the selected folder.")
+        }
 
         // On iOS the bookmark is security scoped implicitly; `.withSecurityScope`
         // is macOS only, so create and resolve with the default options.
-        let bookmark = try url.bookmarkData(options: .minimalBookmark,
-                                            includingResourceValuesForKeys: nil,
-                                            relativeTo: nil)
-        let name = url.lastPathComponent.isEmpty ? "External Drive" : url.lastPathComponent
+        do {
+            let bookmark = try url.bookmarkData(options: .minimalBookmark,
+                                                includingResourceValuesForKeys: nil,
+                                                relativeTo: nil)
+            let name = url.lastPathComponent.isEmpty ? "External Drive" : url.lastPathComponent
 
-        drives.append(ExternalDrive(name: name, bookmarkData: bookmark))
-        persist()
+            drives.append(ExternalDrive(name: name, bookmarkData: bookmark))
+            persist()
+            AppDiagnostics.record("external_drive.register_succeeded name=\(name)")
+        } catch {
+            AppDiagnostics.recordError("external_drive.register_failed", error: error)
+            throw error
+        }
     }
 
     func delete(_ drive: ExternalDrive) {

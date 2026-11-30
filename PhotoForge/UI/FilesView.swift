@@ -7,6 +7,7 @@ struct FilesView: View {
     @State private var showDiagnosticsShare = false
     @State private var showDrivePicker = false
     @State private var diagnosticsExportURL: URL?
+    @State private var errorAlertTitle = "Something went wrong"
     @State private var errorMessage: String?
 
     var body: some View {
@@ -34,6 +35,7 @@ struct FilesView: View {
 
             Section {
                 Button {
+                    AppDiagnostics.record("external_picker.open_button_tapped")
                     showDrivePicker = true
                 } label: {
                     Label("Add External Drive", systemImage: "externaldrive.badge.plus")
@@ -69,6 +71,7 @@ struct FilesView: View {
                         AppDiagnostics.record("diagnostics.export_ready")
                     } catch {
                         AppDiagnostics.recordError("diagnostics.export_failed", error: error)
+                        errorAlertTitle = "Could not export logs"
                         errorMessage = error.localizedDescription
                     }
                 } label: {
@@ -122,13 +125,14 @@ struct FilesView: View {
                 do {
                     try drives.register(url: url)
                 } catch {
+                    errorAlertTitle = "External storage unavailable"
                     errorMessage = error.localizedDescription
                 }
             }, onCancel: {
                 showDrivePicker = false
             })
         }
-        .alert("Could not export logs",
+        .alert(errorAlertTitle,
                isPresented: Binding(get: { errorMessage != nil },
                                     set: { if !$0 { errorMessage = nil } })) {
             Button("OK", role: .cancel) { errorMessage = nil }
