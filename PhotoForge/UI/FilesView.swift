@@ -6,8 +6,6 @@ struct FilesView: View {
     @State private var showExternalDrivePicker = false
     @State private var errorAlertTitle = "External storage unavailable"
     @State private var errorMessage: String?
-    @State private var pendingDriveToOpen: ExternalDrive?
-    @State private var pendingPickerError: String?
     @State private var driveToOpen: ExternalDrive?
     @State private var showConnectedDrive = false
     @State private var diagnosticsExportURL: URL?
@@ -136,32 +134,23 @@ struct FilesView: View {
                 AppDiagnostics.record("external_picker.presentation_requested")
             }
         }
-        .sheet(isPresented: $showExternalDrivePicker, onDismiss: {
-            AppDiagnostics.record("external_picker.sheet_dismissed")
-            if let pendingDriveToOpen {
-                self.pendingDriveToOpen = nil
-                driveToOpen = pendingDriveToOpen
-                AppDiagnostics.record("external_picker.navigation_requested")
-                showConnectedDrive = true
-            }
-            if let pendingPickerError {
-                self.pendingPickerError = nil
-                presentError("External storage unavailable", message: pendingPickerError)
-            }
-        }) {
-            ExternalDrivePicker(onPick: { url in
+        .background {
+            ExternalDrivePicker(isPresented: $showExternalDrivePicker, onPick: { url in
                 do {
-                    pendingDriveToOpen = try externalDrives.add(url)
+                    driveToOpen = try externalDrives.add(url)
                     AppDiagnostics.record("external_picker.drive_added")
+                    AppDiagnostics.record("external_picker.navigation_requested")
+                    showConnectedDrive = true
                 } catch {
                     AppDiagnostics.recordError("external_picker.add_failed", error: error)
-                    pendingPickerError = error.localizedDescription
+                    presentError("External storage unavailable", message: error.localizedDescription)
                 }
-                showExternalDrivePicker = false
             }, onCancel: {
-                AppDiagnostics.record("external_picker.cancel_requested_dismissal")
-                showExternalDrivePicker = false
+                AppDiagnostics.record("external_picker.cancelled")
             })
+            .frame(width: 1, height: 1)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
         .sheet(isPresented: $showDiagnosticsShare) {
             if let diagnosticsExportURL {
