@@ -16,18 +16,14 @@ struct ExternalDrive: Codable, Hashable, Identifiable {
 struct ExternalDriveAccess {
     let url: URL
     private let scopeURL: URL
-    private let didStartAccessing: Bool
 
-    init(url: URL, scopeURL: URL, didStartAccessing: Bool) {
+    init(url: URL, scopeURL: URL) {
         self.url = url
         self.scopeURL = scopeURL
-        self.didStartAccessing = didStartAccessing
     }
 
     func close() {
-        if didStartAccessing {
-            scopeURL.stopAccessingSecurityScopedResource()
-        }
+        scopeURL.stopAccessingSecurityScopedResource()
     }
 }
 
@@ -46,16 +42,16 @@ final class ExternalDriveStore: ObservableObject {
     }
 
     func add(_ url: URL) throws -> ExternalDrive {
-        let didStartAccessing = url.startAccessingSecurityScopedResource()
-        defer {
-            if didStartAccessing {
-                url.stopAccessingSecurityScopedResource()
-            }
+        guard url.startAccessingSecurityScopedResource() else {
+            throw ExternalDriveError.accessDenied
         }
+        defer { url.stopAccessingSecurityScopedResource() }
 
         let name = url.lastPathComponent.isEmpty ? "External Drive" : url.lastPathComponent
         let drive = ExternalDrive(name: name,
-                                  bookmarkData: try url.bookmarkData(options: []))
+                                  bookmarkData: try url.bookmarkData(options: .minimalBookmark,
+                                                                     includingResourceValuesForKeys: nil,
+                                                                     relativeTo: nil))
         try persist(drives + [drive])
         return drive
     }
@@ -76,26 +72,26 @@ final class ExternalDriveStore: ObservableObject {
                            options: [],
                            relativeTo: nil,
                            bookmarkDataIsStale: &isStale)
-        let didStartAccessing = root.startAccessingSecurityScopedResource()
-
-        if isStale {
-            do {
-                let refreshed = ExternalDrive(id: current.id,
-                                              name: current.name,
-                                              bookmarkData: try root.bookmarkData(options: []))
-                try persist(drives.map { $0.id == current.id ? refreshed : $0 })
-            } catch {
-                if didStartAccessing {
-                    root.stopAccessingSecurityScopedResource()
-                }
-                throw error
-            }
+        guard root.startAccessingSecurityScopedResource() else {
+            throw ExternalDriveError.accessDenied
         }
 
-        let target = components.reduce(root) { $0.appendingPathComponent($1) }
-        return ExternalDriveAccess(url: target,
-                                   scopeURL: root,
-                                   didStartAccessing: didStartAccessing)
+        do {
+            if isStale {
+                let refreshed = ExternalDrive(id: current.id,
+                                              name: current.name,
+                                              bookmarkData: try root.bookmarkData(options: .minimalBookmark,
+                                                                                 includingResourceValuesForKeys: nil,
+                                                                                 relativeTo: nil))
+                try persist(drives.map { $0.id == current.id ? refreshed : $0 })
+            }
+
+            let target = components.reduce(root) { $0.appendingPathComponent($1) }
+            return ExternalDriveAccess(url: target, scopeURL: root)
+        } catch {
+            root.stopAccessingSecurityScopedResource()
+            throw error
+        }
     }
 
     func list(_ drive: ExternalDrive, path: String) throws -> [RemoteItem] {
@@ -172,6 +168,14 @@ final class ExternalDriveStore: ObservableObject {
     private func validateComponent(_ name: String) throws {
         guard !name.isEmpty, !name.contains("/"), !name.contains("\0"), name != ".", name != ".." else {
             throw RemoteError.protocolError("Enter a valid file or folder name")
+        }
+    }
+
+    private enum ExternalDriveError: LocalizedError {
+        case accessDenied
+
+        var errorDescription: String? {
+            "PhotoForge could not access this folder. Select it again in Files to restore permission."
         }
     }
 }
