@@ -3,7 +3,6 @@ import UniformTypeIdentifiers
 
 struct BrowserView: View {
     @StateObject private var model: BrowserModel
-    @EnvironmentObject private var transfers: TransferManager
 
     @State private var selection = Set<String>()
     @State private var editing = false
@@ -74,11 +73,6 @@ struct BrowserView: View {
         }
         .refreshable { await model.refresh() }
         .task { await model.load() }
-        .onChange(of: transfers.completionRevision) { _, _ in
-            if case .external = model.location {
-                Task { await model.load() }
-            }
-        }
         .navigationTitle(model.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { toolbarContent }

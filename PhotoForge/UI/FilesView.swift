@@ -1,14 +1,7 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct FilesView: View {
     @EnvironmentObject private var servers: ServerStore
-    @EnvironmentObject private var externalFolders: ExternalFolderStore
-    @State private var showExternalFolderPicker = false
-    @State private var isIndexingExternalDrive = false
-    @State private var folderToBrowse: ExternalFolder?
-    @State private var showIndexedFolder = false
-    @State private var externalFolderError: String?
 
     var body: some View {
         List {
@@ -31,50 +24,6 @@ struct FilesView: View {
                 }
             } header: {
                 SectionLabel(text: "This device")
-            }
-
-            Section {
-                ForEach(externalFolders.folders) { folder in
-                    NavigationLink {
-                        BrowserView(location: .external(folder), path: "/")
-                    } label: {
-                        LocationRow(title: folder.name,
-                                    subtitle: "External storage folder",
-                                    symbol: "externaldrive",
-                                    tint: Theme.accent)
-                    }
-                    .swipeActions {
-                        Button(role: .destructive) {
-                            do {
-                                try externalFolders.remove(folder)
-                            } catch {
-                                externalFolderError = error.localizedDescription
-                            }
-                        } label: {
-                            Label("Remove", systemImage: "link.badge.minus")
-                        }
-                    }
-                }
-                Button {
-                    showExternalFolderPicker = true
-                } label: {
-                    if isIndexingExternalDrive {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                            Text("Connecting external drive…")
-                        }
-                        .foregroundStyle(Theme.accent)
-                    } else {
-                        Label("Add external drive or folder", systemImage: "externaldrive")
-                            .foregroundStyle(Theme.accent)
-                    }
-                }
-                .disabled(isIndexingExternalDrive)
-            } header: {
-                SectionLabel(text: "External storage")
-            } footer: {
-                Text("In Files, select the SSD or folder itself and tap Done to index it. Don’t tap Open to enter it. PhotoForge indexes names only and reads file contents during transfers.")
-                    .font(.system(size: 11, design: .rounded))
             }
 
             Section {
@@ -107,37 +56,6 @@ struct FilesView: View {
         .scrollContentBackground(.hidden)
         .background(Theme.background)
         .navigationTitle("Files")
-        .navigationDestination(isPresented: $showIndexedFolder) {
-            if let folderToBrowse {
-                BrowserView(location: .external(folderToBrowse), path: "/")
-            }
-        }
-        .sheet(isPresented: $showExternalFolderPicker) {
-            ExternalFolderPicker(onPick: handleExternalFolderSelection,
-                                 onCancel: { showExternalFolderPicker = false })
-        }
-        .alert("External storage unavailable",
-               isPresented: Binding(get: { externalFolderError != nil },
-                                    set: { if !$0 { externalFolderError = nil } })) {
-            Button("OK", role: .cancel) { externalFolderError = nil }
-        } message: {
-            Text(externalFolderError ?? "")
-        }
-    }
-
-    private func handleExternalFolderSelection(_ url: URL) {
-        showExternalFolderPicker = false
-
-        isIndexingExternalDrive = true
-        Task { @MainActor in
-            do {
-                folderToBrowse = try await externalFolders.add(url)
-                showIndexedFolder = true
-            } catch {
-                externalFolderError = error.localizedDescription
-            }
-            isIndexingExternalDrive = false
-        }
     }
 }
 
