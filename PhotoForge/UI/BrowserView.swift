@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 struct BrowserView: View {
     @StateObject private var model: BrowserModel
+    @EnvironmentObject private var transfers: TransferManager
 
     @State private var selection = Set<String>()
     @State private var editing = false
@@ -25,6 +26,87 @@ struct BrowserView: View {
     }
 
     var body: some View {
+        browserList
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(Theme.background)
+            .overlay {
+                if model.isLoading && model.items.isEmpty {
+                    ProgressView().tint(Theme.accent)
+                } else if !model.isLoading && model.items.isEmpty {
+                    ContentUnavailableView {
+                        Label("Empty folder", systemImage: "folder")
+                    } description: {
+                        Text("Import files or create a folder.")
+                    }
+                    .foregroundStyle(Theme.textSecondary)
+                }
+            }
+            .refreshable { await model.refresh() }
+            .task { await model.load() }
+            .navigationTitle(model.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { toolbarContent }
+            .safeAreaInset(edge: .bottom) {
+                if editing && !selection.isEmpty {
+                    actionBar
+                }
+            }
+            .environment(\.editMode, .constant(editing ? .active : .inactive))
+            .animation(.easeInOut(duration: 0.18), value: editing)
+            .alert("New folder", isPresented: $showNewFolder) {
+                TextField("Name", text: $newFolderName)
+                Button("Create") {
+                    let name = newFolderName
+                    newFolderName = ""
+                    Task { await model.createFolder(named: name) }
+                }
+                Button("Cancel", role: .cancel) { newFolderName = "" }
+            }
+            .alert("Rename", isPresented: $showRename) {
+                TextField("Name", text: $renameText)
+                Button("Rename") {
+                    if let target = renameTarget {
+                        let name = renameText
+                        Task { await model.rename(target, to: name) }
+                    }
+                    renameTarget = nil
+                }
+                Button("Cancel", role: .cancel) { renameTarget = nil }
+            }
+            .alert("Delete \(selectedItems.count) item\(selectedItems.count == 1 ? "" : "s")?", isPresented: $confirmDelete) {
+                Button("Delete", role: .destructive) {
+                    let items = selectedItems
+                    selection.removeAll()
+                    Task { await model.delete(items) }
+                }
+                Button("Cancel", role: .cancel) {}
+            }
+            .alert("Something went wrong",
+                   isPresented: Binding(get: { model.errorText != nil },
+                                        set: { if !$0 { model.errorText = nil } })) {
+                Button("OK", role: .cancel) { model.errorText = nil }
+            } message: {
+                Text(model.errorText ?? "")
+            }
+            .sheet(isPresented: $showImporter) {
+                DocumentPicker(multiple: true, onPick: { urls in
+                    showImporter = false
+                    Task { await model.importFiles(urls) }
+                }, onCancel: { showImporter = false })
+            }
+            .sheet(isPresented: $showDestination) {
+                DestinationPicker(initial: model.location, initialPath: model.path) { location, path in
+                    let items = selectedItems
+                    selection.removeAll()
+                    editing = false
+                    transfers.transfer(items, from: model.location, to: location,
+                                       destinationPath: path, move: destinationIsMove)
+                }
+            }
+    }
+
+    private var browserList: some View {
         List(selection: $selection) {
             if let status = model.statusText {
                 HStack(spacing: 8) {
@@ -35,103 +117,31 @@ struct BrowserView: View {
                 }
             }
             ForEach(model.items) { item in
-                if item.isDirectory {
-                    NavigationLink {
-                        BrowserView(location: model.location, path: item.path)
-                    } label: {
-                        ItemRow(item: item)
-                    }
-                    .tag(item.id)
-                } else {
-                    ItemRow(item: item)
-                        .tag(item.id)
-                        .contextMenu {
-                            Button {
-                                beginRename(item)
-                            } label: { Label("Rename", systemImage: "pencil") }
-                            Button(role: .destructive) {
-                                Task { await model.delete([item]) }
-                            } label: { Label("Delete", systemImage: "trash") }
-                        }
+                browserRow(item)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func browserRow(_ item: RemoteItem) -> some View {
+        if item.isDirectory {
+            NavigationLink {
+                BrowserView(location: model.location, path: item.path)
+            } label: {
+                ItemRow(item: item)
+            }
+            .tag(item.id)
+        } else {
+            ItemRow(item: item)
+                .tag(item.id)
+                .contextMenu {
+                    Button {
+                        beginRename(item)
+                    } label: { Label("Rename", systemImage: "pencil") }
+                    Button(role: .destructive) {
+                        Task { await model.delete([item]) }
+                    } label: { Label("Delete", systemImage: "trash") }
                 }
-            }
-        }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
-        .background(Theme.background)
-        .overlay {
-            if model.isLoading && model.items.isEmpty {
-                ProgressView().tint(Theme.accent)
-            } else if !model.isLoading && model.items.isEmpty {
-                ContentUnavailableView {
-                    Label("Empty folder", systemImage: "folder")
-                } description: {
-                    Text("Import files or create a folder.")
-                }
-                .foregroundStyle(Theme.textSecondary)
-            }
-        }
-        .refreshable { await model.refresh() }
-        .task { await model.load() }
-        .navigationTitle(model.title)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar { toolbarContent }
-        .safeAreaInset(edge: .bottom) {
-            if editing && !selection.isEmpty {
-                actionBar
-            }
-        }
-        .environment(\.editMode, .constant(editing ? .active : .inactive))
-        .animation(.easeInOut(duration: 0.18), value: editing)
-        .alert("New folder", isPresented: $showNewFolder) {
-            TextField("Name", text: $newFolderName)
-            Button("Create") {
-                let name = newFolderName
-                newFolderName = ""
-                Task { await model.createFolder(named: name) }
-            }
-            Button("Cancel", role: .cancel) { newFolderName = "" }
-        }
-        .alert("Rename", isPresented: $showRename) {
-            TextField("Name", text: $renameText)
-            Button("Rename") {
-                if let target = renameTarget {
-                    let name = renameText
-                    Task { await model.rename(target, to: name) }
-                }
-                renameTarget = nil
-            }
-            Button("Cancel", role: .cancel) { renameTarget = nil }
-        }
-        .alert("Delete \(selectedItems.count) item\(selectedItems.count == 1 ? "" : "s")?", isPresented: $confirmDelete) {
-            Button("Delete", role: .destructive) {
-                let items = selectedItems
-                selection.removeAll()
-                Task { await model.delete(items) }
-            }
-            Button("Cancel", role: .cancel) {}
-        }
-        .alert("Something went wrong",
-               isPresented: Binding(get: { model.errorText != nil },
-                                    set: { if !$0 { model.errorText = nil } })) {
-            Button("OK", role: .cancel) { model.errorText = nil }
-        } message: {
-            Text(model.errorText ?? "")
-        }
-        .sheet(isPresented: $showImporter) {
-            DocumentPicker(multiple: true, onPick: { urls in
-                showImporter = false
-                Task { await model.importFiles(urls) }
-            }, onCancel: { showImporter = false })
-        }
-        .sheet(isPresented: $showDestination) {
-            DestinationPicker(initial: model.location, initialPath: model.path) { location, path in
-                let items = selectedItems
-                selection.removeAll()
-                editing = false
-                transfers.transfer(items, from: model.location, to: location,
-                                   destinationPath: path, move: destinationIsMove)
-            }
         }
     }
 
