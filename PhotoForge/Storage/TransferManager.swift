@@ -2,13 +2,11 @@ import Foundation
 
 enum StorageLocation: Hashable, Identifiable {
     case local
-    case external(ExternalFolder)
     case server(ServerProfile)
 
     var id: String {
         switch self {
         case .local: return "local"
-        case .external(let folder): return folder.id.uuidString
         case .server(let profile): return profile.id.uuidString
         }
     }
@@ -16,7 +14,6 @@ enum StorageLocation: Hashable, Identifiable {
     var title: String {
         switch self {
         case .local: return "On My iPhone"
-        case .external(let folder): return folder.name
         case .server(let profile): return profile.displayName
         }
     }
@@ -24,7 +21,6 @@ enum StorageLocation: Hashable, Identifiable {
     var symbol: String {
         switch self {
         case .local: return "iphone"
-        case .external: return "externaldrive"
         case .server(let profile): return profile.kind.symbol
         }
     }
@@ -53,8 +49,6 @@ enum LocalStore {
         switch location {
         case .local:
             return ScopedFileURL(url: path == "/" ? root : URL(fileURLWithPath: path))
-        case .external(let folder):
-            return try ExternalFolderStore.shared.access(folder, path: path)
         case .server:
             throw RemoteError.unsupported("Local file access is unavailable for network servers")
         }
@@ -62,9 +56,6 @@ enum LocalStore {
 
     @MainActor
     static func list(path: String, in location: StorageLocation = .local) throws -> [RemoteItem] {
-        if case .external(let folder) = location {
-            return try ExternalFolderStore.shared.items(for: folder, at: path)
-        }
         let scoped = try scopedURL(path: path, in: location)
         defer { scoped.close() }
         let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
@@ -137,8 +128,6 @@ enum LocalStore {
         switch location {
         case .local:
             parentPath = URL(fileURLWithPath: path).deletingLastPathComponent().path
-        case .external:
-            parentPath = RemotePath.parent(of: path)
         case .server:
             throw RemoteError.unsupported("Local file access is unavailable for network servers")
         }
@@ -157,10 +146,6 @@ enum LocalStore {
         let targetName = try uniqueName(name, in: directory, location: location, directoryURL: folder.url)
         let target = folder.url.appendingPathComponent(targetName)
         folder.close()
-        if case .external(let externalFolder) = location {
-            let targetPath = RemotePath.join(directory, targetName)
-            return try ExternalFolderStore.shared.access(externalFolder, path: targetPath)
-        }
         return ScopedFileURL(url: target)
     }
 
@@ -169,9 +154,6 @@ enum LocalStore {
                           in directory: String,
                           location: StorageLocation,
                           directoryURL: URL) throws -> String {
-        if case .external(let folder) = location {
-            return try ExternalFolderStore.shared.uniqueName(name, in: folder, directory: directory)
-        }
         return unique(directoryURL.appendingPathComponent(name)).lastPathComponent
     }
 
@@ -192,8 +174,6 @@ enum LocalStore {
         switch location {
         case .local:
             return item.path
-        case .external:
-            return RemotePath.join(parent, item.lastPathComponent)
         case .server:
             return item.path
         }
@@ -220,7 +200,6 @@ final class TransferManager: ObservableObject {
     @Published private(set) var jobs: [Job] = []
     @Published private(set) var isBusy = false
     @Published private(set) var completionRevision = 0
-    @Published var indexError: String?
 
     var activeText: String? {
         jobs.first(where: { $0.status == .running })?.title
@@ -254,53 +233,20 @@ final class TransferManager: ObservableObject {
             }
         }
 
-        var foldersToReindex: [UUID: (folder: ExternalFolder, paths: Set<String>)] = [:]
-        func addIndexPath(_ path: String, for folder: ExternalFolder) {
-            if var current = foldersToReindex[folder.id] {
-                current.paths.insert(path)
-                foldersToReindex[folder.id] = current
-            } else {
-                foldersToReindex[folder.id] = (folder, [path])
-            }
-        }
-
-        if case .external(let folder) = destination {
-            addIndexPath(destinationPath, for: folder)
-        }
-        if move, case .external(let folder) = source {
-            for (item, _) in entries {
-                addIndexPath(RemotePath.parent(of: item.path), for: folder)
-            }
-        }
-        var indexErrors: [String] = []
-        for target in foldersToReindex.values {
-            for path in target.paths.sorted() {
-                do {
-                    try await ExternalFolderStore.shared.reindex(target.folder, at: path)
-                } catch {
-                    indexErrors.append("\(target.folder.name) \(path): \(error.localizedDescription)")
-                }
-            }
-        }
-        indexError = indexErrors.isEmpty ? nil : indexErrors.joined(separator: "\n")
         completionRevision += 1
     }
 
     private func copy(item: RemoteItem, source: StorageLocation, destination: StorageLocation,
                       destinationPath: String, move: Bool, jobID: UUID) async throws {
         switch (source, destination) {
-        case (.local, .local),
-             (.local, .external(_)),
-             (.external(_), .local),
-             (.external(_), .external(_)):
+        case (.local, .local):
             try LocalStore.transfer(from: item.path,
                                     source: source,
                                     toDirectory: destinationPath,
                                     destination: destination,
                                     move: move)
 
-        case (.local, .server(let profile)),
-             (.external(_), .server(let profile)):
+        case (.local, .server(let profile)):
             guard !item.isDirectory else { throw RemoteError.unsupported("folder upload") }
             let sourceFile = try LocalStore.scopedURL(path: item.path, in: source)
             defer { sourceFile.close() }
@@ -310,8 +256,7 @@ final class TransferManager: ObservableObject {
             }
             if move { try LocalStore.delete(item.path, in: source) }
 
-        case (.server(let profile), .local),
-             (.server(let profile), .external(_)):
+        case (.server(let profile), .local):
             guard !item.isDirectory else { throw RemoteError.unsupported("folder download") }
             let target = try LocalStore.uniqueTarget(name: item.name, in: destinationPath, location: destination)
             defer { target.close() }

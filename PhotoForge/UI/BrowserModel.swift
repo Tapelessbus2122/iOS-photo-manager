@@ -15,7 +15,7 @@ final class BrowserModel: ObservableObject {
             self.path = path
         } else {
             switch location {
-            case .local, .external: self.path = "/"
+            case .local: self.path = "/"
             case .server(let profile): self.path = profile.basePath.isEmpty ? "/" : profile.basePath
             }
         }
@@ -38,9 +38,6 @@ final class BrowserModel: ObservableObject {
             switch location {
             case .local:
                 items = try LocalStore.list(path: path, in: location)
-            case .external(let folder):
-                try await ExternalFolderStore.shared.ensureIndexed(folder, at: path)
-                items = try LocalStore.list(path: path, in: location)
             case .server:
                 guard let provider else { return }
                 try await provider.connect()
@@ -54,15 +51,6 @@ final class BrowserModel: ObservableObject {
     }
 
     func refresh() async {
-        if case .external(let folder) = location {
-            do {
-                try await ExternalFolderStore.shared.reindex(folder, at: path)
-            } catch {
-                errorText = error.localizedDescription
-                items = []
-                return
-            }
-        }
         await load()
     }
 
@@ -71,7 +59,7 @@ final class BrowserModel: ObservableObject {
         guard !trimmed.isEmpty else { return }
         do {
             switch location {
-            case .local, .external:
+            case .local:
                 _ = try LocalStore.createDirectory(path: path, name: trimmed, in: location)
             case .server:
                 guard let provider else { return }
@@ -87,7 +75,7 @@ final class BrowserModel: ObservableObject {
         for item in targets {
             do {
                 switch location {
-                case .local, .external:
+                case .local:
                     try LocalStore.delete(item.path, in: location)
                 case .server:
                     guard let provider else { return }
@@ -107,7 +95,7 @@ final class BrowserModel: ObservableObject {
         guard !trimmed.isEmpty, trimmed != item.name else { return }
         do {
             switch location {
-            case .local, .external:
+            case .local:
                 try LocalStore.rename(path: item.path, to: trimmed, in: location)
             case .server:
                 guard let provider else { return }
@@ -119,14 +107,14 @@ final class BrowserModel: ObservableObject {
         }
     }
 
-    /// Copies picked files into local or external storage, or uploads them to a server.
+    /// Copies picked files into local storage or uploads them to a server.
     func importFiles(_ urls: [URL]) async {
         for url in urls {
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             do {
                 switch location {
-                case .local, .external:
+                case .local:
                     let targetDirectory = try LocalStore.scopedURL(path: path, in: location)
                     defer { targetDirectory.close() }
                     let name = try LocalStore.uniqueName(url.lastPathComponent,

@@ -215,7 +215,7 @@ struct DenoiseView: View {
                         Text("Nothing queued")
                             .font(.system(size: 14, weight: .semibold, design: .rounded))
                             .foregroundStyle(Theme.textPrimary)
-                        Text("Add RAW files, choose a model, then start the batch. Exports land in Files → Exports; use Save to Files to copy a DNG to an external SSD.")
+                        Text("Add RAW files, choose a model, then start the batch. Exports land in Files → Exports.")
                             .font(.system(size: 12, design: .rounded))
                             .foregroundStyle(Theme.textSecondary)
                     }
