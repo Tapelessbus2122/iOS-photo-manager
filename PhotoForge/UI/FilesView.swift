@@ -112,10 +112,9 @@ struct FilesView: View {
                 BrowserView(location: .external(folderToBrowse), path: "/")
             }
         }
-        .fullScreenCover(isPresented: $showExternalFolderPicker) {
+        .sheet(isPresented: $showExternalFolderPicker) {
             ExternalFolderPicker(onPick: handleExternalFolderSelection,
                                  onCancel: { showExternalFolderPicker = false })
-                .ignoresSafeArea()
         }
         .alert("External storage unavailable",
                isPresented: Binding(get: { externalFolderError != nil },
@@ -126,12 +125,8 @@ struct FilesView: View {
         }
     }
 
-    private func handleExternalFolderSelection(_ urls: [URL]) {
+    private func handleExternalFolderSelection(_ url: URL) {
         showExternalFolderPicker = false
-        guard urls.count == 1, let url = urls.first else {
-            externalFolderError = "Select only the SSD volume or one folder."
-            return
-        }
 
         isIndexingExternalDrive = true
         Task { @MainActor in
