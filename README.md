@@ -2,11 +2,23 @@
 
 An iPhone and iPad app for photographers who keep their negatives on a NAS.
 
-PhotoForge does three things:
+PhotoForge does four things:
 
 1. **RAW denoising with RawForge, exported as 16-bit linear DNG.** Batch import RAW files, pick one of the four TreeNet denoisers (`TreeNetDenoise`, `TreeNetDenoiseLight`, `TreeNetDenoiseSuperLight`, `TreeNetDenoiseHeavy`), and export uncompressed 16-bit LinearRaw DNG files.
 2. **Network storage.** Browse and transfer files over SMB (SMB2/3), FTP, SFTP and WebDAV, with credentials kept in the iOS keychain.
 3. **Fast file management.** Browse, rename, copy, move and delete files in local storage, external drives and network servers, with a destination picker and progress reporting.
+4. **Incremental backup.** Back up chosen files and folders between the device, external drives and NAS servers. A scan finds the files the destination does not have yet, and only those are copied.
+
+## Backup
+
+Open the **Backup** tab:
+
+1. Under **Back up from**, choose the device (On My iPhone, an external drive or a server), then tap **Choose Files and Folders** and tick what to back up. A ticked folder includes everything inside it.
+2. Under **Back up to**, choose the destination device and folder.
+3. Tap **Scan for Missing Files**. PhotoForge walks the selection and compares it with the destination, listing each destination folder once. A file counts as already backed up when a file with the same name exists in the same relative place.
+4. Tap **Back Up** to copy only the missing files. Folders that don't exist yet are created.
+
+Each selected item is copied into the destination folder under its own name, so backing up `DCIM` to `NAS:/Backups` fills `NAS:/Backups/DCIM/…`. Files are written under a hidden `.name.photoforge-partial` name and renamed once complete, so an interrupted backup never leaves a truncated file that the next scan would treat as backed up. Hidden files are skipped, and existing files at the destination are never changed or deleted. Keep the app open while a backup runs; the screen stays awake until it finishes.
 
 The app is written in SwiftUI, has no analytics and does all inference on device.
 

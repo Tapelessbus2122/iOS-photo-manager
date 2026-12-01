@@ -6,6 +6,7 @@ struct PhotoForgeApp: App {
     @StateObject private var drives = ExternalDriveStore.shared
     @StateObject private var queue = DenoiseQueue()
     @StateObject private var transfers = TransferManager()
+    @StateObject private var backup = BackupModel()
 
     init() {
         AppDiagnostics.record("app.started")
@@ -19,6 +20,7 @@ struct PhotoForgeApp: App {
                 .environmentObject(drives)
                 .environmentObject(queue)
                 .environmentObject(transfers)
+                .environmentObject(backup)
                 .preferredColorScheme(.dark)
                 .tint(Theme.accent)
         }

@@ -3,11 +3,18 @@ import SwiftUI
 struct RootView: View {
     @State private var selection: Tab = .files
     @EnvironmentObject private var transfers: TransferManager
+    @EnvironmentObject private var backup: BackupModel
 
     enum Tab: Hashable {
         case files
+        case backup
         case denoise
         case servers
+    }
+
+    private var bannerText: String? {
+        if let name = transfers.activeText { return "Transferring \(name)" }
+        return backup.bannerText
     }
 
     var body: some View {
@@ -17,6 +24,12 @@ struct RootView: View {
             }
             .tabItem { Label("Files", systemImage: "folder") }
             .tag(Tab.files)
+
+            NavigationStack {
+                BackupView()
+            }
+            .tabItem { Label("Backup", systemImage: "clock.arrow.circlepath") }
+            .tag(Tab.backup)
 
             NavigationStack {
                 DenoiseView()
@@ -31,10 +44,10 @@ struct RootView: View {
             .tag(Tab.servers)
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            if let text = transfers.activeText {
+            if let text = bannerText {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small).tint(Theme.accent)
-                    Text("Transferring \(text)")
+                    Text(text)
                         .font(.system(size: 12, weight: .medium, design: .rounded))
                         .foregroundStyle(Theme.textSecondary)
                     Spacer()
