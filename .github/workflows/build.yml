@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 env:
-  VERSION: "1.0.35"
+  VERSION: "1.1"
 
 jobs:
   build:
@@ -119,12 +119,13 @@ jobs:
           files: build/PhotoForge-${{ env.VERSION }}-unsigned.ipa
           fail_on_unmatched_files: true
           body: |
-            Unsigned iOS build of PhotoForge — RAW denoising with RawForge's TreeNet models, 16-bit linear DNG export, and external SSD / SMB / FTP / SFTP / WebDAV file management.
+            Unsigned iOS build of PhotoForge — RAW denoising with RawForge's TreeNet models, 16-bit linear DNG export, incremental backup, and external SSD / SMB / FTP / SFTP / WebDAV file management.
 
-            **Install:** the IPA is not code signed. Sideload it with AltStore, Sideloadly or Xcode using your own Apple ID, or sign it with your team before installing.
+            **Install:** the IPA is not code signed. Sideload it with AltStore, Sideloadly or Xcode using your own Apple ID, or sign it with your team before installing. In LiveContainer, turn on "Fix File Picker" (and leave "(Legacy) Fix File Picker" off) in PhotoForge's settings so external drives can be added.
 
             **Contents**
             - Batch RAW → 16-bit linear DNG denoise using TreeNetDenoise, Light, SuperLight and Heavy (Core ML, on-device)
-            - External drive (USB-C / Lightning SSD) support: add a drive once and browse, copy, move, rename, delete and import files directly on it
+            - Incremental backup between this device, external drives and NAS servers: choose files and folders, scan for what the destination is missing, and copy only those files
+            - External drive (USB-C / Lightning SSD) support: add a drive once and browse, copy, move, rename, delete and import files directly on it. PhotoForge warns when the install's signature or LiveContainer settings will stop iOS from handing it the drive
             - File browser with copy/move/rename/delete in local storage, external drives and transfers to SMB shares, FTP, SFTP and WebDAV
             - Server profiles with keychain-stored credentials and verified SFTP host keys
