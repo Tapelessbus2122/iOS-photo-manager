@@ -3,10 +3,8 @@ import UIKit
 import UniformTypeIdentifiers
 
 /// Grants access to an external drive or a folder on it. The document picker is
-/// presented modally from a transparent host controller (the way document
-/// pickers are designed to be shown) and accepts volumes and mount points in
-/// addition to plain folders, so the root of a USB-C / Lightning SSD can be
-/// selected — not just a folder inside it.
+/// presented modally from a transparent host controller and returns an in-place,
+/// security-scoped URL for the selected directory.
 struct DrivePicker: UIViewControllerRepresentable {
     let onPick: (URL) -> Void
     let onCancel: () -> Void
@@ -66,16 +64,19 @@ struct DrivePicker: UIViewControllerRepresentable {
             }
             didPresent = true
 
-            // `.mountPoint` / `.volume` cover the root of an external drive,
-            // which is not a `public.folder` and so is not selectable when the
-            // picker is limited to `.folder`.
-            let picker = UIDocumentPickerViewController(forOpeningContentTypes: [
-                .folder, .directory, .mountPoint, .volume
-            ])
+            // Apple's directory-grant API uses public.folder in open mode.
+            // Volume and mount-point types are not directory-grant document types.
+            let picker = UIDocumentPickerViewController(
+                documentTypes: [UTType.folder.identifier],
+                in: .open
+            )
             picker.allowsMultipleSelection = false
             picker.delegate = self
+            picker.modalPresentationStyle = .fullScreen
+            picker.presentationController?.delegate = self
             self.picker = picker
 
+            AppDiagnostics.record("external_picker.controller_created mode=open type=public.folder")
             AppDiagnostics.record("external_picker.picker_presenting")
             host.present(picker, animated: true) { [weak self] in
                 picker.presentationController?.delegate = self
@@ -85,22 +86,35 @@ struct DrivePicker: UIViewControllerRepresentable {
 
         func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
             record("delegate_selection_received url_count=\(urls.count)")
+            if urls.isEmpty { record("delegate_selection_empty") }
+            finish(controller, url: urls.first)
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentAt url: URL) {
+            record("legacy_delegate_selection_received")
+            finish(controller, url: url)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            record("delegate_cancelled")
+            finish(controller, url: nil)
+        }
+
+        private func finish(_ controller: UIDocumentPickerViewController, url: URL?) {
             guard !didFinish else { return }
             didFinish = true
-            guard let url = urls.first else {
-                record("delegate_selection_empty")
+
+            // Do not rely on UIKit to remove a picker nested in a SwiftUI sheet.
+            // Dismiss it explicitly before changing the sheet's presentation state.
+            record("dismissal_requested has_selection=\(url != nil)")
+            controller.dismiss(animated: true)
+
+            guard let url else {
                 parent.onCancel()
                 return
             }
             record("delegate_selection name=\(url.lastPathComponent) is_file_url=\(url.isFileURL)")
             parent.onPick(url)
-        }
-
-        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-            record("delegate_cancelled")
-            guard !didFinish else { return }
-            didFinish = true
-            parent.onCancel()
         }
 
         func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
