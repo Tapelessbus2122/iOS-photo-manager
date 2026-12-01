@@ -3,7 +3,7 @@ import UIKit
 import UniformTypeIdentifiers
 
 /// Grants access to an external drive or a folder on it. The document picker is
-/// presented modally from a transparent host controller and returns an in-place,
+/// isolated from the SwiftUI sheet hierarchy and returns an in-place,
 /// security-scoped URL for the selected directory.
 struct DrivePicker: UIViewControllerRepresentable {
     let onPick: (URL) -> Void
@@ -43,7 +43,9 @@ struct DrivePicker: UIViewControllerRepresentable {
     final class Coordinator: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
         private var parent: DrivePicker
         private weak var host: PickerHostController?
-        private weak var picker: UIDocumentPickerViewController?
+        private weak var previousKeyWindow: UIWindow?
+        private var pickerWindow: UIWindow?
+        private var picker: UIDocumentPickerViewController?
         private var didPresent = false
         private var didFinish = false
 
@@ -58,27 +60,39 @@ struct DrivePicker: UIViewControllerRepresentable {
 
         func presentPickerIfNeeded() {
             guard !didPresent, !didFinish else { return }
-            guard let host, host.viewIfLoaded?.window != nil else {
+            guard let host,
+                  let hostWindow = host.viewIfLoaded?.window,
+                  let windowScene = hostWindow.windowScene else {
                 AppDiagnostics.record("external_picker.host_not_ready")
                 return
             }
             didPresent = true
 
-            // Apple's directory-grant API uses public.folder in open mode.
-            // Volume and mount-point types are not directory-grant document types.
             let picker = UIDocumentPickerViewController(
-                documentTypes: [UTType.folder.identifier],
-                in: .open
+                forOpeningContentTypes: [.folder],
+                asCopy: false
             )
             picker.allowsMultipleSelection = false
             picker.delegate = self
             picker.modalPresentationStyle = .fullScreen
             picker.presentationController?.delegate = self
+
+            let pickerHost = UIViewController()
+            pickerHost.view.backgroundColor = .clear
+            let window = UIWindow(windowScene: windowScene)
+            window.frame = windowScene.coordinateSpace.bounds
+            window.backgroundColor = .clear
+            window.rootViewController = pickerHost
+            window.windowLevel = .alert
+
+            previousKeyWindow = hostWindow
+            pickerWindow = window
             self.picker = picker
 
-            AppDiagnostics.record("external_picker.controller_created mode=open type=public.folder")
+            AppDiagnostics.record("external_picker.controller_created mode=open type=public.folder dedicated_window=true")
             AppDiagnostics.record("external_picker.picker_presenting")
-            host.present(picker, animated: true) { [weak self] in
+            window.makeKeyAndVisible()
+            pickerHost.present(picker, animated: false) { [weak self] in
                 picker.presentationController?.delegate = self
                 self?.record("picker_presented")
             }
@@ -104,16 +118,15 @@ struct DrivePicker: UIViewControllerRepresentable {
             guard !didFinish else { return }
             didFinish = true
 
-            // Do not rely on UIKit to remove a picker nested in a SwiftUI sheet.
-            // Dismiss it explicitly before changing the sheet's presentation state.
             record("dismissal_requested has_selection=\(url != nil)")
-            controller.dismiss(animated: true)
+            controller.dismiss(animated: false)
+            tearDownPickerWindow()
 
             guard let url else {
                 parent.onCancel()
                 return
             }
-            record("delegate_selection name=\(url.lastPathComponent) is_file_url=\(url.isFileURL)")
+            record("delegate_selection_url url=\(url.absoluteString)")
             parent.onPick(url)
         }
 
@@ -121,7 +134,16 @@ struct DrivePicker: UIViewControllerRepresentable {
             record("presentation_controller_did_dismiss")
             guard !didFinish else { return }
             didFinish = true
+            tearDownPickerWindow()
             parent.onCancel()
+        }
+
+        private func tearDownPickerWindow() {
+            pickerWindow?.isHidden = true
+            pickerWindow = nil
+            picker = nil
+            previousKeyWindow?.makeKey()
+            previousKeyWindow = nil
         }
 
         private func record(_ event: String) {
