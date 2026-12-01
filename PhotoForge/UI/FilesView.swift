@@ -5,7 +5,6 @@ struct FilesView: View {
     @EnvironmentObject private var servers: ServerStore
     @EnvironmentObject private var drives: ExternalDriveStore
     @State private var showDiagnosticsShare = false
-    @State private var showDrivePicker = false
     @State private var diagnosticsExportURL: URL?
     @State private var errorAlertTitle = "Something went wrong"
     @State private var errorMessage: String?
@@ -34,9 +33,19 @@ struct FilesView: View {
             }
 
             Section {
+                if let warning = SigningIdentity.folderAccessWarning {
+                    Label {
+                        Text(warning)
+                            .font(.system(size: 12, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(Theme.danger)
+                    }
+                    .padding(.vertical, 4)
+                }
                 Button {
-                    AppDiagnostics.record("external_picker.open_button_tapped")
-                    showDrivePicker = true
+                    addExternalDrive()
                 } label: {
                     Label("Add External Drive", systemImage: "externaldrive.badge.plus")
                         .foregroundStyle(Theme.accent)
@@ -119,19 +128,6 @@ struct FilesView: View {
                 ShareSheet(items: [diagnosticsExportURL])
             }
         }
-        .sheet(isPresented: $showDrivePicker) {
-            DrivePicker(onPick: { url in
-                showDrivePicker = false
-                do {
-                    try drives.register(url: url)
-                } catch {
-                    errorAlertTitle = "External storage unavailable"
-                    errorMessage = error.localizedDescription
-                }
-            }, onCancel: {
-                showDrivePicker = false
-            })
-        }
         .alert(errorAlertTitle,
                isPresented: Binding(get: { errorMessage != nil },
                                     set: { if !$0 { errorMessage = nil } })) {
@@ -139,6 +135,33 @@ struct FilesView: View {
         } message: {
             Text(errorMessage ?? "")
         }
+    }
+
+    @MainActor
+    private func addExternalDrive() {
+        AppDiagnostics.record("external_picker.open_button_tapped")
+        let presented = DrivePicker.present { outcome in
+            switch outcome {
+            case .picked(let url):
+                do {
+                    try drives.register(url: url)
+                } catch {
+                    showDriveError(error.localizedDescription)
+                }
+            case .emptySelection:
+                showDriveError(SigningIdentity.folderAccessWarning
+                               ?? "iOS did not give PhotoForge access to that folder. Select it again in the Files picker.")
+            }
+        }
+        if !presented {
+            showDriveError("PhotoForge could not open the Files picker. Try again.")
+        }
+    }
+
+    @MainActor
+    private func showDriveError(_ message: String) {
+        errorAlertTitle = "External storage unavailable"
+        errorMessage = message
     }
 }
 

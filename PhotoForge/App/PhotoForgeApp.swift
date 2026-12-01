@@ -9,6 +9,7 @@ struct PhotoForgeApp: App {
 
     init() {
         AppDiagnostics.record("app.started")
+        AppDiagnostics.record("signing.identity \(SigningIdentity.diagnosticsLabel)")
     }
 
     var body: some Scene {
