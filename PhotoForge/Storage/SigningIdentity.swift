@@ -24,11 +24,30 @@ enum SigningIdentity {
         case unknown
     }
 
+    /// LiveContainer's per-app file picker settings for PhotoForge.
+    struct LiveContainerSettings: Equatable {
+        /// "Fix File Picker": hands the picker LiveContainer's own App ID, so
+        /// in-place grants reach the process PhotoForge actually runs in.
+        let fixFilePicker: Bool
+        /// "(Legacy) Fix File Picker": forces every picker to copy what is
+        /// picked, which rules out choosing a folder.
+        let legacyFixFilePicker: Bool
+    }
+
     static let current: Status = evaluate()
 
+    /// Set when PhotoForge runs as a LiveContainer guest. LiveContainer runs
+    /// guests in its own signed process but reports the guest's bundle ID, so a
+    /// mismatched signature is expected there and is fixed by its settings,
+    /// not by re-signing.
+    static let liveContainer: LiveContainerSettings? = readLiveContainerSettings()
+
     /// A user-facing explanation when iOS is expected to refuse in-place
-    /// folder access, or nil when the signature looks fine.
+    /// folder access, or nil when the setup looks fine.
     static var folderAccessWarning: String? {
+        if let liveContainer {
+            return liveContainerWarning(liveContainer)
+        }
         switch current {
         case .matching, .unknown:
             return nil
@@ -46,16 +65,57 @@ enum SigningIdentity {
     /// A label for the diagnostics log. The App ID is logged without its team
     /// ID prefix.
     static var diagnosticsLabel: String {
+        let status: String
         switch current {
         case .matching:
-            return "status=matching"
+            status = "status=matching"
         case let .mismatched(signedAppID, bundleID):
-            return "status=mismatched signed_app_id=\(signedAppID) bundle_id=\(bundleID)"
+            status = "status=mismatched signed_app_id=\(signedAppID) bundle_id=\(bundleID)"
         case let .wildcard(signedAppID, bundleID):
-            return "status=wildcard signed_app_id=\(signedAppID) bundle_id=\(bundleID)"
+            status = "status=wildcard signed_app_id=\(signedAppID) bundle_id=\(bundleID)"
         case .unknown:
-            return "status=unknown"
+            status = "status=unknown"
         }
+        guard let liveContainer else { return status }
+        return status + " live_container=true fix_file_picker=\(liveContainer.fixFilePicker)"
+            + " legacy_fix_file_picker=\(liveContainer.legacyFixFilePicker)"
+    }
+
+    private static func liveContainerWarning(_ settings: LiveContainerSettings) -> String? {
+        if settings.legacyFixFilePicker {
+            return "PhotoForge is running in LiveContainer with “(Legacy) Fix File Picker” turned on. "
+                + "That option makes the Files picker copy whatever you pick, and a drive can't be copied, so it is never added. "
+                + "In LiveContainer, open PhotoForge's settings, turn off “(Legacy) Fix File Picker” and turn on “Fix File Picker”, then relaunch PhotoForge and add the drive again."
+        }
+        if settings.fixFilePicker { return nil }
+        return "PhotoForge is running in LiveContainer, which gives the Files picker PhotoForge's bundle ID instead of LiveContainer's own, "
+            + "so iOS won't hand PhotoForge the folder you pick and the drive is never added. "
+            + "In LiveContainer, open PhotoForge's settings, turn on “Fix File Picker”, then relaunch PhotoForge and add the drive again."
+    }
+
+    /// Reads the guest settings LiveContainer exposes as class methods on
+    /// NSUserDefaults. Outside LiveContainer those methods do not exist.
+    private static func readLiveContainerSettings() -> LiveContainerSettings? {
+        typealias DictionaryGetter = @convention(c) (AnyClass, Selector) -> Unmanaged<NSDictionary>?
+        typealias FlagGetter = @convention(c) (AnyClass, Selector) -> Bool
+
+        let infoSelector = NSSelectorFromString("guestAppInfo")
+        guard let infoMethod = class_getClassMethod(UserDefaults.self, infoSelector) else { return nil }
+        let guestAppInfo = unsafeBitCast(method_getImplementation(infoMethod), to: DictionaryGetter.self)
+        guard let info = guestAppInfo(UserDefaults.self, infoSelector)?.takeUnretainedValue() as? [String: Any] else {
+            return nil
+        }
+
+        // SideStore's built-in LiveContainer always applies the App ID fix.
+        var isSideStore = false
+        let sideStoreSelector = NSSelectorFromString("isSideStore")
+        if let sideStoreMethod = class_getClassMethod(UserDefaults.self, sideStoreSelector) {
+            let getter = unsafeBitCast(method_getImplementation(sideStoreMethod), to: FlagGetter.self)
+            isSideStore = getter(UserDefaults.self, sideStoreSelector)
+        }
+
+        return LiveContainerSettings(fixFilePicker: (info["fixFilePickerNew"] as? Bool ?? false) || isSideStore,
+                                     legacyFixFilePicker: info["doSymlinkInbox"] as? Bool ?? false)
     }
 
     private static func evaluate() -> Status {

@@ -43,6 +43,12 @@ final class ExternalDriveStore: ObservableObject {
             AppDiagnostics.record("external_drive.register_access_denied")
             throw RemoteError.connection("PhotoForge could not access the selected folder.")
         }
+        // LiveContainer widens every picker to files as well as folders, so a
+        // tap on a file comes back as the selection.
+        guard (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true else {
+            AppDiagnostics.record("external_drive.register_not_directory")
+            throw RemoteError.connection("Select the drive itself or a folder on it, then tap Open.")
+        }
 
         // On iOS the bookmark is security scoped implicitly; `.withSecurityScope`
         // is macOS only, so create and resolve with the default options.
