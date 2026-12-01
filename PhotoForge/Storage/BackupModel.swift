@@ -24,8 +24,18 @@ struct BackupPlan {
     var checkedCount: Int
     /// Destination folders (relative, "/"-joined) that already exist.
     var existingFolders: Set<String>
+    /// Every source folder the scan walked, parents before children.
+    var sourceFolders: [BackupSourceFolder]
 
     var totalBytes: Int64 { files.reduce(0) { $0 + $1.size } }
+    /// Source files that are already at the destination.
+    var presentCount: Int { checkedCount - files.count }
+}
+
+/// A folder inside the selection, with its place below the destination.
+struct BackupSourceFolder: Sendable {
+    let sourcePath: String
+    let folder: [String]
 }
 
 struct BackupProgress {
@@ -54,10 +64,13 @@ struct BackupFailure: Identifiable {
 }
 
 struct BackupResult {
+    /// Files written to the destination (copied, or moved).
     var copied = 0
     var copiedBytes: Int64 = 0
     var failures: [BackupFailure] = []
     var cancelled = false
+    /// Emptied source folders removed after a move.
+    var removedFolders = 0
 }
 
 /// One directory entry, listed from any storage location.
@@ -67,24 +80,50 @@ private struct BackupEntry: Sendable {
     let size: Int64
 }
 
+/// A moved file reached the destination but its original stayed behind.
+private struct SourceNotRemovedError: LocalizedError {
+    let underlying: Error
+
+    var errorDescription: String? {
+        "Copied, but the original could not be removed: \(underlying.localizedDescription)"
+    }
+}
+
 /// Collects scan results while the source tree is walked.
 private final class BackupScanAccumulator {
     var files: [BackupFile] = []
     var checked = 0
     var folders = 0
     var existingFolders: Set<String> = [""]
+    var sourceFolders: [BackupSourceFolder] = []
 }
 
-/// Backs up selected files and folders from one storage location (this
-/// device, an external drive or a server) to a folder on another, copying
-/// only the files that are not already there.
+/// Backs up or moves selected files and folders from one storage location
+/// (this device, an external drive or a server) to a folder on another,
+/// transferring only the files that are not already there.
 ///
-/// A file counts as backed up when a file with the same name exists at the
+/// A file counts as present when a file with the same name exists at the
 /// same relative place under the destination folder. Each copy is written
 /// under a hidden partial name and renamed once complete, so an interrupted
-/// run never leaves a truncated file that a later scan would skip.
+/// run never leaves a truncated file that a later scan would skip. A move
+/// removes each source file only after its copy is complete, and leaves
+/// source files that were already at the destination in place.
 @MainActor
 final class BackupModel: ObservableObject {
+    enum Mode: String, CaseIterable, Identifiable {
+        case backup
+        case move
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .backup: return "Back Up"
+            case .move: return "Move"
+            }
+        }
+    }
+
     enum Phase: Equatable {
         case idle
         case scanning
@@ -93,6 +132,16 @@ final class BackupModel: ObservableObject {
         case finished
     }
 
+    @Published var mode: Mode = .backup {
+        didSet {
+            guard mode != oldValue else { return }
+            if isBusy {
+                mode = oldValue
+                return
+            }
+            resetResults()
+        }
+    }
     @Published var source: StorageLocation = .local {
         didSet {
             guard source != oldValue else { return }
@@ -109,6 +158,8 @@ final class BackupModel: ObservableObject {
     @Published private(set) var plan: BackupPlan?
     @Published private(set) var progress = BackupProgress()
     @Published private(set) var result: BackupResult?
+    /// The mode of the run in progress or last finished.
+    @Published private(set) var runningMode: Mode = .backup
     @Published var errorText: String?
 
     private var scanTask: Task<Void, Never>?
@@ -133,7 +184,8 @@ final class BackupModel: ObservableObject {
         case .scanning:
             return "Scanning for files to back up"
         case .running:
-            return "Backing up \(min(progress.completedFiles + 1, progress.totalFiles)) of \(progress.totalFiles) files"
+            let verb = runningMode == .move ? "Moving" : "Backing up"
+            return "\(verb) \(min(progress.completedFiles + 1, progress.totalFiles)) of \(progress.totalFiles) files"
         default:
             return nil
         }
@@ -214,7 +266,7 @@ final class BackupModel: ObservableObject {
         result = nil
         phase = .scanning
         scanStatus = "Starting…"
-        AppDiagnostics.record("backup.scan_started source=\(Self.kind(source)) destination=\(Self.kind(destination)) items=\(selection.count)")
+        AppDiagnostics.record("backup.scan_started mode=\(mode.rawValue) source=\(Self.kind(source)) destination=\(Self.kind(destination)) items=\(selection.count)")
         scanTask = Task { await runScan(destination: destination) }
     }
 
@@ -263,7 +315,8 @@ final class BackupModel: ObservableObject {
 
             plan = BackupPlan(files: accumulator.files,
                               checkedCount: accumulator.checked,
-                              existingFolders: accumulator.existingFolders)
+                              existingFolders: accumulator.existingFolders,
+                              sourceFolders: accumulator.sourceFolders)
             phase = .scanned
             AppDiagnostics.record("backup.scan_finished checked=\(accumulator.checked) missing=\(accumulator.files.count)")
         } catch is CancellationError {
@@ -287,6 +340,7 @@ final class BackupModel: ObservableObject {
                             destination: StorageLocation,
                             into accumulator: BackupScanAccumulator) async throws {
         try Task.checkCancellation()
+        accumulator.sourceFolders.append(BackupSourceFolder(sourcePath: sourcePath, folder: folder))
         let sourceEntries = try await listEntries(source, path: sourcePath)
         var destinationFiles = Set<String>()
         var destinationFolders = Set<String>()
@@ -333,13 +387,17 @@ final class BackupModel: ObservableObject {
 
     func startBackup() {
         guard phase == .scanned, let plan, !plan.files.isEmpty, let destination else { return }
+        let mode = self.mode
         phase = .running
+        runningMode = mode
         result = BackupResult()
         progress = BackupProgress(totalFiles: plan.files.count, totalBytes: plan.totalBytes)
         knownFolders = plan.existingFolders
         beginBackgroundWork()
-        AppDiagnostics.record("backup.started files=\(plan.files.count) bytes=\(plan.totalBytes)")
-        runTask = Task { await runBackup(plan.files, destination: destination) }
+        AppDiagnostics.record("backup.started mode=\(mode.rawValue) files=\(plan.files.count) bytes=\(plan.totalBytes)")
+        runTask = Task {
+            await runBackup(plan.files, sourceFolders: plan.sourceFolders, destination: destination, mode: mode)
+        }
     }
 
     func cancel() {
@@ -347,7 +405,8 @@ final class BackupModel: ObservableObject {
         runTask?.cancel()
     }
 
-    private func runBackup(_ files: [BackupFile], destination: StorageLocation) async {
+    private func runBackup(_ files: [BackupFile], sourceFolders: [BackupSourceFolder],
+                           destination: StorageLocation, mode: Mode) async {
         let source = self.source
         let root = Self.normalizedPath(destinationPath, in: destination)
         let sourceHeld = acquire(source)
@@ -374,10 +433,21 @@ final class BackupModel: ObservableObject {
                 progress.currentSize = file.size
                 progress.currentFraction = 0
                 do {
-                    try await copy(file, index: index, source: source, destination: destination,
-                                   root: root, rootURL: rootURL)
+                    switch mode {
+                    case .backup:
+                        try await copy(file, index: index, source: source, destination: destination,
+                                       root: root, rootURL: rootURL)
+                    case .move:
+                        try await move(file, index: index, source: source, destination: destination,
+                                       root: root, rootURL: rootURL)
+                    }
                     outcome.copied += 1
                     outcome.copiedBytes += file.size
+                } catch let error as SourceNotRemovedError {
+                    outcome.copied += 1
+                    outcome.copiedBytes += file.size
+                    outcome.failures.append(BackupFailure(path: file.relativePath, message: error.localizedDescription))
+                    AppDiagnostics.recordError("move.source_not_removed", error: error.underlying)
                 } catch is CancellationError {
                     outcome.cancelled = true
                     break
@@ -390,6 +460,12 @@ final class BackupModel: ObservableObject {
                 progress.currentFraction = 0
                 result = outcome
             }
+
+            if mode == .move && !outcome.cancelled {
+                outcome.removedFolders = await finishMovedFolders(sourceFolders, source: source,
+                                                                  destination: destination,
+                                                                  root: root, rootURL: rootURL)
+            }
         } catch {
             outcome.failures.append(BackupFailure(path: destination.title, message: error.localizedDescription))
             AppDiagnostics.recordError("backup.failed", error: error)
@@ -399,7 +475,128 @@ final class BackupModel: ObservableObject {
         plan = nil
         phase = .finished
         runTask = nil
-        AppDiagnostics.record("backup.finished copied=\(outcome.copied) failed=\(outcome.failures.count) cancelled=\(outcome.cancelled)")
+        AppDiagnostics.record("backup.finished mode=\(mode.rawValue) copied=\(outcome.copied) failed=\(outcome.failures.count) cancelled=\(outcome.cancelled) removed_folders=\(outcome.removedFolders)")
+    }
+
+    /// Moves one file. Within one device or server it is a rename; across
+    /// devices the file is copied first and the original is removed only
+    /// once the copy is complete.
+    private func move(_ file: BackupFile, index: Int, source: StorageLocation, destination: StorageLocation,
+                      root: String, rootURL: URL?) async throws {
+        if source == destination,
+           try await renameWithinLocation(file, location: source, root: root, rootURL: rootURL) {
+            progress.currentFraction = 1
+            return
+        }
+        try await copy(file, index: index, source: source, destination: destination, root: root, rootURL: rootURL)
+        do {
+            try await removeSourceFile(file, source: source)
+        } catch {
+            throw SourceNotRemovedError(underlying: error)
+        }
+    }
+
+    /// Returns false when the server cannot rename across the two paths (for
+    /// example between SMB shares), so the caller copies instead.
+    private func renameWithinLocation(_ file: BackupFile, location: StorageLocation,
+                                      root: String, rootURL: URL?) async throws -> Bool {
+        switch location {
+        case .local, .external:
+            guard let rootURL else { return false }
+            let sourceURL = try LocalStore.localURL(path: file.sourcePath, in: location)
+            let folderURL = file.folder.reduce(rootURL) { $0.appendingPathComponent($1, isDirectory: true) }
+            let finalURL = folderURL.appendingPathComponent(file.name)
+            try await Task.detached(priority: .userInitiated) {
+                try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+                try FileManager.default.moveItem(at: sourceURL, to: finalURL)
+            }.value
+            return true
+        case .server(let profile):
+            let server = provider(profile)
+            let folderPath = try await ensureRemoteFolder(file.folder, root: root, provider: server)
+            do {
+                try await server.move(from: file.sourcePath, to: RemotePath.join(folderPath, file.name))
+                return true
+            } catch {
+                AppDiagnostics.recordError("move.rename_failed", error: error)
+                return false
+            }
+        }
+    }
+
+    private func removeSourceFile(_ file: BackupFile, source: StorageLocation) async throws {
+        switch source {
+        case .local, .external:
+            let url = try LocalStore.localURL(path: file.sourcePath, in: source)
+            try await Task.detached(priority: .utility) {
+                try FileManager.default.removeItem(at: url)
+            }.value
+        case .server(let profile):
+            try await provider(profile).remove(path: file.sourcePath, isDirectory: false)
+        }
+    }
+
+    /// After a move, recreates the moved folders at the destination (so empty
+    /// folders survive) and then removes source folders the move left empty,
+    /// deepest first. Folders that still hold files are kept.
+    private func finishMovedFolders(_ folders: [BackupSourceFolder], source: StorageLocation,
+                                    destination: StorageLocation, root: String, rootURL: URL?) async -> Int {
+        for folder in folders {
+            do {
+                if let rootURL {
+                    let url = folder.folder.reduce(rootURL) { $0.appendingPathComponent($1, isDirectory: true) }
+                    try await Task.detached(priority: .utility) {
+                        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+                    }.value
+                } else if case .server(let profile) = destination {
+                    _ = try await ensureRemoteFolder(folder.folder, root: root, provider: provider(profile))
+                }
+            } catch {
+                AppDiagnostics.recordError("move.create_folder_failed", error: error)
+            }
+        }
+
+        var removed = 0
+        for folder in folders.reversed() where Self.isRemovableFolder(folder.sourcePath, in: source) {
+            do {
+                if try await removeFolderIfEmpty(folder.sourcePath, in: source) {
+                    removed += 1
+                }
+            } catch {
+                AppDiagnostics.recordError("move.remove_folder_failed", error: error)
+            }
+        }
+        return removed
+    }
+
+    private func removeFolderIfEmpty(_ path: String, in location: StorageLocation) async throws -> Bool {
+        switch location {
+        case .local, .external:
+            let url = try LocalStore.localURL(path: path, in: location)
+            return try await Task.detached(priority: .utility) {
+                try Self.removeDirectoryIfEmpty(url)
+            }.value
+        case .server(let profile):
+            let server = provider(profile)
+            guard try await server.list(path: path).isEmpty else { return false }
+            try await server.remove(path: path, isDirectory: true)
+            return true
+        }
+    }
+
+    /// Never removes a location's top folder or an SMB share.
+    private static func isRemovableFolder(_ path: String, in location: StorageLocation) -> Bool {
+        guard !path.isEmpty, path != "/" else { return false }
+        switch location {
+        case .local:
+            return path != LocalStore.root.path
+        case .external:
+            return true
+        case .server(let profile):
+            if path == profile.basePath { return false }
+            if profile.kind == .smb && RemotePath.parent(of: path) == "/" { return false }
+            return true
+        }
     }
 
     private func copy(_ file: BackupFile, index: Int, source: StorageLocation, destination: StorageLocation,
@@ -521,7 +718,12 @@ final class BackupModel: ObservableObject {
             let root = Self.normalizedPath(destinationPath, in: destination)
             for item in selection where item.isDirectory {
                 if root == item.path || Self.isDescendant(root, of: item.path) {
-                    return "The destination is inside “\(item.name)”, which is being backed up. Choose a folder outside it."
+                    return "The destination is inside “\(item.name)”, which is being \(mode == .move ? "moved" : "backed up"). Choose a folder outside it."
+                }
+            }
+            if mode == .move {
+                for item in selection where RemotePath.parent(of: item.path) == root {
+                    return "“\(item.name)” is already in that folder. Choose a different destination."
                 }
             }
         }
@@ -640,6 +842,12 @@ final class BackupModel: ObservableObject {
     nonisolated private static func prepareFilesystemTarget(folder: URL, partial: URL) throws {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try? FileManager.default.removeItem(at: partial)
+    }
+
+    nonisolated private static func removeDirectoryIfEmpty(_ url: URL) throws -> Bool {
+        guard try FileManager.default.contentsOfDirectory(atPath: url.path).isEmpty else { return false }
+        try FileManager.default.removeItem(at: url)
+        return true
     }
 
     nonisolated private static func copyFilesystem(from source: URL, to final: URL, via partial: URL) throws {

@@ -1,17 +1,21 @@
 import SwiftUI
 
-/// Backs up chosen files and folders from one storage location to a folder
-/// on another, copying only what the destination does not have yet.
+/// Backs up or moves chosen files and folders from one storage location to a
+/// folder on another, transferring only what the destination does not have.
 struct BackupView: View {
     @EnvironmentObject private var backup: BackupModel
     @EnvironmentObject private var servers: ServerStore
     @EnvironmentObject private var drives: ExternalDriveStore
     @State private var showDestinationPicker = false
+    @State private var confirmMove = false
 
     private let missingListLimit = 200
 
+    private var isMove: Bool { backup.mode == .move }
+
     var body: some View {
         List {
+            modeSection
             sourceSection
             destinationSection
             actionSection
@@ -21,21 +25,50 @@ struct BackupView: View {
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .background(Theme.background)
-        .navigationTitle("Backup")
+        .navigationTitle(backup.mode.title)
         .sheet(isPresented: $showDestinationPicker) {
             DestinationPicker(initial: backup.destination ?? .local,
                               initialPath: backup.destination == nil ? "/" : backup.destinationPath,
-                              isMove: false,
-                              title: "Back Up To") { location, path in
+                              isMove: isMove,
+                              title: isMove ? "Move To" : "Back Up To") { location, path in
                 backup.setDestination(location, path: path)
             }
         }
-        .alert("Backup",
+        .alert(backup.mode.title,
                isPresented: Binding(get: { backup.errorText != nil },
                                     set: { if !$0 { backup.errorText = nil } })) {
             Button("OK", role: .cancel) { backup.errorText = nil }
         } message: {
             Text(backup.errorText ?? "")
+        }
+        .alert(moveConfirmationTitle, isPresented: $confirmMove) {
+            Button("Move", role: .destructive) { backup.startBackup() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Each file is removed from \(backup.source.title) once its copy in \(backup.destination?.title ?? "the destination") is complete. Files already at the destination stay where they are.")
+        }
+    }
+
+    private var moveConfirmationTitle: String {
+        let count = backup.plan?.files.count ?? 0
+        return "Move \(count) File\(count == 1 ? "" : "s")?"
+    }
+
+    // MARK: Mode
+
+    private var modeSection: some View {
+        Section {
+            Picker("Mode", selection: $backup.mode) {
+                ForEach(BackupModel.Mode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .disabled(backup.isBusy)
+        } footer: {
+            Text(isMove
+                 ? "Moves the files the destination doesn't have yet. Each file is removed from the source once its copy is complete; files already at the destination stay in the source."
+                 : "Copies the files the destination doesn't have yet. Nothing is removed from the source.")
         }
     }
 
@@ -100,9 +133,11 @@ struct BackupView: View {
             .onDelete { offsets in backup.removeSelection(at: offsets) }
             .deleteDisabled(backup.isBusy)
         } header: {
-            SectionLabel(text: "Back up from")
+            SectionLabel(text: isMove ? "Move from" : "Back up from")
         } footer: {
-            Text("Selected folders are backed up with everything inside them. Hidden files are skipped.")
+            Text(isMove
+                 ? "Selected folders are moved with everything inside them, and removed once they're empty. Hidden files are skipped and stay in the source."
+                 : "Selected folders are backed up with everything inside them. Hidden files are skipped.")
         }
     }
 
@@ -125,9 +160,9 @@ struct BackupView: View {
             }
             .disabled(backup.isBusy)
         } header: {
-            SectionLabel(text: "Back up to")
+            SectionLabel(text: isMove ? "Move to" : "Back up to")
         } footer: {
-            Text("Each selected item is copied into this folder under its own name. A file counts as backed up when a file with the same name is already in the same place.")
+            Text("Each selected item goes into this folder under its own name. A file counts as already there when a file with the same name is in the same place.")
         }
     }
 
@@ -147,16 +182,22 @@ struct BackupView: View {
 
             case .running:
                 runningProgress
-                Button("Stop Backup", role: .destructive) { backup.cancel() }
+                Button(backup.runningMode == .move ? "Stop Moving" : "Stop Backup", role: .destructive) {
+                    backup.cancel()
+                }
 
             case .scanned:
                 if let plan = backup.plan {
                     planSummary(plan)
                     if !plan.files.isEmpty {
                         Button {
-                            backup.startBackup()
+                            if isMove {
+                                confirmMove = true
+                            } else {
+                                backup.startBackup()
+                            }
                         } label: {
-                            Text("Back Up \(plan.files.count) File\(plan.files.count == 1 ? "" : "s")")
+                            Text("\(backup.mode.title) \(plan.files.count) File\(plan.files.count == 1 ? "" : "s")")
                         }
                         .buttonStyle(PrimaryButtonStyle())
                     }
@@ -170,13 +211,13 @@ struct BackupView: View {
                 scanButton(title: "Scan Again")
 
             case .idle:
-                scanButton(title: "Scan for Missing Files")
+                scanButton(title: isMove ? "Scan for Files to Move" : "Scan for Missing Files")
             }
         } header: {
-            SectionLabel(text: "Backup")
+            SectionLabel(text: backup.mode.title)
         } footer: {
             if backup.isBusy {
-                Text("Keep PhotoForge open until the backup finishes. iOS pauses apps in the background.")
+                Text("Keep PhotoForge open until it finishes. iOS pauses apps in the background.")
             }
         }
     }
@@ -196,7 +237,7 @@ struct BackupView: View {
         return VStack(alignment: .leading, spacing: 8) {
             ProgressView(value: progress.fraction)
                 .tint(Theme.accent)
-            Text("Copying \(progress.currentName)")
+            Text("\(backup.runningMode == .move ? "Moving" : "Copying") \(progress.currentName)")
                 .font(.system(size: 13, weight: .medium, design: .rounded))
                 .foregroundStyle(Theme.textPrimary)
                 .lineLimit(1)
@@ -210,49 +251,63 @@ struct BackupView: View {
 
     @ViewBuilder
     private func planSummary(_ plan: BackupPlan) -> some View {
+        let destinationTitle = backup.destination?.title ?? "the destination"
         if plan.files.isEmpty {
             VStack(alignment: .leading, spacing: 4) {
-                Label("Everything is already backed up", systemImage: "checkmark.circle.fill")
+                Label(isMove ? "Nothing to move" : "Everything is already backed up",
+                      systemImage: "checkmark.circle.fill")
                     .font(.system(size: 14, weight: .semibold, design: .rounded))
                     .foregroundStyle(Theme.success)
-                Text("All \(plan.checkedCount) file\(plan.checkedCount == 1 ? " is" : "s are") already in \(backup.destination?.title ?? "the destination").")
+                Text("All \(plan.checkedCount) file\(plan.checkedCount == 1 ? " is" : "s are") already in \(destinationTitle).")
                     .font(.system(size: 12, design: .rounded))
                     .foregroundStyle(Theme.textSecondary)
             }
             .padding(.vertical, 4)
         } else {
             VStack(alignment: .leading, spacing: 4) {
-                Text("\(plan.files.count) of \(plan.checkedCount) files are missing")
+                Text(isMove
+                     ? "\(plan.files.count) of \(plan.checkedCount) files will be moved"
+                     : "\(plan.files.count) of \(plan.checkedCount) files are missing")
                     .font(.system(size: 14, weight: .semibold, design: .rounded))
                     .foregroundStyle(Theme.textPrimary)
-                Text("\(plan.totalBytes.byteString) to copy to \(backup.destination?.title ?? "the destination")")
+                Text("\(plan.totalBytes.byteString) to \(isMove ? "move" : "copy") to \(destinationTitle)")
                     .font(.system(size: 12, design: .rounded))
                     .foregroundStyle(Theme.textSecondary)
+                if isMove && plan.presentCount > 0 {
+                    Text("\(plan.presentCount) file\(plan.presentCount == 1 ? " is" : "s are") already in \(destinationTitle) and will stay in \(backup.source.title).")
+                        .font(.system(size: 12, design: .rounded))
+                        .foregroundStyle(Theme.textSecondary)
+                }
             }
             .padding(.vertical, 4)
         }
     }
 
     private func resultSummary(_ result: BackupResult) -> some View {
+        let moved = backup.runningMode == .move
+        let noun = moved ? "Move" : "Backup"
         let title: String
         let symbol: String
         let tint: Color
         if result.cancelled {
-            title = "Backup stopped"
+            title = "\(noun) stopped"
             symbol = "stop.circle.fill"
             tint = Theme.textSecondary
         } else if result.failures.isEmpty {
-            title = "Backup complete"
+            title = "\(noun) complete"
             symbol = "checkmark.circle.fill"
             tint = Theme.success
         } else {
-            title = "Backup finished with errors"
+            title = "\(noun) finished with errors"
             symbol = "exclamationmark.triangle.fill"
             tint = Theme.danger
         }
-        var detail = "Copied \(result.copied) file\(result.copied == 1 ? "" : "s") (\(result.copiedBytes.byteString))."
+        var detail = "\(moved ? "Moved" : "Copied") \(result.copied) file\(result.copied == 1 ? "" : "s") (\(result.copiedBytes.byteString))."
         if !result.failures.isEmpty {
-            detail += " \(result.failures.count) could not be copied."
+            detail += " \(result.failures.count) need\(result.failures.count == 1 ? "s" : "") attention."
+        }
+        if moved && result.removedFolders > 0 {
+            detail += " Removed \(result.removedFolders) emptied folder\(result.removedFolders == 1 ? "" : "s") from the source."
         }
         return VStack(alignment: .leading, spacing: 4) {
             Label(title, systemImage: symbol)
@@ -290,7 +345,7 @@ struct BackupView: View {
                         .foregroundStyle(Theme.textSecondary)
                 }
             } header: {
-                SectionLabel(text: "Missing at destination")
+                SectionLabel(text: isMove ? "To move" : "Missing at destination")
             }
         }
     }
@@ -312,9 +367,9 @@ struct BackupView: View {
                     }
                 }
             } header: {
-                SectionLabel(text: "Not backed up")
+                SectionLabel(text: "Needs attention")
             } footer: {
-                Text("Scan again to retry these files.")
+                Text("Scan again to retry files that weren't copied.")
             }
         }
     }

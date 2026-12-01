@@ -28,7 +28,7 @@ struct RootView: View {
             NavigationStack {
                 BackupView()
             }
-            .tabItem { Label("Backup", systemImage: "clock.arrow.circlepath") }
+            .tabItem { Label("Transfer", systemImage: "arrow.left.arrow.right") }
             .tag(Tab.backup)
 
             NavigationStack {
