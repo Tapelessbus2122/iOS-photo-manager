@@ -43,13 +43,18 @@ enum SigningIdentity {
         }
     }
 
-    /// A short, identifier-free label for the diagnostics log.
+    /// A label for the diagnostics log. The App ID is logged without its team
+    /// ID prefix.
     static var diagnosticsLabel: String {
         switch current {
-        case .matching: return "status=matching"
-        case .mismatched: return "status=mismatched"
-        case .wildcard: return "status=wildcard"
-        case .unknown: return "status=unknown"
+        case .matching:
+            return "status=matching"
+        case let .mismatched(signedAppID, bundleID):
+            return "status=mismatched signed_app_id=\(signedAppID) bundle_id=\(bundleID)"
+        case let .wildcard(signedAppID, bundleID):
+            return "status=wildcard signed_app_id=\(signedAppID) bundle_id=\(bundleID)"
+        case .unknown:
+            return "status=unknown"
         }
     }
 

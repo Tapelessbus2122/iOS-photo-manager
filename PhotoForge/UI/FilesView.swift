@@ -151,6 +151,12 @@ struct FilesView: View {
             case .emptySelection:
                 showDriveError(SigningIdentity.folderAccessWarning
                                ?? "iOS did not give PhotoForge access to that folder. Select it again in the Files picker.")
+            case .cancelled:
+                // iOS reports a refused in-place grant after "Open" as a
+                // cancel, so explain it when the signature is the known cause.
+                if let warning = SigningIdentity.folderAccessWarning {
+                    showDriveError(warning)
+                }
             }
         }
         if !presented {

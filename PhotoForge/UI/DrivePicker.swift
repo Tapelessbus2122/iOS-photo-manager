@@ -17,6 +17,9 @@ final class DrivePicker: NSObject, UIDocumentPickerDelegate {
         /// iOS reported a selection but handed over no URL, which is how a
         /// refused in-place access grant shows up.
         case emptySelection
+        /// The picker closed without a selection: the user tapped Cancel, or
+        /// iOS refused the in-place grant after "Open" and reported a cancel.
+        case cancelled
     }
 
     /// Keeps the delegate alive while its picker is on screen; the picker only
@@ -31,8 +34,8 @@ final class DrivePicker: NSObject, UIDocumentPickerDelegate {
         self.onFinish = onFinish
     }
 
-    /// Presents the folder picker. `onFinish` is not called when the user
-    /// cancels. Returns false when there is no view controller to present from.
+    /// Presents the folder picker. Returns false when there is no view
+    /// controller to present from.
     @discardableResult
     static func present(onFinish: @escaping @MainActor (Outcome) -> Void) -> Bool {
         if let active {
@@ -77,12 +80,12 @@ final class DrivePicker: NSObject, UIDocumentPickerDelegate {
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
         Self.record("delegate_cancelled")
-        finish(controller, outcome: nil)
+        finish(controller, outcome: .cancelled)
     }
 
     // MARK: Private
 
-    private func finish(_ controller: UIDocumentPickerViewController, outcome: Outcome?) {
+    private func finish(_ controller: UIDocumentPickerViewController, outcome: Outcome) {
         guard !didFinish else { return }
         didFinish = true
         if Self.active === self { Self.active = nil }
@@ -102,8 +105,7 @@ final class DrivePicker: NSObject, UIDocumentPickerDelegate {
         }
     }
 
-    private func deliver(_ outcome: Outcome?) {
-        guard let outcome else { return }
+    private func deliver(_ outcome: Outcome) {
         onFinish(outcome)
     }
 
