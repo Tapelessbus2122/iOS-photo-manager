@@ -263,6 +263,16 @@ struct BrowserView: View {
 
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
+        if let drive = model.location.drive {
+            ToolbarItem(placement: .topBarTrailing) {
+                NavigationLink {
+                    DrivePhotoView(drive: drive)
+                } label: {
+                    Image(systemName: "square.grid.3x3")
+                }
+                .accessibilityLabel("Photo view")
+            }
+        }
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
                 Button {

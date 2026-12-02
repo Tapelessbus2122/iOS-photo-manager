@@ -104,6 +104,11 @@ final class ExternalDriveIndex {
         snapshot(for: drive)?.folders[path]?.map(\.remoteItem)
     }
 
+    func allPhotos(on drive: ExternalDrive) async throws -> [RemoteItem] {
+        try await ensureIndexed(drive)
+        return (snapshot(for: drive)?.photos ?? []).map(\.remoteItem)
+    }
+
     func searchPhotos(on drive: ExternalDrive, query: String) async throws -> [RemoteItem] {
         guard !query.isEmpty else { return [] }
         try await ensureIndexed(drive)
