@@ -1,0 +1,545 @@
+import SwiftUI
+import ImageIO
+import UIKit
+import MapKit
+
+struct PhotoAnnotation: Codable {
+    var rating = 0
+    var rejected = false
+    var event = ""
+    var track = ""
+    var session = ""
+    var carNumber = ""
+    var driver = ""
+    var corner = ""
+    var captureDetails = ""
+
+    var searchableText: String {
+        [event, track, session, carNumber, driver, corner, captureDetails]
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+}
+
+@MainActor
+enum PhotoAnnotationStore {
+    private static let fileURL = FileManager.default
+        .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("PhotoForge", isDirectory: true)
+        .appendingPathComponent("photo-catalog.json")
+
+    private static var annotations: [String: PhotoAnnotation] = loadAll()
+
+    static func annotation(for item: RemoteItem, in location: StorageLocation) -> PhotoAnnotation {
+        annotations[key(for: item, in: location)] ?? PhotoAnnotation()
+    }
+
+    static func searchResults(query: String, in location: StorageLocation) -> [RemoteItem] {
+        guard !query.isEmpty else { return [] }
+        let prefix = "\(location.id)|"
+        return annotations.compactMap { storedKey, annotation in
+            guard storedKey.hasPrefix(prefix),
+                  annotation.searchableText.localizedCaseInsensitiveContains(query) else { return nil }
+            let path = String(storedKey.dropFirst(prefix.count))
+            let name = RemotePath.lastComponent(path)
+            let ext = URL(fileURLWithPath: name).pathExtension.uppercased()
+            guard ["DNG", "CR2", "CR3", "NEF", "ARW", "RAF", "ORF", "RW2",
+                   "TIF", "TIFF", "JPG", "JPEG", "HEIC", "PNG"].contains(ext) else { return nil }
+            return RemoteItem(name: name, path: path, isDirectory: false, size: 0, modified: nil)
+        }
+    }
+
+    static func save(_ annotation: PhotoAnnotation, for item: RemoteItem, in location: StorageLocation) throws {
+        var updated = annotations
+        updated[key(for: item, in: location)] = annotation
+        try persist(updated)
+        annotations = updated
+    }
+
+    static func renameAnnotation(for item: RemoteItem, to newPath: String, in location: StorageLocation) throws {
+        let oldKey = key(for: item, in: location)
+        guard let annotation = annotations[oldKey] else { return }
+        let newItem = RemoteItem(name: RemotePath.lastComponent(newPath),
+                                 path: newPath,
+                                 isDirectory: item.isDirectory,
+                                 size: item.size,
+                                 modified: item.modified)
+        var updated = annotations
+        updated.removeValue(forKey: oldKey)
+        updated[key(for: newItem, in: location)] = annotation
+        try persist(updated)
+        annotations = updated
+    }
+
+    private static func persist(_ annotations: [String: PhotoAnnotation]) throws {
+        let directory = fileURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(annotations)
+        try data.write(to: fileURL, options: .atomic)
+    }
+
+    private static func key(for item: RemoteItem, in location: StorageLocation) -> String {
+        "\(location.id)|\(item.path)"
+    }
+
+    private static func loadAll() -> [String: PhotoAnnotation] {
+        guard let data = try? Data(contentsOf: fileURL),
+              let decoded = try? JSONDecoder().decode([String: PhotoAnnotation].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+}
+
+private struct GPXTrackPoint: Codable, Identifiable {
+    let time: Date
+    let latitude: Double
+    let longitude: Double
+
+    var id: TimeInterval { time.timeIntervalSince1970 }
+    var coordinate: CLLocationCoordinate2D { CLLocationCoordinate2D(latitude: latitude, longitude: longitude) }
+}
+
+@MainActor
+private enum GPXTrackStore {
+    private static let trackURL = FileManager.default
+        .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("PhotoForge", isDirectory: true)
+        .appendingPathComponent("motorsport-track.json")
+
+    static func load() throws -> [GPXTrackPoint] {
+        guard FileManager.default.fileExists(atPath: trackURL.path) else { return [] }
+        let data = try Data(contentsOf: trackURL)
+        return try JSONDecoder().decode([GPXTrackPoint].self, from: data)
+    }
+
+    static func importTrack(from url: URL) throws -> [GPXTrackPoint] {
+        let parserDelegate = GPXParser()
+        let parser = XMLParser(contentsOf: url)
+        guard let parser else { throw CocoaError(.fileReadCorruptFile) }
+        parser.delegate = parserDelegate
+        guard parser.parse() else {
+            throw parser.parserError ?? CocoaError(.fileReadCorruptFile)
+        }
+        guard !parserDelegate.points.isEmpty else {
+            throw RemoteError.protocolError("The GPX file contains no timestamped track points.")
+        }
+        let directory = trackURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try JSONEncoder().encode(parserDelegate.points).write(to: trackURL, options: .atomic)
+        return parserDelegate.points
+    }
+
+    static func nearestPoint(to date: Date, in points: [GPXTrackPoint]) -> (GPXTrackPoint, TimeInterval)? {
+        guard let nearest = points.min(by: {
+            abs($0.time.timeIntervalSince(date)) < abs($1.time.timeIntervalSince(date))
+        }) else { return nil }
+        let delta = abs(nearest.time.timeIntervalSince(date))
+        return delta <= 10 ? (nearest, delta) : nil
+    }
+}
+
+private final class GPXParser: NSObject, XMLParserDelegate {
+    private(set) var points: [GPXTrackPoint] = []
+    private var latitude: Double?
+    private var longitude: Double?
+    private var timeText = ""
+
+    func parser(_ parser: XMLParser,
+                didStartElement elementName: String,
+                namespaceURI: String?,
+                qualifiedName qName: String?,
+                attributes attributeDict: [String: String] = [:]) {
+        if elementName == "trkpt" || elementName == "rtept" || elementName == "wpt" {
+            latitude = attributeDict["lat"].flatMap(Double.init)
+            longitude = attributeDict["lon"].flatMap(Double.init)
+            timeText = ""
+        } else if elementName == "time" {
+            timeText = ""
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        timeText += string
+    }
+
+    func parser(_ parser: XMLParser,
+                didEndElement elementName: String,
+                namespaceURI: String?,
+                qualifiedName qName: String?) {
+        guard elementName == "trkpt" || elementName == "rtept" || elementName == "wpt",
+              let latitude, let longitude,
+              (-90...90).contains(latitude), (-180...180).contains(longitude),
+              let date = Self.parseDate(timeText.trimmingCharacters(in: .whitespacesAndNewlines)) else { return }
+        points.append(GPXTrackPoint(time: date, latitude: latitude, longitude: longitude))
+        self.latitude = nil
+        self.longitude = nil
+    }
+
+    private static func parseDate(_ text: String) -> Date? {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: text) { return date }
+        return ISO8601DateFormatter().date(from: text)
+    }
+}
+
+struct PhotoReviewView: View {
+    let item: RemoteItem
+    let location: StorageLocation
+
+    @State private var image: UIImage?
+    @State private var metadata: [(String, String)] = []
+    @State private var annotation = PhotoAnnotation()
+    @State private var isLoading = true
+    @State private var errorText: String?
+    @State private var saveMessage: String?
+    @State private var temporaryURL: URL?
+    @State private var showGPXPicker = false
+    @State private var trackPoints: [GPXTrackPoint] = []
+    @State private var captureDate: Date?
+    @State private var captureCoordinate: CLLocationCoordinate2D?
+    @State private var exifCoordinate: CLLocationCoordinate2D?
+    @State private var gpxMatch: (point: GPXTrackPoint, delta: TimeInterval)?
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Group {
+                    if let image {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: .infinity)
+                    } else if isLoading {
+                        ProgressView().frame(maxWidth: .infinity, minHeight: 220)
+                    } else {
+                        ContentUnavailableView("Preview unavailable", systemImage: "photo")
+                    }
+                }
+                .background(Theme.surface)
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+
+                cullingCard
+                motorsportCard
+
+                gpsCard
+
+                if !metadata.isEmpty {
+                    Card {
+                        VStack(alignment: .leading, spacing: 9) {
+                            SectionLabel(text: "Capture details")
+                            ForEach(metadata.indices, id: \.self) { index in
+                                let (key, value) = metadata[index]
+                                HStack(alignment: .firstTextBaseline) {
+                                    Text(key).foregroundStyle(Theme.textSecondary)
+                                    Spacer()
+                                    Text(value)
+                                        .foregroundStyle(Theme.textPrimary)
+                                        .multilineTextAlignment(.trailing)
+                                }
+                                .font(.system(size: 12, design: .rounded))
+                            }
+                        }
+                    }
+                }
+
+                if let errorText {
+                    Text(errorText)
+                        .font(.system(size: 12, design: .rounded))
+                        .foregroundStyle(Theme.danger)
+                }
+                if let saveMessage {
+                    Text(saveMessage)
+                        .font(.system(size: 12, design: .rounded))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                Text("Ratings and tags are stored in PhotoForge on this device; photo files are not changed.")
+                    .font(.system(size: 11, design: .rounded))
+                    .foregroundStyle(Theme.textSecondary)
+            }
+            .padding(16)
+        }
+        .background(Theme.background)
+        .navigationTitle(item.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Save") { saveAnnotation() }
+                    .disabled(isLoading)
+            }
+        }
+        .task {
+            annotation = PhotoAnnotationStore.annotation(for: item, in: location)
+            do {
+                trackPoints = try GPXTrackStore.load()
+            } catch {
+                errorText = "Could not load the saved GPX track: \(error.localizedDescription)"
+            }
+            await loadPreview()
+        }
+        .sheet(isPresented: $showGPXPicker) {
+            DocumentPicker(multiple: false, onPick: { urls in
+                showGPXPicker = false
+                guard let url = urls.first else { return }
+                do {
+                    defer { try? FileManager.default.removeItem(at: url) }
+                    trackPoints = try GPXTrackStore.importTrack(from: url)
+                    updateGPXMatch()
+                    errorText = nil
+                } catch {
+                    errorText = "Could not import GPX track: \(error.localizedDescription)"
+                }
+            }, onCancel: { showGPXPicker = false })
+        }
+        .onDisappear {
+            if let temporaryURL {
+                try? FileManager.default.removeItem(at: temporaryURL)
+            }
+        }
+    }
+
+    private var cullingCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 12) {
+                SectionLabel(text: "Cull")
+                HStack(spacing: 8) {
+                    ForEach(1...5, id: \.self) { rating in
+                        Button {
+                            annotation.rating = annotation.rating == rating ? 0 : rating
+                        } label: {
+                            Image(systemName: rating <= annotation.rating ? "star.fill" : "star")
+                                .foregroundStyle(Theme.accent)
+                                .font(.system(size: 22))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer()
+                    Button {
+                        annotation.rejected.toggle()
+                    } label: {
+                        Label(annotation.rejected ? "Rejected" : "Reject",
+                              systemImage: annotation.rejected ? "xmark.circle.fill" : "xmark.circle")
+                            .foregroundStyle(annotation.rejected ? Theme.danger : Theme.textSecondary)
+                    }
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private var motorsportCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 10) {
+                SectionLabel(text: "Shoot tags")
+                catalogField("Event", text: $annotation.event)
+                catalogField("Track", text: $annotation.track)
+                catalogField("Session / lap", text: $annotation.session)
+                HStack(spacing: 10) {
+                    catalogField("Car #", text: $annotation.carNumber)
+                    catalogField("Driver", text: $annotation.driver)
+                }
+                catalogField("Corner", text: $annotation.corner)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var gpsCard: some View {
+        if captureCoordinate != nil || !trackPoints.isEmpty {
+            Card {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        SectionLabel(text: "Track map")
+                        Spacer()
+                        Button {
+                            showGPXPicker = true
+                        } label: {
+                            Label(trackPoints.isEmpty ? "Import GPX" : "Replace GPX",
+                                  systemImage: "point.topleft.down.curvedto.point.bottomright.up")
+                        }
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    }
+                    Map(initialPosition: .region(mapRegion)) {
+                        if trackPoints.count > 1 {
+                            MapPolyline(coordinates: simplifiedTrack.map(\.coordinate))
+                                .stroke(Theme.accent, lineWidth: 3)
+                        }
+                        if let captureCoordinate {
+                            Marker("Photo", coordinate: captureCoordinate)
+                                .tint(Theme.success)
+                        }
+                        if let gpxMatch {
+                            Marker("GPX match", coordinate: gpxMatch.point.coordinate)
+                                .tint(Theme.accent)
+                        }
+                    }
+                    .frame(height: 220)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                    if let gpxMatch {
+                        Text("Matched to GPX within \(Int(gpxMatch.delta.rounded())) seconds.")
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                    } else if captureDate != nil && !trackPoints.isEmpty {
+                        Text("No GPX point was within 10 seconds of this photo's capture time.")
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
+            }
+        } else {
+            Card {
+                HStack {
+                    Text("No GPS data in this photo.")
+                        .font(.system(size: 12, design: .rounded))
+                        .foregroundStyle(Theme.textSecondary)
+                    Spacer()
+                    Button("Import GPX") { showGPXPicker = true }
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                }
+            }
+        }
+    }
+
+    private var simplifiedTrack: [GPXTrackPoint] {
+        let strideSize = max(1, trackPoints.count / 1200)
+        return Array(trackPoints.enumerated().compactMap { $0.offset.isMultiple(of: strideSize) ? $0.element : nil })
+    }
+
+    private var mapRegion: MKCoordinateRegion {
+        let coordinates = trackPoints.map(\.coordinate) + [captureCoordinate, gpxMatch?.point.coordinate].compactMap { $0 }
+        guard let first = coordinates.first else {
+            return MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: 0, longitude: 0),
+                                      span: MKCoordinateSpan(latitudeDelta: 1, longitudeDelta: 1))
+        }
+        let latitudes = coordinates.map(\.latitude)
+        let longitudes = coordinates.map(\.longitude)
+        let latitudeDelta = max(0.01, (latitudes.max() ?? first.latitude) - (latitudes.min() ?? first.latitude))
+        let longitudeDelta = max(0.01, (longitudes.max() ?? first.longitude) - (longitudes.min() ?? first.longitude))
+        return MKCoordinateRegion(center: first,
+                                  span: MKCoordinateSpan(latitudeDelta: latitudeDelta * 1.4,
+                                                         longitudeDelta: longitudeDelta * 1.4))
+    }
+
+    private func catalogField(_ title: String, text: Binding<String>) -> some View {
+        TextField(title, text: text)
+            .font(.system(size: 13, design: .rounded))
+            .textInputAutocapitalization(.words)
+            .padding(10)
+            .background(Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    @MainActor
+    private func loadPreview() async {
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            let url: URL
+            switch location {
+            case .local:
+                url = try LocalStore.localURL(path: item.path, in: location)
+            case .external(let drive):
+                _ = try ExternalDriveStore.shared.beginAccess(drive)
+                defer { ExternalDriveStore.shared.endAccess(drive) }
+                url = try LocalStore.localURL(path: item.path, in: location)
+                (image, metadata, captureDate, exifCoordinate) = try makePreview(url: url)
+                updateGPXMatch()
+                return
+            case .server(let profile):
+                let downloaded = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("PhotoForge-\(UUID().uuidString)")
+                    .appendingPathExtension(item.extensionLabel.lowercased())
+                let provider = ServerStore.shared.provider(for: profile)
+                temporaryURL = downloaded
+                try await provider.connect()
+                try await provider.download(path: item.path, to: downloaded) { _ in }
+                url = downloaded
+            }
+            (image, metadata, captureDate, exifCoordinate) = try makePreview(url: url)
+            updateGPXMatch()
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
+    private func makePreview(url: URL) throws -> (UIImage, [(String, String)], Date?, CLLocationCoordinate2D?) {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 1800
+        ]
+        guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] ?? [:]
+        let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
+        let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
+        let gps = properties[kCGImagePropertyGPSDictionary] as? [CFString: Any] ?? [:]
+        let captureDate = Self.captureDate(from: exif[kCGImagePropertyExifDateTimeOriginal] as? String)
+        var rows: [(String, String)] = []
+        func add(_ title: String, _ value: Any?) {
+            guard let value else { return }
+            let text = String(describing: value)
+            if !text.isEmpty { rows.append((title, text)) }
+        }
+        let make = tiff[kCGImagePropertyTIFFMake] as? String
+        let model = tiff[kCGImagePropertyTIFFModel] as? String
+        add("Camera", [make, model].compactMap { $0 }.joined(separator: " "))
+        add("Lens", exif[kCGImagePropertyExifLensModel])
+        add("Captured", exif[kCGImagePropertyExifDateTimeOriginal] ?? tiff[kCGImagePropertyTIFFDateTime])
+        add("Exposure", exif[kCGImagePropertyExifExposureTime].map { "\($0)s" })
+        add("Aperture", exif[kCGImagePropertyExifFNumber].map { "f/\($0)" })
+        add("ISO", exif[kCGImagePropertyExifISOSpeedRatings])
+        add("Focal length", exif[kCGImagePropertyExifFocalLength].map { "\($0) mm" })
+        var coordinate: CLLocationCoordinate2D?
+        if let latitude = gps[kCGImagePropertyGPSLatitude],
+           let longitude = gps[kCGImagePropertyGPSLongitude] {
+            let latitudeValue = (latitude as? NSNumber)?.doubleValue ?? 0
+            let longitudeValue = (longitude as? NSNumber)?.doubleValue ?? 0
+            let latitudeRef = gps[kCGImagePropertyGPSLatitudeRef] as? String ?? "N"
+            let longitudeRef = gps[kCGImagePropertyGPSLongitudeRef] as? String ?? "E"
+            let signedLatitude = latitudeRef == "S" ? -latitudeValue : latitudeValue
+            let signedLongitude = longitudeRef == "W" ? -longitudeValue : longitudeValue
+            if (-90...90).contains(signedLatitude), (-180...180).contains(signedLongitude) {
+                coordinate = CLLocationCoordinate2D(latitude: signedLatitude, longitude: signedLongitude)
+            }
+            add("GPS", "\(signedLatitude), \(signedLongitude)")
+        }
+        return (UIImage(cgImage: thumbnail), rows, captureDate, coordinate)
+    }
+
+    private func updateGPXMatch() {
+        guard let captureDate else {
+            gpxMatch = nil
+            return
+        }
+        gpxMatch = GPXTrackStore.nearestPoint(to: captureDate, in: trackPoints)
+        captureCoordinate = exifCoordinate ?? gpxMatch?.point.coordinate
+    }
+
+    private static func captureDate(from value: String?) -> Date? {
+        guard let value else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        return formatter.date(from: value)
+    }
+
+    private func saveAnnotation() {
+        do {
+            var updated = annotation
+            updated.captureDetails = metadata.map { "\($0.0) \($0.1)" }.joined(separator: " ")
+            try PhotoAnnotationStore.save(updated, for: item, in: location)
+            annotation = updated
+            saveMessage = "Saved."
+            errorText = nil
+        } catch {
+            errorText = "Could not save photo tags: \(error.localizedDescription)"
+        }
+    }
+}
