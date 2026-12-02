@@ -1,6 +1,21 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+private enum PhotoReviewFilter: String, CaseIterable, Identifiable, Hashable {
+    case all
+    case rated
+    case rejected
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .all: return "All photos"
+        case .rated: return "Rated"
+        case .rejected: return "Rejected"
+        }
+    }
+}
+
 struct BrowserView: View {
     @StateObject private var model: BrowserModel
     @EnvironmentObject private var transfers: TransferManager
@@ -10,13 +25,18 @@ struct BrowserView: View {
     @State private var showNewFolder = false
     @State private var newFolderName = ""
     @State private var showImporter = false
+    @State private var showDateImporter = false
     @State private var showDestination = false
     @State private var destinationIsMove = false
     @State private var showRename = false
     @State private var renameTarget: RemoteItem?
     @State private var renameText = ""
+    @State private var showBatchRename = false
+    @State private var batchRenamePrefix = ""
+    @State private var showCompare = false
     @State private var confirmDelete = false
     @State private var searchText = ""
+    @State private var reviewFilter = PhotoReviewFilter.all
 
     init(location: StorageLocation, path: String) {
         _model = StateObject(wrappedValue: BrowserModel(location: location, path: path))
@@ -27,11 +47,32 @@ struct BrowserView: View {
     }
 
     private var displayedItems: [RemoteItem] {
-        guard !searchText.isEmpty else { return model.items }
-        if model.location.drive != nil { return model.photoResults }
-        return model.items.filter {
-            $0.name.localizedCaseInsensitiveContains(searchText)
-                || $0.path.localizedCaseInsensitiveContains(searchText)
+        let results: [RemoteItem]
+        if searchText.isEmpty {
+            results = model.items
+        } else {
+            let taggedResults = PhotoAnnotationStore.searchResults(query: searchText, in: model.location)
+            if model.location.drive != nil {
+                results = Dictionary((model.photoResults + taggedResults).map { ($0.id, $0) },
+                                     uniquingKeysWith: { first, _ in first }).values
+                    .sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+            } else {
+                results = Dictionary((model.items.filter {
+                    $0.name.localizedCaseInsensitiveContains(searchText)
+                        || $0.path.localizedCaseInsensitiveContains(searchText)
+                } + taggedResults).map { ($0.id, $0) },
+                                     uniquingKeysWith: { first, _ in first }).values
+                    .sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+            }
+        }
+        return results.filter { item in
+            guard !item.isDirectory, reviewFilter != .all else { return true }
+            let annotation = PhotoAnnotationStore.annotation(for: item, in: model.location)
+            switch reviewFilter {
+            case .all: return true
+            case .rated: return annotation.rating > 0
+            case .rejected: return annotation.rejected
+            }
         }
     }
 
@@ -90,6 +131,17 @@ struct BrowserView: View {
                 }
                 Button("Cancel", role: .cancel) { renameTarget = nil }
             }
+            .alert("Batch rename photos", isPresented: $showBatchRename) {
+                TextField("Name prefix", text: $batchRenamePrefix)
+                Button("Rename") {
+                    let prefix = batchRenamePrefix
+                    batchRenamePrefix = ""
+                    Task { await model.batchRenamePhotos(selectedItems.filter(Self.isPhoto), prefix: prefix) }
+                }
+                Button("Cancel", role: .cancel) { batchRenamePrefix = "" }
+            } message: {
+                Text("Selected photos will be named prefix_001, prefix_002, and so on. File extensions are kept.")
+            }
             .alert("Delete \(selectedItems.count) item\(selectedItems.count == 1 ? "" : "s")?",
                    isPresented: $confirmDelete) {
                 Button("Delete", role: .destructive) {
@@ -112,6 +164,12 @@ struct BrowserView: View {
                     Task { await model.importFiles(urls) }
                 }, onCancel: { showImporter = false })
             }
+            .sheet(isPresented: $showDateImporter) {
+                DocumentPicker(multiple: true, onPick: { urls in
+                    showDateImporter = false
+                    Task { await model.importPhotosByCaptureDate(urls) }
+                }, onCancel: { showDateImporter = false })
+            }
             .sheet(isPresented: $showDestination) {
                 DestinationPicker(initial: model.location,
                                   initialPath: model.path,
@@ -121,6 +179,12 @@ struct BrowserView: View {
                     editing = false
                     transfers.transfer(items, from: model.location, to: location,
                                        destinationPath: path, move: destinationIsMove)
+                }
+            }
+            .sheet(isPresented: $showCompare) {
+                NavigationStack {
+                    PhotoCompareView(items: selectedItems.filter(Self.isPhoto),
+                                     location: model.location)
                 }
             }
     }
@@ -138,7 +202,11 @@ struct BrowserView: View {
             ForEach(displayedItems) { item in
                 if !searchText.isEmpty, model.location.drive != nil, !item.isDirectory {
                     NavigationLink {
-                        BrowserView(location: model.location, path: RemotePath.parent(of: item.path))
+                        if Self.isPhoto(item) {
+                            PhotoReviewView(item: item, location: model.location)
+                        } else {
+                            BrowserView(location: model.location, path: RemotePath.parent(of: item.path))
+                        }
                     } label: {
                         VStack(alignment: .leading, spacing: 3) {
                             ItemRow(item: item)
@@ -164,6 +232,21 @@ struct BrowserView: View {
                 ItemRow(item: item)
             }
             .tag(item.id)
+        } else if Self.isPhoto(item) {
+            NavigationLink {
+                PhotoReviewView(item: item, location: model.location)
+            } label: {
+                ItemRow(item: item)
+            }
+            .tag(item.id)
+            .contextMenu {
+                Button {
+                    beginRename(item)
+                } label: { Label("Rename", systemImage: "pencil") }
+                Button(role: .destructive) {
+                    Task { await model.delete([item]) }
+                } label: { Label("Delete", systemImage: "trash") }
+            }
         } else {
             ItemRow(item: item)
                 .tag(item.id)
@@ -188,11 +271,30 @@ struct BrowserView: View {
                 Button {
                     showImporter = true
                 } label: { Label("Import Files", systemImage: "square.and.arrow.down") }
+                Button {
+                    showDateImporter = true
+                } label: { Label("Import by Capture Date", systemImage: "calendar.badge.plus") }
+                Picker("Photo review", selection: $reviewFilter) {
+                    ForEach(PhotoReviewFilter.allCases) { filter in
+                        Text(filter.title).tag(filter)
+                    }
+                }
                 Divider()
                 Button {
                     editing.toggle()
                     if !editing { selection.removeAll() }
                 } label: { Label(editing ? "Done" : "Select", systemImage: "checkmark.circle") }
+                if editing && !selectedItems.filter(Self.isPhoto).isEmpty {
+                    Button {
+                        batchRenamePrefix = ""
+                        showBatchRename = true
+                    } label: { Label("Batch Rename Photos", systemImage: "textformat") }
+                }
+                if editing && selectedItems.filter(Self.isPhoto).count == 2 {
+                    Button {
+                        showCompare = true
+                    } label: { Label("Compare Selected Photos", systemImage: "rectangle.split.2x1") }
+                }
                 Button {
                     Task { await model.refresh() }
                 } label: { Label("Refresh", systemImage: "arrow.clockwise") }
@@ -239,6 +341,11 @@ struct BrowserView: View {
         renameTarget = item
         renameText = item.name
         showRename = true
+    }
+
+    private static func isPhoto(_ item: RemoteItem) -> Bool {
+        ["DNG", "CR2", "CR3", "NEF", "ARW", "RAF", "ORF", "RW2",
+         "TIF", "TIFF", "JPG", "JPEG", "HEIC", "PNG"].contains(item.extensionLabel)
     }
 }
 

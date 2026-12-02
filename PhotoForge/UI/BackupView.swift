@@ -65,6 +65,10 @@ struct BackupView: View {
             }
             .pickerStyle(.segmented)
             .disabled(backup.isBusy)
+
+            Toggle("Verify transferred files (SHA-256)", isOn: $backup.verifyCopies)
+                .font(.system(size: 13, design: .rounded))
+                .disabled(backup.isBusy)
         } footer: {
             Text(isMove
                  ? "Moves the files the destination doesn't have yet. Each file is removed from the source once its copy is complete; files already at the destination stay in the source."
@@ -308,6 +312,9 @@ struct BackupView: View {
         }
         if moved && result.removedFolders > 0 {
             detail += " Removed \(result.removedFolders) emptied folder\(result.removedFolders == 1 ? "" : "s") from the source."
+        }
+        if result.verifiedFiles > 0 {
+            detail += " Verified \(result.verifiedFiles) file\(result.verifiedFiles == 1 ? "" : "s") with SHA-256."
         }
         return VStack(alignment: .leading, spacing: 4) {
             Label(title, systemImage: symbol)

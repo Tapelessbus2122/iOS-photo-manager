@@ -20,6 +20,8 @@ Open the **Transfer** tab and choose **Back Up** or **Move** at the top:
 
 Each selected item goes into the destination folder under its own name, so backing up `DCIM` to `NAS:/Backups` fills `NAS:/Backups/DCIM/…`. Files are written under a hidden `.name.photoforge-partial` name and renamed once complete, so an interrupted run never leaves a truncated file that the next scan would treat as already there. Hidden files are skipped, and existing files at the destination are never changed or deleted. Keep the app open while a transfer runs; the screen stays awake until it finishes.
 
+Turn on **Verify transferred files (SHA-256)** before scanning to compare each completed copy with its source. A mismatch or read-back failure is reported as an error and the destination copy is removed; for Move, the source is kept unless verification succeeds.
+
 **Move** asks for confirmation, then:
 
 - Within one device or server (for example two folders on the same SSD or NAS), each file is renamed into place, which is instant.
@@ -28,6 +30,8 @@ Each selected item goes into the destination folder under its own name, so backi
 - Afterwards, the moved folders are created at the destination (so empty folders come along too) and source folders the move left empty are removed. Folders that still hold skipped or hidden files are kept, and a device's top folder or an SMB share is never removed.
 
 The **Move** action in the Files browser still moves single files directly; use **Transfer → Move** for folders and anything going to or from a NAS.
+
+Tap a supported photo in the browser to review its preview and capture metadata, assign a 1–5 star rating or reject flag, and add event, track, session/lap, car number, driver, and corner tags. Import a GPX file from the photo review to show its route and match the photo to a track point within ten seconds of its capture time. After saving a review, Search in Files also matches those tags and the displayed capture details. These annotations are kept in PhotoForge's private on-device catalog; they do not modify photo files or automatically sync to another device. In Select mode, choose photos and use **Batch Rename Photos** to apply a numbered prefix while preserving extensions, or choose **Compare Selected Photos** for a side-by-side burst check. Choose **Import by Capture Date** in the browser menu to organize picked photos into dated folders.
 
 The app is written in SwiftUI, has no analytics and does all inference on device.
 

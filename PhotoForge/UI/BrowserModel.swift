@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 
 @MainActor
 final class BrowserModel: ObservableObject {
@@ -135,10 +136,57 @@ final class BrowserModel: ObservableObject {
                 try await provider.rename(from: item.path,
                                           to: RemotePath.join(RemotePath.parent(of: item.path), trimmed))
             }
-            await refresh()
         } catch {
             errorText = error.localizedDescription
+            await refresh()
+            return
         }
+        do {
+            try PhotoAnnotationStore.renameAnnotation(
+                for: item,
+                to: RemotePath.join(RemotePath.parent(of: item.path), trimmed),
+                in: location
+            )
+        } catch {
+            errorText = "Renamed \(item.name), but could not keep its photo tags: \(error.localizedDescription)"
+        }
+        await refresh()
+    }
+
+    func batchRenamePhotos(_ targets: [RemoteItem], prefix: String) async {
+        let trimmed = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        for (index, item) in targets.enumerated() {
+            let ext = URL(fileURLWithPath: item.name).pathExtension
+            let baseName = "\(trimmed)_\(String(format: "%03d", index + 1))"
+            let newName = ext.isEmpty ? baseName : "\(baseName).\(ext)"
+            do {
+                switch location {
+                case .local, .external:
+                    try LocalStore.rename(path: item.path, to: newName, in: location)
+                case .server:
+                    guard let provider else { return }
+                    try await provider.rename(from: item.path,
+                                              to: RemotePath.join(RemotePath.parent(of: item.path), newName))
+                }
+            } catch {
+                errorText = "Could not rename \(item.name): \(error.localizedDescription)"
+                await refresh()
+                return
+            }
+            do {
+                try PhotoAnnotationStore.renameAnnotation(
+                    for: item,
+                    to: RemotePath.join(RemotePath.parent(of: item.path), newName),
+                    in: location
+                )
+            } catch {
+                errorText = "Renamed \(item.name), but could not keep its photo tags: \(error.localizedDescription)"
+                await refresh()
+                return
+            }
+        }
+        await refresh()
     }
 
     /// Copies picked files into local storage or uploads them to a server.
@@ -164,5 +212,124 @@ final class BrowserModel: ObservableObject {
         }
         statusText = nil
         await refresh()
+    }
+
+    func importPhotosByCaptureDate(_ urls: [URL]) async {
+        let photoExtensions: Set<String> = [
+            "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2",
+            "tif", "tiff", "jpg", "jpeg", "heic", "png"
+        ]
+        var folderPaths: [String: String] = [:]
+        var failures: [String] = []
+        var serverProvider: RemoteProvider?
+        var remoteFolders: [String: String] = [:]
+
+        do {
+            if case .server = location {
+                guard let provider else { return }
+                try await provider.connect()
+                serverProvider = provider
+                let entries = try await provider.list(path: path)
+                remoteFolders = Dictionary(uniqueKeysWithValues:
+                    entries.filter { $0.isDirectory }.map { ($0.name, $0.path) })
+            }
+
+            for url in urls {
+                statusText = "Organizing \(url.lastPathComponent)"
+                guard photoExtensions.contains(url.pathExtension.lowercased()) else {
+                    failures.append("\(url.lastPathComponent): unsupported photo type")
+                    continue
+                }
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                let folderName = Self.captureDateFolderName(for: url)
+                do {
+                    let folderPath: String
+                    if let cached = folderPaths[folderName] {
+                        folderPath = cached
+                    } else {
+                        switch location {
+                        case .local, .external:
+                            if let existing = try LocalStore.list(path: path, in: location)
+                                .first(where: { $0.isDirectory && $0.name == folderName }) {
+                                folderPath = existing.path
+                            } else {
+                                folderPath = try LocalStore.createDirectory(path: path, name: folderName, in: location)
+                            }
+                        case .server:
+                            guard let serverProvider else { return }
+                            if let existing = remoteFolders[folderName] {
+                                folderPath = existing
+                            } else {
+                                let newPath = RemotePath.join(path, folderName)
+                                try await serverProvider.createDirectory(path: newPath)
+                                folderPath = newPath
+                                remoteFolders[folderName] = newPath
+                            }
+                        }
+                        folderPaths[folderName] = folderPath
+                    }
+
+                    switch location {
+                    case .local, .external:
+                        try LocalStore.importFile(url, to: folderPath, in: location)
+                    case .server:
+                        guard let serverProvider else { return }
+                        let existingNames = Set(try await serverProvider.list(path: folderPath)
+                            .filter { !$0.isDirectory }
+                            .map(\.name))
+                        let destinationName = Self.uniqueImportName(url.lastPathComponent,
+                                                                    existingNames: existingNames)
+                        try await serverProvider.upload(localURL: url,
+                                                        to: RemotePath.join(folderPath, destinationName)) { _ in }
+                    }
+                } catch {
+                    failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
+                }
+            }
+        } catch {
+            errorText = error.localizedDescription
+        }
+
+        if !failures.isEmpty {
+            errorText = failures.prefix(4).joined(separator: "\n")
+        }
+        statusText = nil
+        await refresh()
+    }
+
+    private nonisolated static func captureDateFolderName(for url: URL) -> String {
+        var date: Date?
+        if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+           let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+            let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
+            let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
+            let dateString = (exif[kCGImagePropertyExifDateTimeOriginal] as? String)
+                ?? (tiff[kCGImagePropertyTIFFDateTime] as? String)
+            if let dateString {
+                let formatter = DateFormatter()
+                formatter.locale = Locale(identifier: "en_US_POSIX")
+                formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
+                date = formatter.date(from: dateString)
+            }
+        }
+        guard let date else { return "Undated" }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: date)
+    }
+
+    private nonisolated static func uniqueImportName(_ name: String, existingNames: Set<String>) -> String {
+        guard existingNames.contains(name) else { return name }
+        let url = URL(fileURLWithPath: name)
+        let base = url.deletingPathExtension().lastPathComponent
+        let ext = url.pathExtension
+        var index = 2
+        while true {
+            let candidate = ext.isEmpty ? "\(base) \(index)" : "\(base) \(index).\(ext)"
+            if !existingNames.contains(candidate) { return candidate }
+            index += 1
+        }
     }
 }
