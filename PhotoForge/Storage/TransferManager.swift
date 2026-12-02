@@ -78,6 +78,10 @@ enum LocalStore {
     @MainActor
     static func list(path: String, in location: StorageLocation = .local) throws -> [RemoteItem] {
         try withLocalAccess(location) { root in
+            if let drive = location.drive,
+               let cached = ExternalDriveIndex.shared.cachedListing(for: drive, path: path) {
+                return cached
+            }
             let directory = url(path: path, root: root, location: location)
             let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
             let contents = try FileManager.default.contentsOfDirectory(at: directory,
@@ -102,13 +106,15 @@ enum LocalStore {
     @MainActor
     static func createDirectory(path: String, name: String, in location: StorageLocation = .local) throws -> String {
         try validateComponent(name)
-        return try withLocalAccess(location) { root in
+        let createdPath = try withLocalAccess(location) { root in
             let parent = url(path: path, root: root, location: location)
             let targetName = try uniqueName(name, in: parent)
             let target = parent.appendingPathComponent(targetName, isDirectory: true)
             try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
             return itemPath(target, location: location, root: root)
         }
+        invalidateIndex(for: location)
+        return createdPath
     }
 
     @MainActor
@@ -116,6 +122,7 @@ enum LocalStore {
         try withLocalAccess(location) { root in
             try FileManager.default.removeItem(at: url(path: path, root: root, location: location))
         }
+        invalidateIndex(for: location)
     }
 
     @MainActor
@@ -139,6 +146,8 @@ enum LocalStore {
                         try FileManager.default.removeItem(at: sourceFile)
                     }
                 }
+                invalidateIndex(for: source)
+                invalidateIndex(for: destination)
             }
         }
     }
@@ -153,6 +162,7 @@ enum LocalStore {
             let target = parent.appendingPathComponent(targetName)
             try FileManager.default.moveItem(at: source, to: target)
         }
+        invalidateIndex(for: location)
     }
 
     @MainActor
@@ -173,10 +183,18 @@ enum LocalStore {
             let target = targetDirectory.appendingPathComponent(targetName)
             try FileManager.default.copyItem(at: source, to: target)
         }
+        invalidateIndex(for: location)
     }
 
     private static func uniqueName(_ name: String, in directory: URL) throws -> String {
         unique(directory.appendingPathComponent(name)).lastPathComponent
+    }
+
+    @MainActor
+    private static func invalidateIndex(for location: StorageLocation) {
+        if let drive = location.drive {
+            ExternalDriveIndex.shared.invalidate(drive)
+        }
     }
 
     static func unique(_ url: URL) -> URL {

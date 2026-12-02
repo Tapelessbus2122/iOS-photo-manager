@@ -471,6 +471,13 @@ final class BackupModel: ObservableObject {
             AppDiagnostics.recordError("backup.failed", error: error)
         }
 
+        if let drive = destination.drive {
+            ExternalDriveIndex.shared.invalidate(drive)
+        }
+        if mode == .move, let drive = source.drive {
+            ExternalDriveIndex.shared.invalidate(drive)
+        }
+
         result = outcome
         plan = nil
         phase = .finished
@@ -732,7 +739,13 @@ final class BackupModel: ObservableObject {
 
     private func listEntries(_ location: StorageLocation, path: String) async throws -> [BackupEntry] {
         switch location {
-        case .local, .external:
+        case .local:
+            let url = try LocalStore.localURL(path: path, in: location)
+            return try await Task.detached(priority: .userInitiated) {
+                try Self.listFilesystem(url)
+            }.value
+        case .external(let drive):
+            try await ExternalDriveIndex.shared.ensureIndexed(drive)
             let url = try LocalStore.localURL(path: path, in: location)
             return try await Task.detached(priority: .userInitiated) {
                 try Self.listFilesystem(url)

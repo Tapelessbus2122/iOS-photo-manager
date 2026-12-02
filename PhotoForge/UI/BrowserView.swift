@@ -16,6 +16,7 @@ struct BrowserView: View {
     @State private var renameTarget: RemoteItem?
     @State private var renameText = ""
     @State private var confirmDelete = false
+    @State private var searchText = ""
 
     init(location: StorageLocation, path: String) {
         _model = StateObject(wrappedValue: BrowserModel(location: location, path: path))
@@ -23,6 +24,15 @@ struct BrowserView: View {
 
     private var selectedItems: [RemoteItem] {
         model.items.filter { selection.contains($0.id) }
+    }
+
+    private var displayedItems: [RemoteItem] {
+        guard !searchText.isEmpty else { return model.items }
+        if model.location.drive != nil { return model.photoResults }
+        return model.items.filter {
+            $0.name.localizedCaseInsensitiveContains(searchText)
+                || $0.path.localizedCaseInsensitiveContains(searchText)
+        }
     }
 
     var body: some View {
@@ -33,14 +43,20 @@ struct BrowserView: View {
             .overlay {
                 if model.isLoading && model.items.isEmpty {
                     ProgressView().tint(Theme.accent)
-                } else if !model.isLoading && model.items.isEmpty {
+                } else if !model.isLoading && displayedItems.isEmpty {
                     ContentUnavailableView {
-                        Label("Empty folder", systemImage: "folder")
+                        Label(searchText.isEmpty ? "Empty folder" : "No matching photos",
+                              systemImage: searchText.isEmpty ? "folder" : "magnifyingglass")
                     } description: {
-                        Text("Import files or create a folder.")
+                        Text(searchText.isEmpty ? "Import files or create a folder." : "Try a different name or folder.")
                     }
                     .foregroundStyle(Theme.textSecondary)
                 }
+            }
+            .searchable(text: $searchText,
+                        prompt: model.location.drive == nil ? "Search this folder" : "Search photos on drive")
+            .task(id: searchText) {
+                await model.searchPhotos(query: searchText)
             }
             .refreshable { await model.refresh() }
             .task { await model.load() }
@@ -119,8 +135,22 @@ struct BrowserView: View {
                         .foregroundStyle(Theme.textSecondary)
                 }
             }
-            ForEach(model.items) { item in
-                browserRow(item)
+            ForEach(displayedItems) { item in
+                if !searchText.isEmpty, model.location.drive != nil, !item.isDirectory {
+                    NavigationLink {
+                        BrowserView(location: model.location, path: RemotePath.parent(of: item.path))
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            ItemRow(item: item)
+                            Text(RemotePath.parent(of: item.path))
+                                .font(.system(size: 11, design: .rounded))
+                                .foregroundStyle(Theme.textSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+                } else {
+                    browserRow(item)
+                }
             }
         }
     }

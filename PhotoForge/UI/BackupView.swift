@@ -470,7 +470,10 @@ struct BackupSourceBrowser: View {
         do {
             let listed: [RemoteItem]
             switch location {
-            case .local, .external:
+            case .local:
+                listed = try LocalStore.list(path: path, in: location)
+            case .external(let drive):
+                try await ExternalDriveIndex.shared.ensureIndexed(drive)
                 listed = try LocalStore.list(path: path, in: location)
             case .server(let profile):
                 let provider = ServerStore.shared.provider(for: profile)

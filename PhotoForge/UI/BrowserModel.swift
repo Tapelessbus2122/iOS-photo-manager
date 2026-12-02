@@ -5,9 +5,11 @@ final class BrowserModel: ObservableObject {
     let location: StorageLocation
     @Published var path: String
     @Published var items: [RemoteItem] = []
+    @Published var photoResults: [RemoteItem] = []
     @Published var isLoading = false
     @Published var errorText: String?
     @Published var statusText: String?
+    private var currentPhotoQuery = ""
 
     init(location: StorageLocation, path: String? = nil) {
         self.location = location
@@ -37,8 +39,13 @@ final class BrowserModel: ObservableObject {
         defer { isLoading = false }
         do {
             switch location {
-            case .local, .external:
+            case .local:
                 items = try LocalStore.list(path: path, in: location)
+            case .external(let drive):
+                statusText = ExternalDriveIndex.shared.isIndexed(drive) ? nil : "Indexing drive photos and folders…"
+                try await ExternalDriveIndex.shared.ensureIndexed(drive)
+                items = try LocalStore.list(path: path, in: location)
+                statusText = nil
             case .server:
                 guard let provider else { return }
                 try await provider.connect()
@@ -46,13 +53,38 @@ final class BrowserModel: ObservableObject {
             }
             errorText = nil
         } catch {
+            statusText = nil
             errorText = error.localizedDescription
             items = []
         }
     }
 
     func refresh() async {
+        if let drive = location.drive {
+            ExternalDriveIndex.shared.invalidate(drive)
+        }
         await load()
+        if !currentPhotoQuery.isEmpty {
+            await searchPhotos(query: currentPhotoQuery)
+        }
+    }
+
+    func searchPhotos(query: String) async {
+        currentPhotoQuery = query
+        guard let drive = location.drive, !query.isEmpty else {
+            photoResults = []
+            return
+        }
+        photoResults = []
+        do {
+            let results = try await ExternalDriveIndex.shared.searchPhotos(on: drive, query: query)
+            guard !Task.isCancelled else { return }
+            photoResults = results
+        } catch {
+            guard !Task.isCancelled else { return }
+            errorText = error.localizedDescription
+            photoResults = []
+        }
     }
 
     func createFolder(named name: String) async {
