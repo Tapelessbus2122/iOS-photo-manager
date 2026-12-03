@@ -98,10 +98,19 @@ struct MotorsportPhoto: Identifiable {
     let hasEXIFCaptureDate: Bool
     let coordinate: CLLocationCoordinate2D?
     let camera: MotorsportCameraIdentity
+    let captureSettings: MotorsportCaptureSettings
     let clockOffset: Int
 
     var id: String { url.path }
     var correctedCaptureDate: Date { captureDate.addingTimeInterval(TimeInterval(clockOffset)) }
+}
+
+struct MotorsportCaptureSettings: Equatable {
+    let iso: Int?
+    let shutterSpeed: Double?
+    let aperture: Double?
+    let focalLength: Double?
+    let lens: String?
 }
 
 struct MotorsportCameraIdentity: Identifiable, Hashable {
@@ -745,6 +754,7 @@ final class MotorsportLibrary: ObservableObject {
                                        hasEXIFCaptureDate: captureDetails.date != nil,
                                        coordinate: captureDetails.coordinate,
                                        camera: camera,
+                                       captureSettings: captureDetails.settings,
                                        clockOffset: captureDetails.date == nil
                                         ? 0
                                         : (cameraClockOffsets[camera.id] ?? 0))
@@ -1508,14 +1518,36 @@ final class MotorsportLibrary: ObservableObject {
 
     private static func captureDetails(at url: URL) -> (date: Date?,
                                                          coordinate: CLLocationCoordinate2D?,
-                                                         camera: MotorsportCameraIdentity) {
+                                                         camera: MotorsportCameraIdentity,
+                                                         settings: MotorsportCaptureSettings) {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
-            return (nil, nil, unknownCameraIdentity)
+            return (nil, nil, unknownCameraIdentity, MotorsportCaptureSettings(iso: nil,
+                                                                               shutterSpeed: nil,
+                                                                               aperture: nil,
+                                                                               focalLength: nil,
+                                                                               lens: nil))
         }
         return (captureDate(from: properties),
                 captureCoordinate(from: properties),
-                captureCameraIdentity(from: properties))
+                captureCameraIdentity(from: properties),
+                captureSettings(from: properties))
+    }
+
+    private static func captureSettings(from properties: [CFString: Any]) -> MotorsportCaptureSettings {
+        let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
+        let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
+        let isoValues = exif[kCGImagePropertyExifISOSpeedRatings] as? [NSNumber]
+        return MotorsportCaptureSettings(
+            iso: isoValues?.first?.intValue
+                ?? (exif[kCGImagePropertyExifISOSpeedRatings] as? NSNumber)?.intValue,
+            shutterSpeed: (exif[kCGImagePropertyExifExposureTime] as? NSNumber)?.doubleValue,
+            aperture: (exif[kCGImagePropertyExifFNumber] as? NSNumber)?.doubleValue,
+            focalLength: (exif[kCGImagePropertyExifFocalLength] as? NSNumber)?.doubleValue,
+            lens: ((exif[kCGImagePropertyExifLensModel] as? String)
+                ?? (tiff["LensModel" as CFString] as? String))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        )
     }
 
     private static var unknownCameraIdentity: MotorsportCameraIdentity {

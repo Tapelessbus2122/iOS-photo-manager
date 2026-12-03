@@ -12,6 +12,7 @@ struct MotorsportBurstPhotoScore: Identifiable {
     let input: MotorsportBurstInput
     let sharpness: Double?
     let exposureQuality: Double?
+    let panningSignal: Double?
     let recommendationScore: Double?
     let rank: Int?
 
@@ -35,6 +36,7 @@ enum MotorsportBurstAnalyzer {
         let input: MotorsportBurstInput
         let sharpness: Double?
         let exposureQuality: Double?
+        let panningSignal: Double?
     }
 
     static func analyze(_ inputs: [MotorsportBurstInput],
@@ -46,7 +48,8 @@ enum MotorsportBurstAnalyzer {
                     let values = imageMetrics(at: input.url)
                     return Metrics(input: input,
                                    sharpness: values?.sharpness,
-                                   exposureQuality: values?.exposureQuality)
+                                   exposureQuality: values?.exposureQuality,
+                                   panningSignal: values?.panningSignal)
                 }
             }
         }.value
@@ -83,7 +86,10 @@ enum MotorsportBurstAnalyzer {
             let normalizedSharpness = sharpnessRange > 0
                 ? (sharpness - minimumSharpness) / sharpnessRange
                 : 0.5
-            return (metric, normalizedSharpness * 0.7 + exposureQuality * 0.3)
+            let panningSignal = metric.panningSignal ?? 0.5
+            return (metric, normalizedSharpness * 0.6
+                    + exposureQuality * 0.25
+                    + panningSignal * 0.15)
         }
         let sorted = ranked.sorted {
             switch ($0.1, $1.1) {
@@ -108,13 +114,16 @@ enum MotorsportBurstAnalyzer {
             return MotorsportBurstPhotoScore(input: metric.input,
                                              sharpness: sharpnessScore,
                                              exposureQuality: metric.exposureQuality,
+                                             panningSignal: metric.panningSignal,
                                              recommendationScore: score,
                                              rank: rank)
         }
         return MotorsportBurstGroup(photos: photos)
     }
 
-    private static func imageMetrics(at url: URL) -> (sharpness: Double, exposureQuality: Double)? {
+    private static func imageMetrics(at url: URL) -> (sharpness: Double,
+                                                       exposureQuality: Double,
+                                                       panningSignal: Double?)? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -160,26 +169,53 @@ enum MotorsportBurstAnalyzer {
             if value <= 6 || value >= 249 { clippedPixels += 1 }
         }
 
-        var laplacianSum = 0.0
-        var laplacianSquaredSum = 0.0
+        guard let variance = laplacianVariance(in: luminance,
+                                              width: width,
+                                              height: height,
+                                              includes: { _, _ in true }) else { return nil }
+        let centerX = Int(Double(width) * 0.3)..<Int(Double(width) * 0.7)
+        let centerY = Int(Double(height) * 0.3)..<Int(Double(height) * 0.7)
+        let centerSharpness = laplacianVariance(in: luminance,
+                                                width: width,
+                                                height: height,
+                                                includes: { x, y in centerX.contains(x) && centerY.contains(y) })
+        let backgroundSharpness = laplacianVariance(in: luminance,
+                                                    width: width,
+                                                    height: height,
+                                                    includes: { x, y in !(centerX.contains(x) && centerY.contains(y)) })
+        let panningSignal: Double?
+        if let centerSharpness, let backgroundSharpness {
+            let total = centerSharpness + backgroundSharpness
+            panningSignal = total > 0 ? centerSharpness / total : nil
+        } else {
+            panningSignal = nil
+        }
+        let exposureQuality = 1 - Double(clippedPixels) / Double(width * height)
+        return (variance, exposureQuality, panningSignal)
+    }
+
+    private static func laplacianVariance(in luminance: [Double],
+                                          width: Int,
+                                          height: Int,
+                                          includes: (Int, Int) -> Bool) -> Double? {
+        var sum = 0.0
+        var squaredSum = 0.0
         var sampleCount = 0
         for y in 1..<(height - 1) {
-            for x in 1..<(width - 1) {
+            for x in 1..<(width - 1) where includes(x, y) {
                 let index = y * width + x
                 let value = 4 * luminance[index]
                     - luminance[index - 1]
                     - luminance[index + 1]
                     - luminance[index - width]
                     - luminance[index + width]
-                laplacianSum += value
-                laplacianSquaredSum += value * value
+                sum += value
+                squaredSum += value * value
                 sampleCount += 1
             }
         }
         guard sampleCount > 0 else { return nil }
-        let mean = laplacianSum / Double(sampleCount)
-        let variance = max(0, laplacianSquaredSum / Double(sampleCount) - mean * mean)
-        let exposureQuality = 1 - Double(clippedPixels) / Double(width * height)
-        return (variance, exposureQuality)
+        let mean = sum / Double(sampleCount)
+        return max(0, squaredSum / Double(sampleCount) - mean * mean)
     }
 }

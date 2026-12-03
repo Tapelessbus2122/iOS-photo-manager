@@ -17,6 +17,52 @@ private enum MotorsportColorFilter: Hashable {
     case label(MotorsportColorLabel)
 }
 
+private enum MotorsportSettingsDimension: String, CaseIterable, Identifiable {
+    case camera
+    case lens
+    case shutterSpeed
+    case aperture
+    case focalLength
+    case iso
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .camera: return "Camera"
+        case .lens: return "Lens"
+        case .shutterSpeed: return "Shutter"
+        case .aperture: return "Aperture"
+        case .focalLength: return "Focal Length"
+        case .iso: return "ISO"
+        }
+    }
+
+    func value(for photo: MotorsportPhoto) -> String? {
+        switch self {
+        case .camera:
+            return photo.camera.id == "unknown-camera" ? nil : photo.camera.displayName
+        case .lens:
+            guard let lens = photo.captureSettings.lens, !lens.isEmpty else { return nil }
+            return lens
+        case .shutterSpeed:
+            guard let seconds = photo.captureSettings.shutterSpeed, seconds > 0 else { return nil }
+            return seconds < 1
+                ? "1/\(Int((1 / seconds).rounded())) s"
+                : "\(seconds.formatted(.number.precision(.fractionLength(1)))) s"
+        case .aperture:
+            guard let aperture = photo.captureSettings.aperture, aperture > 0 else { return nil }
+            return "f/\(aperture.formatted(.number.precision(.fractionLength(1))))"
+        case .focalLength:
+            guard let focalLength = photo.captureSettings.focalLength, focalLength > 0 else { return nil }
+            return "\(focalLength.formatted(.number.precision(.fractionLength(0...1)))) mm"
+        case .iso:
+            guard let iso = photo.captureSettings.iso, iso > 0 else { return nil }
+            return "ISO \(iso)"
+        }
+    }
+}
+
 private enum BackupDestinationSlot: String, Identifiable, Equatable {
     case first
     case second
@@ -67,6 +113,8 @@ struct MotorsportView: View {
     @State private var showTracksideMap = false
     @State private var showBurstAssist = false
     @State private var showClockCalibration = false
+    @State private var showSettingsExplorer = false
+    @State private var showCarNumberSuggestions = false
     @State private var previewPhoto: MotorsportPhoto?
     @State private var destinationSlot: BackupDestinationSlot?
     @State private var firstDestination: MotorsportBackupTarget?
@@ -179,6 +227,19 @@ struct MotorsportView: View {
                         Label("New Session", systemImage: "flag.checkered")
                     }
                     .disabled(library.selectedEvent == nil)
+                    Divider()
+                    Button {
+                        showSettingsExplorer = true
+                    } label: {
+                        Label("Camera Settings Explorer", systemImage: "camera.metering.center.weighted")
+                    }
+                    .disabled(library.photos.isEmpty)
+                    Button {
+                        showCarNumberSuggestions = true
+                    } label: {
+                        Label("Suggest Car Numbers", systemImage: "text.viewfinder")
+                    }
+                    .disabled(selectedPhotos.isEmpty)
                     Divider()
                     Button {
                         selectionMode.toggle()
@@ -312,6 +373,12 @@ struct MotorsportView: View {
         .sheet(isPresented: $showClockCalibration) {
             MotorsportClockCalibrationView(photos: library.photos,
                                            storedOffsets: library.cameraClockOffsets)
+        }
+        .sheet(isPresented: $showSettingsExplorer) {
+            MotorsportSettingsExplorerView(photos: library.photos)
+        }
+        .sheet(isPresented: $showCarNumberSuggestions) {
+            MotorsportCarNumberSuggestionsView(photos: selectedPhotos)
         }
         .sheet(item: $previewPhoto, onDismiss: refreshPhotosAfterReview) { photo in
             MotorsportSinglePhotoView(photoIDs: library.photos.map(\.id),
@@ -716,7 +783,7 @@ struct MotorsportView: View {
         } header: {
             SectionLabel(text: "Cull & review")
         } footer: {
-            Text("Burst Assist ranks nearby frames by preview sharpness and clipping as a suggestion only; it never changes ratings or rejects.")
+            Text("Burst Assist weighs preview sharpness, clipping, and a center-versus-edge motion cue. This is only a suggestion; it never changes ratings or rejects.")
         }
         .disabled(library.isBackingUp || library.isImporting)
     }
@@ -1545,13 +1612,29 @@ private struct MotorsportTracksideMapView: View {
     @State private var pinName = ""
     @State private var showPinEditor = false
     @State private var showTrackImporter = false
+    @State private var coveragePin: MotorsportPositionPin?
 
-    private var selectedPhotos: [MotorsportPhoto] {
-        library.photos.filter { photoIDs.contains($0.id) }
+    private func photos(for pin: MotorsportPositionPin) -> [MotorsportPhoto] {
+        photosInScope.filter { photo in
+            if photo.metadata.position.caseInsensitiveCompare(pin.name) == .orderedSame {
+                return true
+            }
+            guard let coordinate = photo.coordinate
+                ?? GPXTrackStore.nearestPoint(to: photo.correctedCaptureDate, in: library.trackPoints)?.0.coordinate else {
+                return false
+            }
+            let photoLocation = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+            let pinLocation = CLLocation(latitude: pin.latitude, longitude: pin.longitude)
+            return photoLocation.distance(from: pinLocation) <= 250
+        }
+    }
+
+    private var photosInScope: [MotorsportPhoto] {
+        photoIDs.isEmpty ? library.photos : library.photos.filter { photoIDs.contains($0.id) }
     }
 
     private var suggestionCount: Int {
-        selectedPhotos.filter { library.suggestedTracksidePosition(for: $0.id) != nil }.count
+        photosInScope.filter { library.suggestedTracksidePosition(for: $0.id) != nil }.count
     }
 
     private var simplifiedTrack: [GPXTrackPoint] {
@@ -1572,20 +1655,25 @@ private struct MotorsportTracksideMapView: View {
                                     .stroke(Theme.accent, lineWidth: 3)
                             }
                             ForEach(library.tracksidePins) { pin in
+                                let coveredPhotos = photos(for: pin)
                                 Annotation(pin.name, coordinate: pin.coordinate) {
                                     Button {
                                         selectedPinID = pin.id
                                     } label: {
-                                        Image(systemName: selectedPinID == pin.id ? "mappin.circle.fill" : "mappin.circle")
-                                            .font(.system(size: 25))
-                                            .foregroundStyle(selectedPinID == pin.id ? Theme.accent : Theme.danger)
-                                            .padding(3)
-                                            .background(.regularMaterial, in: Circle())
+                                        VStack(spacing: 1) {
+                                            Text("\(coveredPhotos.count)")
+                                                .font(.system(size: 9, weight: .bold, design: .rounded).monospacedDigit())
+                                                .padding(.horizontal, 4)
+                                                .background(.regularMaterial, in: Capsule())
+                                            Image(systemName: selectedPinID == pin.id ? "mappin.circle.fill" : "mappin.circle")
+                                                .font(.system(size: 25))
+                                                .foregroundStyle(selectedPinID == pin.id ? Theme.accent : Theme.danger)
+                                        }
                                     }
                                     .buttonStyle(.plain)
                                 }
                             }
-                            ForEach(selectedPhotos.prefix(80)) { photo in
+                            ForEach(photosInScope.prefix(80)) { photo in
                                 if let coordinate = photo.coordinate {
                                     Marker(photo.url.lastPathComponent, coordinate: coordinate)
                                         .tint(.orange)
@@ -1616,7 +1704,9 @@ private struct MotorsportTracksideMapView: View {
                         }
                         .font(.system(size: 12, weight: .semibold, design: .rounded))
                     }
-                    Text("Tap the map to add a named photographer position. Orange markers show GPS-tagged selected photos.")
+                    Text(photoIDs.isEmpty
+                         ? "Coverage shows photos in this session. Counts include position tags and GPS/GPX locations within 250 meters."
+                         : "Coverage is limited to selected photos. Counts include position tags and nearby GPS/GPX locations.")
                         .font(.system(size: 11, design: .rounded))
                         .foregroundStyle(Theme.textSecondary)
                 }
@@ -1628,6 +1718,7 @@ private struct MotorsportTracksideMapView: View {
                             .foregroundStyle(Theme.textSecondary)
                     }
                     ForEach(library.tracksidePins) { pin in
+                        let coveredPhotos = photos(for: pin)
                         HStack {
                             Button {
                                 selectedPinID = pin.id
@@ -1642,6 +1733,18 @@ private struct MotorsportTracksideMapView: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            Button {
+                                coveragePin = pin
+                            } label: {
+                                Label("\(coveredPhotos.count)",
+                                      systemImage: coveredPhotos.isEmpty ? "photo" : "photo.stack")
+                                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(coveredPhotos.isEmpty ? Theme.textSecondary : Theme.accent)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(coveredPhotos.isEmpty
+                                                ? "\(pin.name), uncovered"
+                                                : "\(pin.name), \(coveredPhotos.count) photos")
                             Button(role: .destructive) {
                                 do {
                                     try library.removeTracksidePin(pin.id)
@@ -1660,21 +1763,21 @@ private struct MotorsportTracksideMapView: View {
 
                 if !photoIDs.isEmpty {
                     Section("Apply to selected photos") {
-                        Text("\(selectedPhotos.count) selected in \(library.selectedSession?.name ?? "this session").")
+                        Text("\(photosInScope.count) selected in \(library.selectedSession?.name ?? "this session").")
                             .font(.system(size: 11, design: .rounded))
                             .foregroundStyle(Theme.textSecondary)
                         Button {
                             guard let selectedPinID else { return }
                             do {
-                                try library.applyTracksidePin(selectedPinID, to: photoIDs)
-                                library.statusMessage = "Applied the selected trackside position to \(selectedPhotos.count) photos."
+                                try library.applyTracksidePin(selectedPinID, to: Set(photosInScope.map(\.id)))
+                                library.statusMessage = "Applied the selected trackside position to \(photosInScope.count) photos."
                             } catch {
                                 library.errorMessage = error.localizedDescription
                             }
                         } label: {
                             Label("Apply Selected Pin", systemImage: "tag")
                         }
-                        .disabled(selectedPinID == nil || selectedPhotos.isEmpty)
+                        .disabled(selectedPinID == nil || photosInScope.isEmpty)
 
                         Button {
                             do {
@@ -1688,7 +1791,7 @@ private struct MotorsportTracksideMapView: View {
                         }
                         .disabled(suggestionCount == 0)
 
-                        ForEach(selectedPhotos) { photo in
+                        ForEach(photosInScope) { photo in
                             HStack {
                                 Text(photo.url.lastPathComponent)
                                     .lineLimit(1)
@@ -1742,6 +1845,9 @@ private struct MotorsportTracksideMapView: View {
                 }
             }, onCancel: { showTrackImporter = false })
         }
+        .sheet(item: $coveragePin) { pin in
+            MotorsportPositionCoverageView(pin: pin, photos: photos(for: pin))
+        }
     }
 }
 
@@ -1771,7 +1877,7 @@ private struct MotorsportBurstAssistView: View {
                         }
                         .font(.system(size: 12, design: .rounded))
                         .foregroundStyle(Theme.textSecondary)
-                        Text("Sharpness relative to each burst and clipped highlights/shadows are measured from a small on-device preview. Treat the ranking as a guide, not a verdict.")
+                        Text("A small on-device preview estimates burst-relative sharpness, clipping, and center-versus-edge detail as a panning cue. The center heuristic can miss off-center cars, so treat every ranking as advisory.")
                             .font(.system(size: 11, design: .rounded))
                             .foregroundStyle(Theme.textSecondary)
                     }
@@ -1900,7 +2006,13 @@ private struct MotorsportBurstScoreTile: View {
                 .lineLimit(1)
                 .frame(width: 112, alignment: .leading)
             if let sharpness = photo.sharpness, let exposure = photo.exposureQuality {
-                Text("Sharp(rel) \(Int((sharpness * 100).rounded())) · Unclipped \(Int((exposure * 100).rounded()))")
+                Text("Sharp \(Int((sharpness * 100).rounded())) · Clear \(Int((exposure * 100).rounded()))")
+                    .font(.system(size: 9, design: .rounded))
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+            }
+            if let panningSignal = photo.panningSignal {
+                Text("Center/edge cue \(Int((panningSignal * 100).rounded()))")
                     .font(.system(size: 9, design: .rounded))
                     .foregroundStyle(Theme.textSecondary)
                     .lineLimit(1)
@@ -1943,6 +2055,19 @@ private struct MotorsportClockCalibrationView: View {
                 Section {
                     Text("Enter how many seconds to add to this camera's EXIF capture time when matching photos to the event GPX track. Positive values move the time later. Original photos and EXIF are never changed.")
                         .font(.system(size: 12, design: .rounded))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                Section("Sony GPS and camera time") {
+                    Text("PhotoForge cannot pair with Sony cameras directly. For compatible models, Sony's Imaging Edge Mobile app can share your phone's GPS location and automatically correct the camera clock over Bluetooth.")
+                        .font(.system(size: 12, design: .rounded))
+                        .foregroundStyle(Theme.textSecondary)
+                    if let sonySetupURL = URL(string: "https://support.d-imaging.sony.co.jp/app/iemobile/en/instruction/2_3_location_ios.php") {
+                        Link(destination: sonySetupURL) {
+                            Label("Open Sony iPhone setup instructions", systemImage: "arrow.up.right.square")
+                        }
+                    }
+                    Text("Enable Location Information Link in Imaging Edge Mobile and on the camera. Sony may require Location Services access set to Always for updates while the phone is locked.")
+                        .font(.system(size: 10, design: .rounded))
                         .foregroundStyle(Theme.textSecondary)
                 }
                 if cameras.isEmpty {
@@ -2054,6 +2179,319 @@ private struct MotorsportClockCalibrationView: View {
         let minutes = (magnitude % 3600) / 60
         let remainder = magnitude % 60
         return "\(sign)\(String(format: "%02d:%02d:%02d", hours, minutes, remainder))"
+    }
+}
+
+private struct MotorsportSettingsDistributionRow: Identifiable {
+    let value: String
+    let keepers: Int
+    let rejects: Int
+    let other: Int
+
+    var id: String { value }
+    var total: Int { keepers + rejects + other }
+}
+
+private struct MotorsportSettingsExplorerView: View {
+    @Environment(\.dismiss) private var dismiss
+    let photos: [MotorsportPhoto]
+
+    @State private var dimension = MotorsportSettingsDimension.camera
+
+    private struct Counts {
+        var keepers = 0
+        var rejects = 0
+        var other = 0
+    }
+
+    private var rows: [MotorsportSettingsDistributionRow] {
+        var grouped: [String: Counts] = [:]
+        for photo in photos {
+            guard let value = dimension.value(for: photo) else { continue }
+            var counts = grouped[value, default: Counts()]
+            if photo.metadata.rejected {
+                counts.rejects += 1
+            } else if photo.metadata.rating >= 3 {
+                counts.keepers += 1
+            } else {
+                counts.other += 1
+            }
+            grouped[value] = counts
+        }
+        return grouped.map { value, counts in
+            MotorsportSettingsDistributionRow(value: value,
+                                              keepers: counts.keepers,
+                                              rejects: counts.rejects,
+                                              other: counts.other)
+        }
+        .sorted {
+            if $0.total != $1.total { return $0.total > $1.total }
+            return $0.value.localizedCaseInsensitiveCompare($1.value) == .orderedAscending
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Picker("Compare by", selection: $dimension) {
+                        ForEach(MotorsportSettingsDimension.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    Text("EXIF settings from \(photos.count) photos. Keepers are rated 3 stars or higher; rejects are shown separately. Originals are never modified.")
+                        .font(.system(size: 11, design: .rounded))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+
+                if rows.isEmpty {
+                    ContentUnavailableView("No \(dimension.title.lowercased()) data",
+                                           systemImage: "camera.metering.unknown",
+                                           description: Text("This session's photos do not contain that setting in their EXIF metadata."))
+                } else {
+                    Section(dimension.title) {
+                        ForEach(rows) { row in
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack {
+                                    Text(row.value)
+                                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text("\(row.total) photos")
+                                        .font(.system(size: 10, design: .rounded))
+                                        .foregroundStyle(Theme.textSecondary)
+                                }
+                                HStack(spacing: 12) {
+                                    Label("\(row.keepers)", systemImage: "star.fill")
+                                        .foregroundStyle(Theme.accent)
+                                    Label("\(row.rejects)", systemImage: "xmark.circle.fill")
+                                        .foregroundStyle(Theme.danger)
+                                    Text("Other \(row.other)")
+                                        .foregroundStyle(Theme.textSecondary)
+                                }
+                                .font(.system(size: 10, design: .rounded).monospacedDigit())
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Theme.background)
+            .navigationTitle("Camera Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+private struct MotorsportPositionCoverageView: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var library: MotorsportLibrary
+    let pin: MotorsportPositionPin
+    let photos: [MotorsportPhoto]
+
+    @State private var previewPhoto: MotorsportPhoto?
+    private let columns = [GridItem(.adaptive(minimum: 112), spacing: 10)]
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                if photos.isEmpty {
+                    ContentUnavailableView("No photos at this position",
+                                           systemImage: "mappin.slash",
+                                           description: Text("Photos count when tagged with this position or when their GPS/GPX location is within 250 meters."))
+                        .padding(.top, 36)
+                } else {
+                    LazyVGrid(columns: columns, spacing: 12) {
+                        ForEach(photos) { photo in
+                            Button {
+                                previewPhoto = photo
+                            } label: {
+                                MotorsportPositionCoverageTile(photo: photo, pinName: pin.name)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding()
+                }
+            }
+            .background(Theme.background)
+            .navigationTitle(pin.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .sheet(item: $previewPhoto) { photo in
+            MotorsportSinglePhotoView(photoIDs: photos.map(\.id),
+                                       initialPhotoID: photo.id,
+                                       eventID: library.selectedEventID)
+                .presentationDetents([.large])
+        }
+    }
+}
+
+private struct MotorsportPositionCoverageTile: View {
+    let photo: MotorsportPhoto
+    let pinName: String
+    @State private var image: UIImage?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Group {
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    Rectangle()
+                        .fill(Theme.surfaceRaised)
+                        .overlay(Image(systemName: "photo").foregroundStyle(Theme.textSecondary))
+                }
+            }
+            .frame(height: 92)
+            .frame(maxWidth: .infinity)
+            .clipped()
+            Text(photo.url.lastPathComponent)
+                .font(.system(size: 9, design: .rounded))
+                .foregroundStyle(Theme.textPrimary)
+                .lineLimit(1)
+            Text(photo.metadata.position.caseInsensitiveCompare(pinName) == .orderedSame
+                 ? "Tagged position"
+                 : "GPS/GPX nearby")
+                .font(.system(size: 9, design: .rounded))
+                .foregroundStyle(Theme.textSecondary)
+        }
+        .padding(7)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10))
+        .task(id: photo.id) {
+            image = await Task.detached(priority: .utility) {
+                Thumbnails.load(url: photo.url, maxPixel: 240)
+            }.value
+        }
+    }
+}
+
+private struct MotorsportCarNumberSuggestionsView: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var library: MotorsportLibrary
+    let photos: [MotorsportPhoto]
+
+    @State private var suggestions: [MotorsportCarNumberSuggestion] = []
+    @State private var drafts: [String: String] = [:]
+    @State private var isAnalyzing = true
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Text("On-device text recognition looks for text containing numbers. Choose a suggestion or edit it, then apply it yourself. Nothing is tagged automatically.")
+                        .font(.system(size: 11, design: .rounded))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                if isAnalyzing {
+                    HStack(spacing: 10) {
+                        ProgressView().tint(Theme.accent)
+                        Text("Scanning selected photos on this device…")
+                            .font(.system(size: 12, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                } else if suggestions.isEmpty {
+                    ContentUnavailableView("No photos to scan",
+                                           systemImage: "text.viewfinder",
+                                           description: Text("Select photos in the culling view before requesting car-number suggestions."))
+                } else {
+                    ForEach(suggestions) { suggestion in
+                        if let photo = photos.first(where: { $0.id == suggestion.photoID }) {
+                            Section(photo.url.lastPathComponent) {
+                                if let errorMessage = suggestion.errorMessage {
+                                    Text(errorMessage)
+                                        .font(.system(size: 11, design: .rounded))
+                                        .foregroundStyle(Theme.danger)
+                                } else if suggestion.candidates.isEmpty {
+                                    Text("No likely car number was found. You can still enter one manually.")
+                                        .font(.system(size: 11, design: .rounded))
+                                        .foregroundStyle(Theme.textSecondary)
+                                } else {
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        HStack {
+                                            ForEach(suggestion.candidates, id: \.self) { candidate in
+                                                Button(candidate) {
+                                                    drafts[suggestion.photoID] = candidate
+                                                }
+                                                .buttonStyle(.bordered)
+                                            }
+                                        }
+                                    }
+                                }
+                                TextField("Confirm car number", text: numberBinding(for: suggestion, photo: photo))
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                Button {
+                                    apply(suggestion)
+                                } label: {
+                                    Label("Apply Confirmed Number", systemImage: "tag")
+                                }
+                                .disabled((drafts[suggestion.photoID] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
+                        }
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Theme.background)
+            .navigationTitle("Car Number Suggestions")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .task { await analyze() }
+    }
+
+    private func numberBinding(for suggestion: MotorsportCarNumberSuggestion,
+                               photo: MotorsportPhoto) -> Binding<String> {
+        Binding(get: {
+            drafts[suggestion.photoID] ?? photo.metadata.carNumber
+        }, set: {
+            drafts[suggestion.photoID] = $0
+        })
+    }
+
+    private func analyze() async {
+        let inputs = photos.map { MotorsportCarNumberInput(photoID: $0.id, url: $0.url) }
+        let result = await MotorsportCarNumberRecognizer.suggest(for: inputs)
+        suggestions = result
+        for suggestion in result where drafts[suggestion.photoID] == nil {
+            let existingNumber = photos.first(where: { $0.id == suggestion.photoID })?.metadata.carNumber
+            drafts[suggestion.photoID] = existingNumber?.isEmpty == false
+                ? existingNumber
+                : suggestion.candidates.first ?? ""
+        }
+        isAnalyzing = false
+    }
+
+    private func apply(_ suggestion: MotorsportCarNumberSuggestion) {
+        let number = (drafts[suggestion.photoID] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            try library.applyTags(MotorsportPhotoMetadata(carNumber: number),
+                                  to: [suggestion.photoID],
+                                  preservingEmptyFields: true)
+            library.statusMessage = "Saved car number \(number)."
+        } catch {
+            library.errorMessage = error.localizedDescription
+        }
     }
 }
 
