@@ -4,17 +4,20 @@ struct RootView: View {
     @State private var selection: Tab = .files
     @EnvironmentObject private var transfers: TransferManager
     @EnvironmentObject private var backup: BackupModel
+    @EnvironmentObject private var motorsport: MotorsportLibrary
 
     enum Tab: Hashable {
         case files
         case backup
+        case motorsport
         case denoise
         case servers
     }
 
     private var bannerText: String? {
         if let name = transfers.activeText { return "Transferring \(name)" }
-        return backup.bannerText
+        if let text = backup.bannerText { return text }
+        return motorsport.bannerText
     }
 
     var body: some View {
@@ -30,6 +33,12 @@ struct RootView: View {
             }
             .tabItem { Label("Transfer", systemImage: "arrow.left.arrow.right") }
             .tag(Tab.backup)
+
+            NavigationStack {
+                MotorsportView()
+            }
+            .tabItem { Label("Motorsport", systemImage: "flag.checkered") }
+            .tag(Tab.motorsport)
 
             NavigationStack {
                 DenoiseView()

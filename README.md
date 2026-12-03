@@ -2,12 +2,19 @@
 
 An iPhone and iPad app for photographers who keep their negatives on a NAS.
 
-PhotoForge does four things:
+PhotoForge does five things:
 
 1. **RAW denoising with RawForge, exported as 16-bit linear DNG.** Batch import RAW files, pick one of the four TreeNet denoisers (`TreeNetDenoise`, `TreeNetDenoiseLight`, `TreeNetDenoiseSuperLight`, `TreeNetDenoiseHeavy`), and export uncompressed 16-bit LinearRaw DNG files.
 2. **Network storage.** Browse and transfer files over SMB (SMB2/3), FTP, SFTP and WebDAV, with credentials kept in the iOS keychain.
 3. **Fast file management.** Browse, rename, copy, move and delete files in local storage, external drives and network servers, with a destination picker and progress reporting.
 4. **Incremental backup and move.** Back up or move chosen files and folders between the device, external drives and NAS servers. A scan finds the files the destination does not have yet, and only those are transferred.
+5. **Motorsport photo workflow.** Organize race weekends by event and session, import and deduplicate photos, cull with ratings and color labels, compare frames, tag drivers/cars/trackside positions, batch rename, write XMP sidecars, and make SHA-256-verified copies to two destinations.
+
+## Motorsport workflow
+
+Open **Motorsport** to create an event and sessions such as Practice, Qualifying, and Race. Import RAW or JPEG files from Files or a mounted camera card; identical files are skipped by content hash. Review the session with star ratings, reject flags, color labels, searchable driver/car/class/position tags, and side-by-side comparison. Save reusable metadata presets for repeated driver/car tags. Batch rename previews the generated names and blocks collisions; XMP sidecars carry event/session and motorsport tags, ratings, color labels, and reject status. Verified backup writes current XMP sidecars before copying the session.
+
+Choose two different backup destinations to copy the session under `Motorsport/<event>/<session>`. Each new copy is written as a hidden partial file, SHA-256 checked against the source, then renamed into place. Local and external-drive copies resume from a partial file only after checking that its existing bytes match the source prefix. Server transfers restart a partial upload because the current storage-provider interface does not support ranged appends. A matching existing file is verified and skipped; a same-name file with different contents is left untouched and reported.
 
 ## Back up and move
 
@@ -40,7 +47,8 @@ PhotoForge/
   Core/DNG/             16-bit LinearRaw DNG writer (TIFF container, pure Swift)
   Core/DenoiseQueue     Batch queue, progress, cancellation
   Storage/              SMB, FTP, SFTP, WebDAV + transfer manager
-  UI/                   Files browser, destination picker, denoise screen, servers
+  Storage/MotorsportLibrary.swift  Event/session catalog, culling metadata, XMP, verified dual backup
+  UI/                   Files browser, destination picker, motorsport workflow, denoise, servers
 scripts/convert_models.py   ONNX → Core ML at build time
 ```
 

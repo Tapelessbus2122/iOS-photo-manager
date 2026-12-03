@@ -7,6 +7,7 @@ struct PhotoForgeApp: App {
     @StateObject private var queue = DenoiseQueue()
     @StateObject private var transfers = TransferManager()
     @StateObject private var backup = BackupModel()
+    @StateObject private var motorsport = MotorsportLibrary()
 
     init() {
         AppDiagnostics.record("app.started")
@@ -21,6 +22,7 @@ struct PhotoForgeApp: App {
                 .environmentObject(queue)
                 .environmentObject(transfers)
                 .environmentObject(backup)
+                .environmentObject(motorsport)
                 .preferredColorScheme(.dark)
                 .tint(Theme.accent)
         }
