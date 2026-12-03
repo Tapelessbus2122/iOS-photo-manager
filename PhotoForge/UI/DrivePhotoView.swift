@@ -99,14 +99,12 @@ private struct DrivePhotoThumbnail: View {
         ZStack(alignment: .bottomLeading) {
             Rectangle()
                 .fill(Theme.surfaceRaised)
-                .aspectRatio(1, contentMode: .fit)
 
             if let image {
                 Image(uiImage: image)
                     .resizable()
-                    .scaledToFill()
-                    .aspectRatio(1, contentMode: .fill)
-                    .clipped()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if errorText == nil {
                 Image(systemName: "photo")
                     .font(.system(size: 24))
@@ -128,6 +126,7 @@ private struct DrivePhotoThumbnail: View {
                 .padding(.horizontal, 6)
                 .padding(.bottom, 5)
         }
+        .aspectRatio(1, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 4))
         .accessibilityLabel(item.name)
         .accessibilityHint(RemotePath.parent(of: item.path))
