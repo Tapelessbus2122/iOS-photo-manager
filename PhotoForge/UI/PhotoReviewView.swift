@@ -34,6 +34,10 @@ enum PhotoAnnotationStore {
         annotations[key(for: item, in: location)] ?? PhotoAnnotation()
     }
 
+    static func storedAnnotation(for item: RemoteItem, in location: StorageLocation) -> PhotoAnnotation? {
+        annotations[key(for: item, in: location)]
+    }
+
     static func searchResults(query: String, in location: StorageLocation) -> [RemoteItem] {
         guard !query.isEmpty else { return [] }
         let prefix = "\(location.id)|"
@@ -50,8 +54,38 @@ enum PhotoAnnotationStore {
     }
 
     static func save(_ annotation: PhotoAnnotation, for item: RemoteItem, in location: StorageLocation) throws {
+        try save([(item: item, annotation: annotation)], in: location)
+    }
+
+    static func save(_ updates: [(item: RemoteItem, annotation: PhotoAnnotation)],
+                     in location: StorageLocation) throws {
+        guard !updates.isEmpty else { return }
         var updated = annotations
-        updated[key(for: item, in: location)] = annotation
+        for update in updates {
+            updated[key(for: update.item, in: location)] = update.annotation
+        }
+        try persist(updated)
+        annotations = updated
+    }
+
+    static func renameAnnotations(_ paths: [(from: String, to: String)],
+                                  in location: StorageLocation) throws {
+        guard !paths.isEmpty else { return }
+        var updated = annotations
+        var moved: [String: PhotoAnnotation] = [:]
+        for path in paths {
+            let oldKey = "\(location.id)|\(path.from)"
+            if let annotation = annotations[oldKey] {
+                moved["\(location.id)|\(path.to)"] = annotation
+            }
+        }
+        for path in paths {
+            updated.removeValue(forKey: "\(location.id)|\(path.from)")
+        }
+        for (key, annotation) in moved {
+            updated[key] = annotation
+        }
+        guard !moved.isEmpty else { return }
         try persist(updated)
         annotations = updated
     }

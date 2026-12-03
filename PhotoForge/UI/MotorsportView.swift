@@ -185,7 +185,7 @@ struct MotorsportView: View {
         .sheet(isPresented: $showComparison) {
             MotorsportComparisonView(photos: Array(selectedPhotos.prefix(2)))
         }
-        .sheet(item: $previewPhoto) { photo in
+        .sheet(item: $previewPhoto, onDismiss: refreshPhotosAfterReview) { photo in
             MotorsportSinglePhotoView(photo: photo)
         }
         .alert("Motorsport", isPresented: Binding(get: { library.errorMessage != nil },
@@ -193,6 +193,14 @@ struct MotorsportView: View {
             Button("OK", role: .cancel) { library.errorMessage = nil }
         } message: {
             Text(library.errorMessage ?? "")
+        }
+    }
+
+    private func refreshPhotosAfterReview() {
+        do {
+            try library.refreshPhotos()
+        } catch {
+            library.errorMessage = error.localizedDescription
         }
     }
 
@@ -984,16 +992,31 @@ private struct MotorsportSinglePhotoView: View {
 
     var body: some View {
         NavigationStack {
-            MotorsportPreviewTile(photo: photo)
-                .padding()
-                .background(Theme.background)
-                .navigationTitle("Review Photo")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Done") { dismiss() }
-                    }
+            VStack(spacing: 16) {
+                MotorsportPreviewTile(photo: photo)
+                NavigationLink {
+                    PhotoReviewView(item: RemoteItem(name: photo.url.lastPathComponent,
+                                                     path: photo.url.path,
+                                                     isDirectory: false,
+                                                     size: 0,
+                                                     modified: nil),
+                                    location: .local)
+                        .navigationTitle("Capture Details")
+                } label: {
+                    Label("Capture details, GPS & annotations", systemImage: "info.circle")
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
                 }
+                .buttonStyle(.bordered)
+            }
+            .padding()
+            .background(Theme.background)
+            .navigationTitle("Review Photo")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
         }
     }
 }

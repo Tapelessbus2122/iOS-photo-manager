@@ -282,8 +282,26 @@ final class MotorsportLibrary: ObservableObject {
                     ?? values?.creationDate
                     ?? values?.contentModificationDate
                     ?? Date.distantPast
+                let item = RemoteItem(name: url.lastPathComponent,
+                                      path: url.path,
+                                      isDirectory: false,
+                                      size: 0,
+                                      modified: values?.contentModificationDate)
+                let savedMetadata = session.annotations[url.lastPathComponent] ?? MotorsportPhotoMetadata()
+                let metadata: MotorsportPhotoMetadata
+                if let annotation = PhotoAnnotationStore.storedAnnotation(for: item, in: .local) {
+                    metadata = MotorsportPhotoMetadata(rating: annotation.rating,
+                                                       colorLabel: savedMetadata.colorLabel,
+                                                       rejected: annotation.rejected,
+                                                       driver: annotation.driver,
+                                                       carNumber: annotation.carNumber,
+                                                       carClass: savedMetadata.carClass,
+                                                       position: annotation.corner)
+                } else {
+                    metadata = savedMetadata
+                }
                 return MotorsportPhoto(url: url,
-                                       metadata: session.annotations[url.lastPathComponent] ?? MotorsportPhotoMetadata(),
+                                       metadata: metadata,
                                        captureDate: date)
             }
             .sorted { $0.captureDate > $1.captureDate }
@@ -374,12 +392,39 @@ final class MotorsportLibrary: ObservableObject {
               let sessionIndex = events[eventIndex].sessions.firstIndex(where: { $0.id == selectedSessionID }) else {
             throw MotorsportFileError.noEventOrSession
         }
+        let event = events[eventIndex]
+        let session = event.sessions[sessionIndex]
+        var reviewUpdates: [(item: RemoteItem, annotation: PhotoAnnotation)] = []
         for photoID in photoIDs {
             let name = URL(fileURLWithPath: photoID).lastPathComponent
             var metadata = events[eventIndex].sessions[sessionIndex].annotations[name] ?? MotorsportPhotoMetadata()
+            let item = RemoteItem(name: name,
+                                  path: photoID,
+                                  isDirectory: false,
+                                  size: 0,
+                                  modified: nil)
+            var annotation = PhotoAnnotationStore.annotation(for: item, in: .local)
+            if let stored = PhotoAnnotationStore.storedAnnotation(for: item, in: .local) {
+                metadata.rating = stored.rating
+                metadata.rejected = stored.rejected
+                metadata.driver = stored.driver
+                metadata.carNumber = stored.carNumber
+                metadata.position = stored.corner
+                annotation = stored
+            }
             update(&metadata)
             events[eventIndex].sessions[sessionIndex].annotations[name] = metadata
+            annotation.rating = metadata.rating
+            annotation.rejected = metadata.rejected
+            annotation.event = event.name
+            annotation.track = event.track
+            annotation.session = session.name
+            annotation.driver = metadata.driver
+            annotation.carNumber = metadata.carNumber
+            annotation.corner = metadata.position
+            reviewUpdates.append((item: item, annotation: annotation))
         }
+        try PhotoAnnotationStore.save(reviewUpdates, in: .local)
         try persist()
         try refreshPhotos()
     }
@@ -465,12 +510,19 @@ final class MotorsportLibrary: ObservableObject {
             }
 
             var annotations = originalAnnotations
+            var movedAnnotations: [String: MotorsportPhotoMetadata] = [:]
             for preview in changes {
                 let source = preview.sourceURL
                 let target = source.deletingLastPathComponent().appendingPathComponent(preview.targetName)
-                if let metadata = annotations.removeValue(forKey: source.lastPathComponent) {
-                    annotations[target.lastPathComponent] = metadata
+                if let metadata = originalAnnotations[source.lastPathComponent] {
+                    movedAnnotations[target.lastPathComponent] = metadata
                 }
+            }
+            for preview in changes {
+                annotations.removeValue(forKey: preview.sourceURL.lastPathComponent)
+            }
+            for (name, metadata) in movedAnnotations {
+                annotations[name] = metadata
             }
             events[eventIndex].sessions[sessionIndex].annotations = annotations
             try persist()
@@ -485,6 +537,27 @@ final class MotorsportLibrary: ObservableObject {
             }
             try? persist()
             throw error
+        }
+        do {
+            try PhotoAnnotationStore.renameAnnotations(
+                changes.map { preview in
+                    (from: preview.sourceURL.path,
+                     to: preview.sourceURL.deletingLastPathComponent()
+                        .appendingPathComponent(preview.targetName).path)
+                },
+                in: .local
+            )
+        } catch {
+            throw RemoteError.protocolError(
+                "Photos were renamed, but their browser photo annotations could not be moved: \(error.localizedDescription)"
+            )
+        }
+        do {
+            try refreshPhotos()
+        } catch {
+            throw RemoteError.protocolError(
+                "Photos were renamed, but the Motorsport photo list could not be refreshed: \(error.localizedDescription)"
+            )
         }
     }
 
