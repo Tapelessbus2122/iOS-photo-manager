@@ -340,6 +340,7 @@ struct PhotoReviewView: View {
     @State private var gpxMatch: (point: GPXTrackPoint, delta: TimeInterval)?
     @State private var showZoomViewer = false
     @State private var zoomImage: UIImage?
+    @State private var zoomLoadError: String?
     @State private var isAddingToDenoise = false
     @State private var isLoadingZoomImage = false
     @State private var hasDisappeared = false
@@ -455,9 +456,47 @@ struct PhotoReviewView: View {
                     .disabled(isLoading)
             }
         }
-        .fullScreenCover(isPresented: $showZoomViewer, onDismiss: { zoomImage = nil }) {
-            if let image {
-                ZoomablePhotoView(image: zoomImage ?? image)
+        .fullScreenCover(isPresented: $showZoomViewer, onDismiss: {
+            zoomImage = nil
+            zoomLoadError = nil
+        }) {
+            if let zoomImage {
+                ZoomablePhotoView(image: zoomImage)
+            } else {
+                ZStack(alignment: .topTrailing) {
+                    Color.black.ignoresSafeArea()
+                    Group {
+                        if isLoadingZoomImage {
+                            ProgressView("Loading full-resolution photo…")
+                                .tint(.white)
+                                .foregroundStyle(.white)
+                        } else {
+                            VStack(spacing: 12) {
+                                Text(zoomLoadError ?? "Could not load the full-resolution photo.")
+                                    .multilineTextAlignment(.center)
+                                Button("Try Again") { openZoomViewer() }
+                                    .buttonStyle(.borderedProminent)
+                            }
+                            .foregroundStyle(.white)
+                            .padding(32)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Button {
+                        showZoomViewer = false
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(12)
+                            .background(.white.opacity(0.18), in: Circle())
+                    }
+                    .padding(.top, 12)
+                    .padding(.trailing, 16)
+                    .accessibilityLabel("Close full-resolution photo")
+                }
+                .preferredColorScheme(.dark)
+                .statusBarHidden()
             }
         }
         .task {
@@ -798,6 +837,7 @@ struct PhotoReviewView: View {
     private func openZoomViewer() {
         showZoomViewer = true
         guard !isLoadingZoomImage else { return }
+        zoomLoadError = nil
         isLoadingZoomImage = true
         Task {
             defer {
@@ -828,7 +868,9 @@ struct PhotoReviewView: View {
                 guard showZoomViewer else { return }
                 zoomImage = loadedImage
             } catch {
-                errorText = "Could not load a detailed preview: \(error.localizedDescription)"
+                let message = "Could not load the full-resolution photo: \(error.localizedDescription)"
+                zoomLoadError = message
+                errorText = message
             }
         }
     }
@@ -850,22 +892,23 @@ struct PhotoReviewView: View {
                 throw CocoaError(.fileReadCorruptFile)
             }
             let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] ?? [:]
-            let options: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: max(
-                    1,
-                    max(
-                        (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 4096,
-                        (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 4096
-                    )
-                ),
-                kCGImageSourceShouldCacheImmediately: true,
-            ]
-            guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            let options: [CFString: Any] = [kCGImageSourceShouldCacheImmediately: true]
+            guard let fullImage = CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary) else {
                 throw CocoaError(.fileReadCorruptFile)
             }
-            return UIImage(cgImage: thumbnail)
+            let exifOrientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+            let orientation: UIImage.Orientation
+            switch exifOrientation {
+            case 2: orientation = .upMirrored
+            case 3: orientation = .down
+            case 4: orientation = .downMirrored
+            case 5: orientation = .leftMirrored
+            case 6: orientation = .right
+            case 7: orientation = .rightMirrored
+            case 8: orientation = .left
+            default: orientation = .up
+            }
+            return UIImage(cgImage: fullImage, scale: 1, orientation: orientation)
         }
         .value
     }
