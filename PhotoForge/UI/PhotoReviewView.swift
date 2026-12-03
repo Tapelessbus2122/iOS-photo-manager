@@ -136,12 +136,11 @@ enum PhotoAnnotationStore {
     }
 }
 
-struct GPXTrackPoint: Codable, Identifiable {
-    let time: Date
+struct GPXTrackPoint: Codable {
+    let time: Date?
     let latitude: Double
     let longitude: Double
 
-    var id: TimeInterval { time.timeIntervalSince1970 }
     var coordinate: CLLocationCoordinate2D { CLLocationCoordinate2D(latitude: latitude, longitude: longitude) }
 }
 
@@ -175,7 +174,7 @@ enum GPXTrackStore {
             throw parser.parserError ?? CocoaError(.fileReadCorruptFile)
         }
         guard !parserDelegate.points.isEmpty else {
-            throw RemoteError.protocolError("The GPX file contains no timestamped track points.")
+            throw RemoteError.protocolError("The GPX file contains no valid track points.")
         }
         let trackURL = trackURL(forEventID: eventID)
         let directory = trackURL.deletingLastPathComponent()
@@ -190,12 +189,22 @@ enum GPXTrackStore {
         try FileManager.default.removeItem(at: url)
     }
 
+    static func timestampedPointCount(in points: [GPXTrackPoint]) -> Int {
+        points.reduce(into: 0) { count, point in
+            if point.time != nil { count += 1 }
+        }
+    }
+
     static func nearestPoint(to date: Date, in points: [GPXTrackPoint]) -> (GPXTrackPoint, TimeInterval)? {
-        guard let nearest = points.min(by: {
+        let timestampedPoints: [(point: GPXTrackPoint, time: Date)] = points.compactMap { point in
+            guard let time = point.time else { return nil }
+            return (point, time)
+        }
+        guard let nearest = timestampedPoints.min(by: {
             abs($0.time.timeIntervalSince(date)) < abs($1.time.timeIntervalSince(date))
         }) else { return nil }
         let delta = abs(nearest.time.timeIntervalSince(date))
-        return delta <= 10 ? (nearest, delta) : nil
+        return delta <= 10 ? (nearest.point, delta) : nil
     }
 
     private static func trackURL(forEventID eventID: UUID?) -> URL {
@@ -210,6 +219,8 @@ private final class GPXParser: NSObject, XMLParserDelegate {
     private var latitude: Double?
     private var longitude: Double?
     private var timeText = ""
+    private var pointTime: Date?
+    private var isReadingTime = false
 
     func parser(_ parser: XMLParser,
                 didStartElement elementName: String,
@@ -220,26 +231,38 @@ private final class GPXParser: NSObject, XMLParserDelegate {
             latitude = attributeDict["lat"].flatMap(Double.init)
             longitude = attributeDict["lon"].flatMap(Double.init)
             timeText = ""
-        } else if elementName == "time" {
+            pointTime = nil
+        } else if elementName == "time", latitude != nil {
             timeText = ""
+            isReadingTime = true
         }
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
-        timeText += string
+        if isReadingTime {
+            timeText += string
+        }
     }
 
     func parser(_ parser: XMLParser,
                 didEndElement elementName: String,
                 namespaceURI: String?,
                 qualifiedName qName: String?) {
-        guard elementName == "trkpt" || elementName == "rtept" || elementName == "wpt",
-              let latitude, let longitude,
-              (-90...90).contains(latitude), (-180...180).contains(longitude),
-              let date = Self.parseDate(timeText.trimmingCharacters(in: .whitespacesAndNewlines)) else { return }
-        points.append(GPXTrackPoint(time: date, latitude: latitude, longitude: longitude))
-        self.latitude = nil
-        self.longitude = nil
+        if elementName == "time" {
+            pointTime = Self.parseDate(timeText.trimmingCharacters(in: .whitespacesAndNewlines))
+            isReadingTime = false
+            return
+        }
+        guard elementName == "trkpt" || elementName == "rtept" || elementName == "wpt" else { return }
+        defer {
+            latitude = nil
+            longitude = nil
+            pointTime = nil
+            timeText = ""
+        }
+        guard let latitude, let longitude,
+              (-90...90).contains(latitude), (-180...180).contains(longitude) else { return }
+        points.append(GPXTrackPoint(time: pointTime, latitude: latitude, longitude: longitude))
     }
 
     private static func parseDate(_ text: String) -> Date? {
@@ -508,6 +531,11 @@ struct PhotoReviewView: View {
                             ? ""
                             : " after applying a \(gpxClockOffset > 0 ? "+" : "")\(Int(gpxClockOffset)) second camera-clock correction"
                         Text("Matched to GPX within \(Int(gpxMatch.delta.rounded())) seconds\(adjustment).")
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                    } else if !trackPoints.isEmpty &&
+                                GPXTrackStore.timestampedPointCount(in: trackPoints) == 0 {
+                        Text("This GPX provides the route but has no timestamps, so photos cannot be matched by capture time.")
                             .font(.system(size: 11, design: .rounded))
                             .foregroundStyle(Theme.textSecondary)
                     } else if captureDate != nil && !trackPoints.isEmpty {

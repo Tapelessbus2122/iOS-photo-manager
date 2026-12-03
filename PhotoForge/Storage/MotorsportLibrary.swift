@@ -353,7 +353,8 @@ final class MotorsportLibrary: ObservableObject {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
         trackPoints = try GPXTrackStore.importTrack(from: url, forEventID: eventID)
-        statusMessage = "Imported \(trackPoints.count) timestamped GPX points for \(selectedEvent?.name ?? "this event")."
+        let timestampedCount = GPXTrackStore.timestampedPointCount(in: trackPoints)
+        statusMessage = "Imported \(trackPoints.count) GPX points (\(timestampedCount) with timestamps) for \(selectedEvent?.name ?? "this event")."
     }
 
     func addTracksidePin(named name: String, at coordinate: CLLocationCoordinate2D) throws {

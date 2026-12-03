@@ -1977,6 +1977,10 @@ private struct MotorsportClockCalibrationView: View {
                             Text("Import a GPX track for this event to preview the corrected match.")
                                 .font(.system(size: 10, design: .rounded))
                                 .foregroundStyle(Theme.textSecondary)
+                        } else if GPXTrackStore.timestampedPointCount(in: library.trackPoints) == 0 {
+                            Text("This GPX has no timestamps. The route can display on the map, but camera-clock matching is unavailable.")
+                                .font(.system(size: 10, design: .rounded))
+                                .foregroundStyle(Theme.textSecondary)
                         } else if photosForCamera(camera.id).isEmpty {
                             Text("No EXIF capture timestamps are available for this camera in the selected session.")
                                 .font(.system(size: 10, design: .rounded))
@@ -2036,8 +2040,9 @@ private struct MotorsportClockCalibrationView: View {
         let draftOffset = Int(offsetDrafts[cameraID] ?? "")
             ?? library.clockOffset(for: cameraID)
         let correctedDate = photo.captureDate.addingTimeInterval(TimeInterval(draftOffset))
-        if let match = GPXTrackStore.nearestPoint(to: correctedDate, in: library.trackPoints) {
-            return "\(photo.url.lastPathComponent): GPX match within \(Int(match.1.rounded())) sec at \(match.0.time.formatted(date: .omitted, time: .standard))."
+        if let match = GPXTrackStore.nearestPoint(to: correctedDate, in: library.trackPoints),
+           let matchTime = match.0.time {
+            return "\(photo.url.lastPathComponent): GPX match within \(Int(match.1.rounded())) sec at \(matchTime.formatted(date: .omitted, time: .standard))."
         }
         return "\(photo.url.lastPathComponent): no GPX point within 10 sec at this offset."
     }
