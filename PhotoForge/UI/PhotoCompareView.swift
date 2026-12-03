@@ -16,7 +16,7 @@ struct PhotoCompareView: View {
             }
             .padding(8)
         }
-        .background(Theme.background)
+        .background { AppAppearanceBackground(appearance: .shared) }
         .navigationTitle("Compare photos")
         .navigationBarTitleDisplayMode(.inline)
     }

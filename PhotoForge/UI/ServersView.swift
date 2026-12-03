@@ -46,7 +46,7 @@ struct ServersView: View {
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
-        .background(Theme.background)
+        .background { AppAppearanceBackground(appearance: .shared) }
         .navigationTitle("Servers")
         .tint(appearance.accentColor)
         .toolbar {
@@ -177,7 +177,7 @@ struct ServerEditor: View {
                 }
             }
             .scrollContentBackground(.hidden)
-            .background(Theme.background)
+            .background { AppAppearanceBackground(appearance: .shared) }
             .navigationTitle(servers.profiles.contains(where: { $0.id == profile.id }) ? "Edit server" : "New server")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

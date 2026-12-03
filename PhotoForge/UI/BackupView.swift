@@ -25,7 +25,7 @@ struct BackupView: View {
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
-        .background(Theme.background)
+        .background { AppAppearanceBackground(appearance: .shared) }
         .navigationTitle(backup.mode.title)
         .tint(appearance.accentColor)
         .toolbar { AppSettingsToolbar() }
@@ -414,7 +414,7 @@ struct BackupSourceBrowser: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .background(Theme.background)
+        .background { AppAppearanceBackground(appearance: .shared) }
         .overlay {
             if isLoading && items.isEmpty {
                 ProgressView().tint(Theme.accent)

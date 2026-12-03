@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 env:
-  VERSION: "1.9.0"
+  VERSION: "1.9.1"
 
 jobs:
   build:
@@ -142,6 +142,7 @@ jobs:
             - Sony GPS/time setup links for Creators' App on newer supported bodies and Imaging Edge Mobile on older models
             - Camera Clock corrections per event and camera, with corrected GPX-match previews that leave source photos and EXIF unchanged
             - App-wide appearance settings with color themes, custom accent colors, and photo backgrounds with opacity and blur controls
+            - Fixed custom photo backgrounds not appearing behind app content
             - Clear App Cache from Settings, without removing photos, exports, events, sessions, servers or credentials
             - Improved Cull & Review filter alignment and balanced view-toggle / Burst Assist controls
             - GPX imports now support coordinate-only tracks without timestamps; route display works while time-based photo matching remains limited to timestamped points

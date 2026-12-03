@@ -80,7 +80,7 @@ struct DrivePhotoView: View {
                 .padding(3)
             }
         }
-        .background(Theme.background)
+        .background { AppAppearanceBackground(appearance: .shared) }
         .overlay(alignment: .top) {
             if isLoading {
                 ProgressView("Indexing photos…")

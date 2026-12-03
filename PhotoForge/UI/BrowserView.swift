@@ -89,7 +89,7 @@ struct BrowserView: View {
         browserList
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
-            .background(Theme.background)
+            .background { AppAppearanceBackground(appearance: .shared) }
             .overlay {
                 if model.isLoading && model.items.isEmpty {
                     ProgressView().tint(Theme.accent)

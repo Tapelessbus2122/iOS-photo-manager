@@ -81,6 +81,7 @@ final class AppearanceSettings: ObservableObject {
         didSet { UserDefaults.standard.set(backgroundBlur, forKey: Keys.backgroundBlur) }
     }
     @Published private(set) var backgroundImageURL: URL?
+    @Published private(set) var backgroundImage: UIImage?
 
     private enum Keys {
         static let themePreset = "appearance.themePreset"
@@ -99,7 +100,11 @@ final class AppearanceSettings: ObservableObject {
         backgroundBlur = min(max(defaults.double(forKey: Keys.backgroundBlur), 0), 16)
 
         let imageURL = Self.backgroundURL
-        backgroundImageURL = FileManager.default.fileExists(atPath: imageURL.path) ? imageURL : nil
+        if FileManager.default.fileExists(atPath: imageURL.path),
+           let image = UIImage(contentsOfFile: imageURL.path) {
+            backgroundImageURL = imageURL
+            backgroundImage = image
+        }
     }
 
     var hasCustomAccent: Bool { customAccentHex != nil }
@@ -126,7 +131,8 @@ final class AppearanceSettings: ObservableObject {
             kCGImageSourceThumbnailMaxPixelSize: 2400,
         ]
         guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
-              let jpegData = UIImage(cgImage: thumbnail).jpegData(compressionQuality: 0.84) else {
+              let jpegData = UIImage(cgImage: thumbnail).jpegData(compressionQuality: 0.84),
+              let image = UIImage(data: jpegData) else {
             throw BackgroundImageError.invalidImage
         }
 
@@ -137,6 +143,7 @@ final class AppearanceSettings: ObservableObject {
         )
         try jpegData.write(to: url, options: .atomic)
         backgroundImageURL = url
+        backgroundImage = image
     }
 
     func clearBackgroundImage() throws {
@@ -145,6 +152,7 @@ final class AppearanceSettings: ObservableObject {
             try FileManager.default.removeItem(at: url)
         }
         backgroundImageURL = nil
+        backgroundImage = nil
     }
 
     private static var backgroundURL: URL {
@@ -195,8 +203,7 @@ struct AppAppearanceBackground: View {
         GeometryReader { geometry in
             ZStack {
                 appearance.themePreset.background
-                if let url = appearance.backgroundImageURL,
-                   let image = UIImage(contentsOfFile: url.path) {
+                if let image = appearance.backgroundImage {
                     Image(uiImage: image)
                         .resizable()
                         .scaledToFill()

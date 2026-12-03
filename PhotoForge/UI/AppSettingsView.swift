@@ -38,8 +38,7 @@ struct AppSettingsView: View {
                     )
                 }
 
-                if let url = appearance.backgroundImageURL,
-                   let image = UIImage(contentsOfFile: url.path) {
+                if let image = appearance.backgroundImage {
                     Image(uiImage: image)
                         .resizable()
                         .scaledToFill()
@@ -84,7 +83,7 @@ struct AppSettingsView: View {
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
-        .background(Theme.background)
+        .background { AppAppearanceBackground(appearance: .shared) }
         .navigationTitle("App Settings")
         .confirmationDialog("Clear app cache?", isPresented: $showingClearConfirmation) {
             Button("Clear Cache", role: .destructive, action: clearCache)

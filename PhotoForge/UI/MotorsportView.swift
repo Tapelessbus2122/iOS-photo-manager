@@ -204,7 +204,7 @@ struct MotorsportView: View {
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
-        .background(Theme.background)
+        .background { AppAppearanceBackground(appearance: .shared) }
         .refreshable {
             guard !library.isImporting && !library.isBackingUp else { return }
             do {
@@ -1431,7 +1431,7 @@ private struct MotorsportComparisonView: View {
                 .padding()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .background(Theme.background)
+            .background { AppAppearanceBackground(appearance: .shared) }
             .navigationTitle("Compare Frames")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1568,7 +1568,7 @@ private struct MotorsportSinglePhotoView: View {
                     ContentUnavailableView("Photo unavailable", systemImage: "photo")
                 }
             }
-            .background(Theme.background)
+            .background { AppAppearanceBackground(appearance: .shared) }
             .navigationTitle(currentPhoto?.url.lastPathComponent ?? "Review Photos")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1943,7 +1943,7 @@ private struct MotorsportBurstAssistView: View {
                 }
                 .padding()
             }
-            .background(Theme.background)
+            .background { AppAppearanceBackground(appearance: .shared) }
             .navigationTitle("Burst Assist")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -2134,7 +2134,7 @@ private struct MotorsportClockCalibrationView: View {
                 }
             }
             .scrollContentBackground(.hidden)
-            .background(Theme.background)
+            .background { AppAppearanceBackground(appearance: .shared) }
             .navigationTitle("Camera Clock")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -2291,7 +2291,7 @@ private struct MotorsportSettingsExplorerView: View {
                 }
             }
             .scrollContentBackground(.hidden)
-            .background(Theme.background)
+            .background { AppAppearanceBackground(appearance: .shared) }
             .navigationTitle("Camera Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -2334,7 +2334,7 @@ private struct MotorsportPositionCoverageView: View {
                     .padding()
                 }
             }
-            .background(Theme.background)
+            .background { AppAppearanceBackground(appearance: .shared) }
             .navigationTitle(pin.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -2460,7 +2460,7 @@ private struct MotorsportCarNumberSuggestionsView: View {
                 }
             }
             .scrollContentBackground(.hidden)
-            .background(Theme.background)
+            .background { AppAppearanceBackground(appearance: .shared) }
             .navigationTitle("Car Number Suggestions")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

@@ -122,7 +122,7 @@ struct FilesView: View {
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
-        .background(Theme.background)
+        .background { AppAppearanceBackground(appearance: .shared) }
         .navigationTitle("Files")
         .tint(appearance.accentColor)
         .toolbar { AppSettingsToolbar() }

@@ -386,7 +386,7 @@ struct PhotoReviewView: View {
             }
             .padding(16)
         }
-        .background(Theme.background)
+        .background { AppAppearanceBackground(appearance: .shared) }
         .navigationTitle(item.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

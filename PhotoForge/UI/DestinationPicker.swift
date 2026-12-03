@@ -113,7 +113,7 @@ struct DestinationPicker: View {
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
-            .background(Theme.background)
+            .background { AppAppearanceBackground(appearance: .shared) }
             .navigationTitle(title ?? (isMove ? "Move to" : "Copy to"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

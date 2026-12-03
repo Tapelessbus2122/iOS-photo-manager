@@ -56,7 +56,7 @@ struct DenoiseView: View {
             .padding(16)
             .padding(.bottom, 40)
         }
-        .background(Theme.background)
+        .background { AppAppearanceBackground(appearance: .shared) }
         .navigationTitle("Denoise")
         .tint(appearance.accentColor)
         .toolbar {
