@@ -117,6 +117,22 @@ struct MotorsportView: View {
         library.photos.filter { selectedPhotoIDs.contains($0.id) }
     }
 
+    private var selectedRatingTitle: String {
+        guard let ratingFilter else { return "Any Rating" }
+        return ratingFilter == 0 ? "Unrated" : "\(ratingFilter) Stars"
+    }
+
+    private var selectedColorTitle: String {
+        switch colorFilter {
+        case .all:
+            return "Any Color"
+        case .unlabelled:
+            return "No Label"
+        case .label(let label):
+            return label.title
+        }
+    }
+
     var body: some View {
         List {
             if let banner = library.bannerText {
@@ -623,43 +639,66 @@ struct MotorsportView: View {
                 }
             }
             .pickerStyle(.segmented)
-            HStack {
-                Picker("Rating", selection: $ratingFilter) {
-                    Text("Any Rating").tag(nil as Int?)
-                    ForEach(0...5, id: \.self) { rating in
-                        Text(rating == 0 ? "Unrated" : "\(rating) Stars").tag(Optional(rating))
+            HStack(spacing: 10) {
+                Menu {
+                    Picker("Rating", selection: $ratingFilter) {
+                        Text("Any Rating").tag(nil as Int?)
+                        ForEach(0...5, id: \.self) { rating in
+                            Text(rating == 0 ? "Unrated" : "\(rating) Stars").tag(Optional(rating))
+                        }
                     }
+                    .pickerStyle(.inline)
+                } label: {
+                    cullingFilterLabel(title: "Rating", value: selectedRatingTitle)
                 }
-                .pickerStyle(.menu)
-                Picker("Color", selection: $colorFilter) {
-                    Text("Any Color").tag(MotorsportColorFilter.all)
-                    Text("No Label").tag(MotorsportColorFilter.unlabelled)
-                    ForEach(MotorsportColorLabel.allCases) { label in
-                        Text(label.title).tag(MotorsportColorFilter.label(label))
+                .frame(maxWidth: .infinity)
+
+                Menu {
+                    Picker("Color", selection: $colorFilter) {
+                        Text("Any Color").tag(MotorsportColorFilter.all)
+                        Text("No Label").tag(MotorsportColorFilter.unlabelled)
+                        ForEach(MotorsportColorLabel.allCases) { label in
+                            Text(label.title).tag(MotorsportColorFilter.label(label))
+                        }
                     }
+                    .pickerStyle(.inline)
+                } label: {
+                    cullingFilterLabel(title: "Color", value: selectedColorTitle)
                 }
-                .pickerStyle(.menu)
-                Spacer()
+                .frame(maxWidth: .infinity)
             }
-            HStack {
+            HStack(spacing: 10) {
                 Button {
                     gridMode.toggle()
                 } label: {
-                    Label(gridMode ? "List View" : "Contact Sheet",
-                          systemImage: gridMode ? "list.bullet" : "square.grid.2x2")
+                    Label {
+                        Text(gridMode ? "List View" : "Contact Sheet")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    } icon: {
+                        Image(systemName: gridMode ? "list.bullet" : "square.grid.2x2")
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                .foregroundStyle(Theme.accent)
-                Spacer()
+                .buttonStyle(.bordered)
+
                 Button {
                     showBurstAssist = true
                 } label: {
-                    Label("Burst Assist", systemImage: "square.stack.3d.up")
+                    Label {
+                        Text("Burst Assist")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    } icon: {
+                        Image(systemName: "square.stack.3d.up")
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                .foregroundStyle(Theme.accent)
+                .buttonStyle(.bordered)
                 .disabled(library.photos.count < 2)
             }
+            .font(.system(size: 12, weight: .semibold, design: .rounded))
+            .tint(Theme.accent)
             HStack(spacing: 8) {
                 Pill(text: "\(filteredPhotos.count) shown")
                 if selectionMode {
@@ -680,6 +719,34 @@ struct MotorsportView: View {
             Text("Burst Assist ranks nearby frames by preview sharpness and clipping as a suggestion only; it never changes ratings or rejects.")
         }
         .disabled(library.isBackingUp || library.isImporting)
+    }
+
+    private func cullingFilterLabel(title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title)
+                .font(.system(size: 12, weight: .medium, design: .rounded))
+                .foregroundStyle(Theme.textSecondary)
+            HStack(spacing: 6) {
+                Text(value)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .accessibilityHidden(true)
+            }
+            .font(.system(size: 14, weight: .semibold, design: .rounded))
+            .foregroundStyle(Theme.accent)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Theme.divider.opacity(0.7), lineWidth: 1)
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     @ViewBuilder

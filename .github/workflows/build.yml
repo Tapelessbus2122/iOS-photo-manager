@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 env:
-  VERSION: "1.6.0"
+  VERSION: "1.6.1"
 
 jobs:
   build:
@@ -137,3 +137,4 @@ jobs:
             - Safe event/session deletion with PhotoForge-local photo and event metadata cleanup; external backup copies are unchanged
             - Burst Assist for configurable capture-time grouping and advisory sharpness/exposure ranking
             - Camera Clock corrections per event and camera, with corrected GPX-match previews that leave source photos and EXIF unchanged
+            - Improved Cull & Review filter alignment and balanced view-toggle / Burst Assist controls
