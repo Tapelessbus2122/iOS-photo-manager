@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import ImageIO
+import MapKit
 import SwiftUI
 import UIKit
 
@@ -9,7 +10,21 @@ struct MotorsportEvent: Codable, Identifiable, Equatable {
     var name: String
     var track: String
     var date: Date
+    var endDate: Date? = nil
     var sessions: [MotorsportSession] = []
+
+    var dateSummary: String {
+        let start = date.formatted(date: .abbreviated, time: .omitted)
+        guard let endDate, !Calendar.current.isDate(date, inSameDayAs: endDate) else {
+            return start
+        }
+        return "\(start) – \(endDate.formatted(date: .abbreviated, time: .omitted))"
+    }
+
+    var isArchived: Bool {
+        let lastDay = Calendar.current.startOfDay(for: endDate ?? date)
+        return lastDay < Calendar.current.startOfDay(for: Date())
+    }
 
     var folderName: String {
         "\(Self.folderComponent(name))-\(id.uuidString.prefix(8).lowercased())"
@@ -36,7 +51,7 @@ struct MotorsportSession: Codable, Identifiable, Equatable {
     }
 }
 
-enum MotorsportColorLabel: String, Codable, CaseIterable, Identifiable, Equatable {
+enum MotorsportColorLabel: String, Codable, CaseIterable, Identifiable, Equatable, Hashable {
     case red
     case orange
     case yellow
@@ -80,8 +95,59 @@ struct MotorsportPhoto: Identifiable {
     let url: URL
     let metadata: MotorsportPhotoMetadata
     let captureDate: Date
+    let hasEXIFCaptureDate: Bool
+    let coordinate: CLLocationCoordinate2D?
+    let camera: MotorsportCameraIdentity
+    let clockOffset: Int
 
     var id: String { url.path }
+    var correctedCaptureDate: Date { captureDate.addingTimeInterval(TimeInterval(clockOffset)) }
+}
+
+struct MotorsportCameraIdentity: Identifiable, Hashable {
+    let id: String
+    let displayName: String
+    let hasBodySerial: Bool
+}
+
+struct MotorsportPositionPin: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var name: String
+    var latitude: Double
+    var longitude: Double
+
+    var coordinate: CLLocationCoordinate2D {
+        CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+    }
+}
+
+struct MotorsportImportCandidate: Identifiable {
+    let url: URL
+    let digest: String
+    let isDuplicate: Bool
+
+    var id: String { url.path }
+}
+
+struct MotorsportImportPlan {
+    let sessionID: UUID
+    let sessionName: String
+    let candidates: [MotorsportImportCandidate]
+    let unsupportedNames: [String]
+    let pickedFileCopies: [URL]
+
+    var duplicateCandidates: [MotorsportImportCandidate] {
+        candidates.filter(\.isDuplicate)
+    }
+
+    var duplicateSummary: String {
+        let names = duplicateCandidates.prefix(5).map { $0.url.lastPathComponent }
+        let remaining = duplicateCandidates.count - names.count
+        let suffix = remaining > 0 ? " and \(remaining) more" : ""
+        let count = duplicateCandidates.count
+        let noun = count == 1 ? "photo matches" : "photos match"
+        return "\(count) \(noun) content already in this Motorsport library. Import anyway?\n\n\(names.joined(separator: "\n"))\(suffix)"
+    }
 }
 
 struct MotorsportRenamePreview: Identifiable {
@@ -133,13 +199,20 @@ final class MotorsportLibrary: ObservableObject {
     @Published private(set) var selectedEventID: UUID?
     @Published private(set) var selectedSessionID: UUID?
     @Published private(set) var metadataPresets: [MotorsportMetadataPreset] = []
+    @Published private(set) var trackPoints: [GPXTrackPoint] = []
+    @Published private(set) var tracksidePins: [MotorsportPositionPin] = []
+    @Published private(set) var cameraClockOffsets: [String: Int] = [:]
     @Published private(set) var isBackingUp = false
     @Published private(set) var backupStatus = ""
+    @Published private(set) var isImporting = false
+    @Published private(set) var importStatus = ""
     @Published var errorMessage: String?
     @Published var statusMessage: String?
 
     private let fileManager = FileManager.default
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private var pinsByEvent: [String: [MotorsportPositionPin]] = [:]
+    private var clockOffsetsByEvent: [String: [String: Int]] = [:]
     private let supportedPhotoExtensions: Set<String> = [
         "arw", "cr2", "cr3", "dng", "heic", "jpeg", "jpg", "nef", "orf",
         "png", "raf", "rw2", "tif", "tiff"
@@ -155,8 +228,22 @@ final class MotorsportLibrary: ObservableObject {
             if let presetData = try? Data(contentsOf: Self.presetsURL) {
                 metadataPresets = try JSONDecoder().decode([MotorsportMetadataPreset].self, from: presetData)
             }
+            if fileManager.fileExists(atPath: Self.tracksidePinsURL.path) {
+                let pinData = try Data(contentsOf: Self.tracksidePinsURL)
+                pinsByEvent = try JSONDecoder().decode([String: [MotorsportPositionPin]].self, from: pinData)
+            }
+            if fileManager.fileExists(atPath: Self.cameraClockOffsetsURL.path) {
+                let offsetData = try Data(contentsOf: Self.cameraClockOffsetsURL)
+                clockOffsetsByEvent = try JSONDecoder().decode([String: [String: Int]].self, from: offsetData)
+            }
             selectedEventID = events.first?.id
             selectedSessionID = events.first?.sessions.first?.id
+            cameraClockOffsets = selectedEventID.flatMap { clockOffsetsByEvent[$0.uuidString] } ?? [:]
+            do {
+                try loadTracksideData(for: selectedEventID)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
             try refreshPhotos()
         } catch {
             errorMessage = error.localizedDescription
@@ -175,6 +262,14 @@ final class MotorsportLibrary: ObservableObject {
         libraryRoot.appendingPathComponent("metadata-presets.json")
     }
 
+    private static var tracksidePinsURL: URL {
+        libraryRoot.appendingPathComponent("trackside-positions.json")
+    }
+
+    private static var cameraClockOffsetsURL: URL {
+        libraryRoot.appendingPathComponent("camera-clock-offsets.json")
+    }
+
     var selectedEvent: MotorsportEvent? {
         events.first { $0.id == selectedEventID }
     }
@@ -184,7 +279,8 @@ final class MotorsportLibrary: ObservableObject {
     }
 
     var bannerText: String? {
-        isBackingUp ? backupStatus : nil
+        if isImporting { return importStatus }
+        return isBackingUp ? backupStatus : nil
     }
 
     var sessionFolder: URL? {
@@ -198,6 +294,14 @@ final class MotorsportLibrary: ObservableObject {
         guard let event = events.first(where: { $0.id == id }) else { return }
         selectedEventID = id
         selectedSessionID = event.sessions.first?.id
+        cameraClockOffsets = clockOffsetsByEvent[id.uuidString] ?? [:]
+        trackPoints = []
+        tracksidePins = []
+        do {
+            try loadTracksideData(for: id)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
         do {
             try refreshPhotos()
         } catch {
@@ -215,26 +319,154 @@ final class MotorsportLibrary: ObservableObject {
         }
     }
 
-    func addEvent(name: String, track: String, date: Date) throws {
+    func clockOffset(for cameraID: String) -> Int {
+        cameraClockOffsets[cameraID] ?? 0
+    }
+
+    func setCameraClockOffset(_ seconds: Int, for cameraID: String) throws {
+        guard (-86_400...86_400).contains(seconds) else {
+            throw MotorsportFileError.invalidTemplate("Camera clock offsets must be within 24 hours.")
+        }
+        guard let eventID = selectedEventID else { throw MotorsportFileError.noEventOrSession }
+        let eventKey = eventID.uuidString
+        let previousOffsets = clockOffsetsByEvent[eventKey] ?? [:]
+        var updatedOffsets = previousOffsets
+        if seconds == 0 {
+            updatedOffsets.removeValue(forKey: cameraID)
+        } else {
+            updatedOffsets[cameraID] = seconds
+        }
+        clockOffsetsByEvent[eventKey] = updatedOffsets
+        cameraClockOffsets = updatedOffsets
+        do {
+            try persistCameraClockOffsets()
+        } catch {
+            clockOffsetsByEvent[eventKey] = previousOffsets
+            cameraClockOffsets = previousOffsets
+            throw error
+        }
+        try refreshPhotos()
+    }
+
+    func importTrack(from url: URL) throws {
+        guard let eventID = selectedEventID else { throw MotorsportFileError.noEventOrSession }
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        trackPoints = try GPXTrackStore.importTrack(from: url, forEventID: eventID)
+        statusMessage = "Imported \(trackPoints.count) timestamped GPX points for \(selectedEvent?.name ?? "this event")."
+    }
+
+    func addTracksidePin(named name: String, at coordinate: CLLocationCoordinate2D) throws {
+        guard let eventID = selectedEventID else { throw MotorsportFileError.noEventOrSession }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            throw MotorsportFileError.invalidTemplate("Enter a name for this trackside position.")
+        }
+        guard (-90...90).contains(coordinate.latitude), (-180...180).contains(coordinate.longitude) else {
+            throw MotorsportFileError.invalidTemplate("The selected map position is invalid.")
+        }
+        guard !tracksidePins.contains(where: {
+            $0.name.caseInsensitiveCompare(trimmedName) == .orderedSame
+        }) else {
+            throw MotorsportFileError.invalidTemplate("A trackside position with that name already exists.")
+        }
+        let pin = MotorsportPositionPin(name: trimmedName,
+                                        latitude: coordinate.latitude,
+                                        longitude: coordinate.longitude)
+        let key = eventID.uuidString
+        let previousPins = tracksidePins
+        tracksidePins.append(pin)
+        pinsByEvent[key] = tracksidePins
+        do {
+            try persistTracksidePins()
+        } catch {
+            tracksidePins = previousPins
+            pinsByEvent[key] = previousPins
+            throw error
+        }
+    }
+
+    func removeTracksidePin(_ id: UUID) throws {
+        guard let eventID = selectedEventID else { throw MotorsportFileError.noEventOrSession }
+        let key = eventID.uuidString
+        let previousPins = tracksidePins
+        tracksidePins.removeAll { $0.id == id }
+        pinsByEvent[key] = tracksidePins
+        do {
+            try persistTracksidePins()
+        } catch {
+            tracksidePins = previousPins
+            pinsByEvent[key] = previousPins
+            throw error
+        }
+    }
+
+    func applyTracksidePin(_ id: UUID, to photoIDs: Set<String>) throws {
+        guard let pin = tracksidePins.first(where: { $0.id == id }) else {
+            throw MotorsportFileError.invalidTemplate("That trackside position is no longer available.")
+        }
+        try updateMetadata(for: photoIDs) { $0.position = pin.name }
+    }
+
+    func suggestedTracksidePosition(for photoID: String) -> (pin: MotorsportPositionPin, distanceMeters: Double)? {
+        guard let photo = photos.first(where: { $0.id == photoID }),
+              let coordinate = photo.coordinate
+                ?? GPXTrackStore.nearestPoint(to: photo.correctedCaptureDate, in: trackPoints)?.0.coordinate,
+              let nearest = tracksidePins.map({ pin in
+                  (pin, Self.distanceMeters(from: coordinate, to: pin.coordinate))
+              }).min(by: { $0.1 < $1.1 }),
+              nearest.1 <= 250 else { return nil }
+        return (nearest.0, nearest.1)
+    }
+
+    @discardableResult
+    func applySuggestedTracksidePositions(to photoIDs: Set<String>) throws -> Int {
+        var applied = 0
+        for photoID in photoIDs {
+            guard let suggestion = suggestedTracksidePosition(for: photoID) else { continue }
+            try updateMetadata(for: [photoID]) { $0.position = suggestion.pin.name }
+            applied += 1
+        }
+        return applied
+    }
+
+    func addEvent(name: String, track: String, startDate: Date, endDate: Date) throws {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {
             throw MotorsportFileError.invalidTemplate("Enter an event name.")
         }
+        let calendar = Calendar.current
+        let normalizedStart = calendar.startOfDay(for: startDate)
+        let normalizedEnd = calendar.startOfDay(for: endDate)
+        guard normalizedEnd >= normalizedStart else {
+            throw MotorsportFileError.invalidTemplate("The event end date must be on or after the start date.")
+        }
         let event = MotorsportEvent(name: trimmedName,
                                    track: track.trimmingCharacters(in: .whitespacesAndNewlines),
-                                   date: date)
+                                   date: normalizedStart,
+                                   endDate: calendar.isDate(normalizedStart, inSameDayAs: normalizedEnd)
+                                    ? nil
+                                    : normalizedEnd)
         let previousEventID = selectedEventID
         let previousSessionID = selectedSessionID
+        let previousTrackPoints = trackPoints
+        let previousTracksidePins = tracksidePins
+        let previousClockOffsets = cameraClockOffsets
         events.append(event)
         selectedEventID = event.id
         selectedSessionID = nil
+        cameraClockOffsets = clockOffsetsByEvent[event.id.uuidString] ?? [:]
         do {
+            try loadTracksideData(for: event.id)
             try persist()
             try refreshPhotos()
         } catch {
             events.removeAll { $0.id == event.id }
             selectedEventID = previousEventID
             selectedSessionID = previousSessionID
+            trackPoints = previousTrackPoints
+            tracksidePins = previousTracksidePins
+            cameraClockOffsets = previousClockOffsets
             throw error
         }
     }
@@ -265,6 +497,210 @@ final class MotorsportLibrary: ObservableObject {
         }
     }
 
+    func updateEvent(id: UUID,
+                     name: String,
+                     track: String,
+                     startDate: Date,
+                     endDate: Date) throws {
+        try ensureCatalogCanChange()
+        guard let eventIndex = events.firstIndex(where: { $0.id == id }) else {
+            throw RemoteError.protocolError("That race event no longer exists.")
+        }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            throw MotorsportFileError.invalidTemplate("Enter an event name.")
+        }
+        let calendar = Calendar.current
+        let normalizedStart = calendar.startOfDay(for: startDate)
+        let normalizedEnd = calendar.startOfDay(for: endDate)
+        guard normalizedEnd >= normalizedStart else {
+            throw MotorsportFileError.invalidTemplate("The event end date must be on or after the start date.")
+        }
+
+        let previousEvent = events[eventIndex]
+        events[eventIndex].name = trimmedName
+        events[eventIndex].track = track.trimmingCharacters(in: .whitespacesAndNewlines)
+        events[eventIndex].date = normalizedStart
+        events[eventIndex].endDate = calendar.isDate(normalizedStart, inSameDayAs: normalizedEnd)
+            ? nil
+            : normalizedEnd
+        do {
+            try persist()
+        } catch {
+            events[eventIndex] = previousEvent
+            throw error
+        }
+        do {
+            try updateReviewAnnotations(for: events[eventIndex])
+        } catch {
+            errorMessage = "Event changes were saved, but photo search annotations could not be updated: \(error.localizedDescription)"
+        }
+        if selectedEventID == id {
+            do {
+                try refreshPhotos()
+            } catch {
+                errorMessage = "Event changes were saved, but the selected photos could not be refreshed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func updateSession(id: UUID, name: String) throws {
+        try ensureCatalogCanChange()
+        guard let eventIndex = events.firstIndex(where: { $0.id == selectedEventID }),
+              let sessionIndex = events[eventIndex].sessions.firstIndex(where: { $0.id == id }) else {
+            throw MotorsportFileError.noEventOrSession
+        }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            throw MotorsportFileError.invalidTemplate("Enter a session name.")
+        }
+        let previousSession = events[eventIndex].sessions[sessionIndex]
+        events[eventIndex].sessions[sessionIndex].name = trimmedName
+        do {
+            try persist()
+        } catch {
+            events[eventIndex].sessions[sessionIndex] = previousSession
+            throw error
+        }
+        do {
+            try updateReviewAnnotations(for: events[eventIndex])
+        } catch {
+            errorMessage = "Session changes were saved, but photo search annotations could not be updated: \(error.localizedDescription)"
+        }
+        if selectedSessionID == id {
+            do {
+                try refreshPhotos()
+            } catch {
+                errorMessage = "Session changes were saved, but the selected photos could not be refreshed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func deleteSession(id: UUID, from eventID: UUID) throws {
+        try ensureCatalogCanChange()
+        guard let eventIndex = events.firstIndex(where: { $0.id == eventID }),
+              let sessionIndex = events[eventIndex].sessions.firstIndex(where: { $0.id == id }) else {
+            throw MotorsportFileError.noEventOrSession
+        }
+        let event = events[eventIndex]
+        let session = event.sessions[sessionIndex]
+        let originalFolder = sessionFolderURL(eventID: eventID, sessionID: id)
+        let photoItems = try localPhotoItems(in: originalFolder)
+        let stagedFolder = try stageFolder(originalFolder, label: "deleted-session")
+        let previousEvent = event
+        let previousSelectedSessionID = selectedSessionID
+        let previousPhotos = photos
+        events[eventIndex].sessions.remove(at: sessionIndex)
+        if selectedEventID == eventID, selectedSessionID == id {
+            selectedSessionID = events[eventIndex].sessions.first?.id
+        }
+        do {
+            try persist()
+        } catch {
+            events[eventIndex] = previousEvent
+            selectedSessionID = previousSelectedSessionID
+            photos = previousPhotos
+            try restoreStagedFolder(stagedFolder, to: originalFolder, after: error)
+            throw error
+        }
+
+        var cleanupFailures: [String] = []
+        do {
+            try PhotoAnnotationStore.removeAnnotations(for: photoItems, in: .local)
+        } catch {
+            cleanupFailures.append("photo annotations: \(error.localizedDescription)")
+        }
+        if let stagedFolder {
+            do {
+                try fileManager.removeItem(at: stagedFolder)
+            } catch {
+                cleanupFailures.append("local session files: \(error.localizedDescription)")
+            }
+        }
+        if selectedEventID == eventID {
+            do {
+                try refreshPhotos()
+            } catch {
+                cleanupFailures.append("refreshing the selected session: \(error.localizedDescription)")
+            }
+        }
+        reportCleanupFailures("The session was removed, but cleanup was incomplete", failures: cleanupFailures)
+    }
+
+    func deleteEvent(id: UUID) throws {
+        try ensureCatalogCanChange()
+        guard let eventIndex = events.firstIndex(where: { $0.id == id }) else {
+            throw RemoteError.protocolError("That race event no longer exists.")
+        }
+        let eventFolder = Self.libraryRoot.appendingPathComponent(id.uuidString, isDirectory: true)
+        var photoItems: [RemoteItem] = []
+        for session in events[eventIndex].sessions {
+            photoItems.append(contentsOf: try localPhotoItems(in: sessionFolderURL(eventID: id,
+                                                                                   sessionID: session.id)))
+        }
+        let stagedFolder = try stageFolder(eventFolder, label: "deleted-event")
+        let previousEvents = events
+        let previousSelectedEventID = selectedEventID
+        let previousSelectedSessionID = selectedSessionID
+        let previousPhotos = photos
+        let previousTrackPoints = trackPoints
+        let previousTracksidePins = tracksidePins
+        let previousClockOffsets = cameraClockOffsets
+
+        events.remove(at: eventIndex)
+        if selectedEventID == id {
+            let nextEvent = events.first(where: { !$0.isArchived }) ?? events.first
+            selectedEventID = nextEvent?.id
+            selectedSessionID = nextEvent?.sessions.first?.id
+            cameraClockOffsets = nextEvent.flatMap { clockOffsetsByEvent[$0.id.uuidString] } ?? [:]
+            trackPoints = []
+            tracksidePins = []
+        }
+        do {
+            try persist()
+        } catch {
+            events = previousEvents
+            selectedEventID = previousSelectedEventID
+            selectedSessionID = previousSelectedSessionID
+            photos = previousPhotos
+            trackPoints = previousTrackPoints
+            tracksidePins = previousTracksidePins
+            cameraClockOffsets = previousClockOffsets
+            try restoreStagedFolder(stagedFolder, to: eventFolder, after: error)
+            throw error
+        }
+
+        var cleanupFailures: [String] = []
+        if previousSelectedEventID == id, let selectedEventID {
+            do {
+                try loadTracksideData(for: selectedEventID)
+            } catch {
+                cleanupFailures.append("loading the next event's track data: \(error.localizedDescription)")
+            }
+        }
+        do {
+            try PhotoAnnotationStore.removeAnnotations(for: photoItems, in: .local)
+        } catch {
+            cleanupFailures.append("photo annotations: \(error.localizedDescription)")
+        }
+        cleanupFailures.append(contentsOf: removeEventMetadata(for: id))
+        if previousSelectedEventID == id {
+            do {
+                try refreshPhotos()
+            } catch {
+                cleanupFailures.append("refreshing the next event: \(error.localizedDescription)")
+            }
+        }
+        if let stagedFolder {
+            do {
+                try fileManager.removeItem(at: stagedFolder)
+            } catch {
+                cleanupFailures.append("local event photos: \(error.localizedDescription)")
+            }
+        }
+        reportCleanupFailures("The event was removed, but cleanup was incomplete", failures: cleanupFailures)
+    }
+
     func refreshPhotos() throws {
         guard let session = selectedSession, let folder = sessionFolder else {
             photos = []
@@ -278,7 +714,9 @@ final class MotorsportLibrary: ObservableObject {
             .filter { supportedPhotoExtensions.contains($0.pathExtension.lowercased()) }
             .map { url in
                 let values = try? url.resourceValues(forKeys: Set(keys))
-                let date = Self.captureDate(at: url)
+                let captureDetails = Self.captureDetails(at: url)
+                let camera = captureDetails.camera
+                let date = captureDetails.date
                     ?? values?.creationDate
                     ?? values?.contentModificationDate
                     ?? Date.distantPast
@@ -302,51 +740,143 @@ final class MotorsportLibrary: ObservableObject {
                 }
                 return MotorsportPhoto(url: url,
                                        metadata: metadata,
-                                       captureDate: date)
+                                       captureDate: date,
+                                       hasEXIFCaptureDate: captureDetails.date != nil,
+                                       coordinate: captureDetails.coordinate,
+                                       camera: camera,
+                                       clockOffset: captureDetails.date == nil
+                                        ? 0
+                                        : (cameraClockOffsets[camera.id] ?? 0))
             }
-            .sorted { $0.captureDate > $1.captureDate }
+            .sorted { $0.correctedCaptureDate > $1.correctedCaptureDate }
     }
 
-    func importFiles(_ urls: [URL]) async throws {
-        guard let folder = sessionFolder else { throw MotorsportFileError.noEventOrSession }
-        try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
-
-        var knownDigests = Set<String>()
-        let existing = try fileManager.contentsOfDirectory(at: folder,
-                                                           includingPropertiesForKeys: nil,
-                                                           options: [.skipsHiddenFiles])
-        for url in existing where supportedPhotoExtensions.contains(url.pathExtension.lowercased()) {
-            knownDigests.insert(try await Task.detached(priority: .utility) {
-                try FileDigest.sha256(url)
-            }.value)
+    func prepareImport(_ urls: [URL]) async throws -> MotorsportImportPlan {
+        guard let session = selectedSession else { throw MotorsportFileError.noEventOrSession }
+        guard !isBackingUp, !isImporting else {
+            throw RemoteError.protocolError("Wait for the current Motorsport operation to finish before importing.")
+        }
+        isImporting = true
+        defer {
+            isImporting = false
+            importStatus = ""
         }
 
-        var imported = 0
-        var duplicates = 0
-        var ignored = 0
-        for url in urls {
+        let existingPhotos = try libraryPhotoURLs()
+        var knownDigests = Set<String>()
+        for (index, url) in existingPhotos.enumerated() {
+            importStatus = "Checking library photos \(index + 1) of \(existingPhotos.count)"
+            let digest = try await Task.detached(priority: .utility) {
+                try FileDigest.sha256(url)
+            }.value
+            knownDigests.insert(digest)
+        }
+
+        var candidates: [MotorsportImportCandidate] = []
+        var unsupportedNames: [String] = []
+        for (index, url) in urls.enumerated() {
             guard supportedPhotoExtensions.contains(url.pathExtension.lowercased()) else {
-                ignored += 1
+                unsupportedNames.append(url.lastPathComponent)
                 continue
             }
+            importStatus = "Checking selected photos \(index + 1) of \(urls.count)"
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             let digest = try await Task.detached(priority: .utility) {
                 try FileDigest.sha256(url)
             }.value
-            guard !knownDigests.contains(digest) else {
-                duplicates += 1
-                continue
-            }
-            let target = LocalStore.unique(folder.appendingPathComponent(url.lastPathComponent))
-            try await Task.detached(priority: .userInitiated) {
-                try FileManager.default.copyItem(at: url, to: target)
-            }.value
+            let isDuplicate = knownDigests.contains(digest)
+            candidates.append(MotorsportImportCandidate(url: url, digest: digest, isDuplicate: isDuplicate))
             knownDigests.insert(digest)
-            imported += 1
         }
+        return MotorsportImportPlan(sessionID: session.id,
+                                    sessionName: session.name,
+                                    candidates: candidates,
+                                    unsupportedNames: unsupportedNames,
+                                    pickedFileCopies: urls)
+    }
+
+    func importFiles(_ plan: MotorsportImportPlan, includingDuplicates: Bool) async throws {
+        guard selectedSession?.id == plan.sessionID, let folder = sessionFolder else {
+            throw RemoteError.protocolError("The selected session changed. Select the destination session and start the import again.")
+        }
+        guard !isBackingUp, !isImporting else {
+            throw RemoteError.protocolError("Wait for the current Motorsport operation to finish before importing.")
+        }
+        try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+        isImporting = true
+        defer {
+            isImporting = false
+            importStatus = ""
+        }
+
+        let candidates = plan.candidates.filter { includingDuplicates || !$0.isDuplicate }
+        let duplicateCount = plan.duplicateCandidates.count
+        var imported = 0
+        var failures: [String] = []
+        for (index, candidate) in candidates.enumerated() {
+            importStatus = "Copying and verifying \(index + 1) of \(candidates.count): \(candidate.url.lastPathComponent)"
+            let accessed = candidate.url.startAccessingSecurityScopedResource()
+            defer { if accessed { candidate.url.stopAccessingSecurityScopedResource() } }
+            let partial = folder.appendingPathComponent(".photoforge-import-\(UUID().uuidString).partial")
+            do {
+                let sourceDigest = try await Task.detached(priority: .utility) {
+                    try FileDigest.sha256(candidate.url)
+                }.value
+                guard sourceDigest == candidate.digest else {
+                    throw RemoteError.protocolError("The source changed after duplicate scanning. Import it again.")
+                }
+                try await Task.detached(priority: .userInitiated) {
+                    try FileManager.default.copyItem(at: candidate.url, to: partial)
+                }.value
+                let copiedDigest = try await Task.detached(priority: .utility) {
+                    try FileDigest.sha256(partial)
+                }.value
+                guard copiedDigest == candidate.digest else {
+                    throw RemoteError.protocolError("SHA-256 verification failed for \(candidate.url.lastPathComponent).")
+                }
+                let target = LocalStore.unique(folder.appendingPathComponent(candidate.url.lastPathComponent))
+                try fileManager.moveItem(at: partial, to: target)
+                imported += 1
+            } catch {
+                failures.append("\(candidate.url.lastPathComponent): \(error.localizedDescription)")
+                if fileManager.fileExists(atPath: partial.path) {
+                    do {
+                        try fileManager.removeItem(at: partial)
+                    } catch {
+                        failures.append("\(candidate.url.lastPathComponent): could not remove the incomplete copy: \(error.localizedDescription)")
+                    }
+                }
+            }
+        }
+
         try refreshPhotos()
-        statusMessage = "Imported \(imported) photo\(imported == 1 ? "" : "s"); skipped \(duplicates) duplicate\(duplicates == 1 ? "" : "s"); ignored \(ignored) unsupported file\(ignored == 1 ? "" : "s")."
+        let duplicateResult = includingDuplicates
+            ? "included \(duplicateCount) duplicate\(duplicateCount == 1 ? "" : "s")"
+            : "skipped \(duplicateCount) duplicate\(duplicateCount == 1 ? "" : "s")"
+        statusMessage = "Imported and verified \(imported) photo\(imported == 1 ? "" : "s"); \(duplicateResult); ignored \(plan.unsupportedNames.count) unsupported file\(plan.unsupportedNames.count == 1 ? "" : "s")."
+        if !failures.isEmpty {
+            errorMessage = failures.prefix(5).joined(separator: "\n")
+        }
+    }
+
+    private func libraryPhotoURLs() throws -> [URL] {
+        var urls: [URL] = []
+        for event in events {
+            for session in event.sessions {
+                let folder = Self.libraryRoot
+                    .appendingPathComponent(event.id.uuidString, isDirectory: true)
+                    .appendingPathComponent(session.id.uuidString, isDirectory: true)
+                guard fileManager.fileExists(atPath: folder.path) else { continue }
+                let contents = try fileManager.contentsOfDirectory(at: folder,
+                                                                   includingPropertiesForKeys: nil,
+                                                                   options: [.skipsHiddenFiles])
+                urls.append(contentsOf: contents.filter {
+                    supportedPhotoExtensions.contains($0.pathExtension.lowercased())
+                })
+            }
+        }
+        return urls
     }
 
     func setRating(_ rating: Int, for photoID: String) throws {
@@ -594,6 +1124,9 @@ final class MotorsportLibrary: ObservableObject {
     }
 
     func backupSession(to targets: [MotorsportBackupTarget]) async throws -> MotorsportBackupSummary {
+        guard !isBackingUp, !isImporting else {
+            throw RemoteError.protocolError("Wait for the current Motorsport operation to finish before starting a backup.")
+        }
         guard let event = selectedEvent, let session = selectedSession, let sourceFolder = sessionFolder else {
             throw MotorsportFileError.noEventOrSession
         }
@@ -773,6 +1306,134 @@ final class MotorsportLibrary: ObservableObject {
         }
     }
 
+    private func loadTracksideData(for eventID: UUID?) throws {
+        guard let eventID else {
+            trackPoints = []
+            tracksidePins = []
+            return
+        }
+        let points = try GPXTrackStore.load(forEventID: eventID)
+        trackPoints = points
+        tracksidePins = pinsByEvent[eventID.uuidString] ?? []
+    }
+
+    private func ensureCatalogCanChange() throws {
+        guard !isBackingUp, !isImporting else {
+            throw RemoteError.protocolError("Wait for the current Motorsport operation to finish before changing events or sessions.")
+        }
+    }
+
+    private func sessionFolderURL(eventID: UUID, sessionID: UUID) -> URL {
+        Self.libraryRoot
+            .appendingPathComponent(eventID.uuidString, isDirectory: true)
+            .appendingPathComponent(sessionID.uuidString, isDirectory: true)
+    }
+
+    private func localPhotoItems(in folder: URL) throws -> [RemoteItem] {
+        guard fileManager.fileExists(atPath: folder.path) else { return [] }
+        return try fileManager.contentsOfDirectory(at: folder,
+                                                   includingPropertiesForKeys: nil,
+                                                   options: [.skipsHiddenFiles])
+            .filter { !$0.hasDirectoryPath && supportedPhotoExtensions.contains($0.pathExtension.lowercased()) }
+            .map { url in
+                RemoteItem(name: url.lastPathComponent,
+                           path: url.path,
+                           isDirectory: false,
+                           size: 0,
+                           modified: nil)
+            }
+    }
+
+    private func stageFolder(_ original: URL, label: String) throws -> URL? {
+        guard fileManager.fileExists(atPath: original.path) else { return nil }
+        let staged = original.deletingLastPathComponent()
+            .appendingPathComponent(".\(label)-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.moveItem(at: original, to: staged)
+        return staged
+    }
+
+    private func restoreStagedFolder(_ staged: URL?, to original: URL, after cause: Error) throws {
+        guard let staged else { return }
+        do {
+            try fileManager.moveItem(at: staged, to: original)
+        } catch {
+            throw RemoteError.protocolError("\(cause.localizedDescription) The original files could not be restored: \(error.localizedDescription)")
+        }
+    }
+
+    private func updateReviewAnnotations(for event: MotorsportEvent) throws {
+        var updates: [(item: RemoteItem, annotation: PhotoAnnotation)] = []
+        for session in event.sessions {
+            let folder = sessionFolderURL(eventID: event.id, sessionID: session.id)
+            for item in try localPhotoItems(in: folder) {
+                guard var annotation = PhotoAnnotationStore.storedAnnotation(for: item, in: .local) else {
+                    continue
+                }
+                annotation.event = event.name
+                annotation.track = event.track
+                annotation.session = session.name
+                updates.append((item, annotation))
+            }
+        }
+        try PhotoAnnotationStore.save(updates, in: .local)
+    }
+
+    private func removeEventMetadata(for eventID: UUID) -> [String] {
+        let key = eventID.uuidString
+        var failures: [String] = []
+        if let pins = pinsByEvent.removeValue(forKey: key) {
+            do {
+                try persistTracksidePins()
+            } catch {
+                pinsByEvent[key] = pins
+                failures.append("trackside pins: \(error.localizedDescription)")
+            }
+        }
+        if let offsets = clockOffsetsByEvent.removeValue(forKey: key) {
+            do {
+                try persistCameraClockOffsets()
+            } catch {
+                clockOffsetsByEvent[key] = offsets
+                failures.append("camera clock offsets: \(error.localizedDescription)")
+            }
+        }
+        do {
+            try GPXTrackStore.removeTrack(forEventID: eventID)
+        } catch {
+            failures.append("GPX track: \(error.localizedDescription)")
+        }
+        return failures
+    }
+
+    private func reportCleanupFailures(_ message: String, failures: [String]) {
+        guard !failures.isEmpty else { return }
+        errorMessage = "\(message):\n\(failures.joined(separator: "\n"))"
+    }
+
+    private func persistTracksidePins() throws {
+        try fileManager.createDirectory(at: Self.libraryRoot, withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(pinsByEvent)
+        try data.write(to: Self.tracksidePinsURL, options: .atomic)
+    }
+
+    private func persistCameraClockOffsets() throws {
+        try fileManager.createDirectory(at: Self.libraryRoot, withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(clockOffsetsByEvent)
+        try data.write(to: Self.cameraClockOffsetsURL, options: .atomic)
+    }
+
+    private static func distanceMeters(from first: CLLocationCoordinate2D,
+                                       to second: CLLocationCoordinate2D) -> Double {
+        let radians = Double.pi / 180
+        let latitudeDelta = (second.latitude - first.latitude) * radians
+        let longitudeDelta = (second.longitude - first.longitude) * radians
+        let firstLatitude = first.latitude * radians
+        let secondLatitude = second.latitude * radians
+        let haversine = pow(sin(latitudeDelta / 2), 2)
+            + cos(firstLatitude) * cos(secondLatitude) * pow(sin(longitudeDelta / 2), 2)
+        return 6_371_000 * 2 * asin(min(1, sqrt(haversine)))
+    }
+
     private func createSessionFolder(eventID: UUID, sessionID: UUID) throws {
         let folder = Self.libraryRoot
             .appendingPathComponent(eventID.uuidString, isDirectory: true)
@@ -844,16 +1505,85 @@ final class MotorsportLibrary: ObservableObject {
             .replacingOccurrences(of: "'", with: "&apos;")
     }
 
-    private static func captureDate(at url: URL) -> Date? {
+    private static func captureDetails(at url: URL) -> (date: Date?,
+                                                         coordinate: CLLocationCoordinate2D?,
+                                                         camera: MotorsportCameraIdentity) {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any],
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return (nil, nil, unknownCameraIdentity)
+        }
+        return (captureDate(from: properties),
+                captureCoordinate(from: properties),
+                captureCameraIdentity(from: properties))
+    }
+
+    private static var unknownCameraIdentity: MotorsportCameraIdentity {
+        MotorsportCameraIdentity(id: "unknown-camera",
+                                 displayName: "Unknown camera (no EXIF identity)",
+                                 hasBodySerial: false)
+    }
+
+    private static func captureDate(from properties: [CFString: Any]) -> Date? {
+        guard let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any],
               let text = exif[kCGImagePropertyExifDateTimeOriginal] as? String else { return nil }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone.current
         formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
-        return formatter.date(from: text)
+        guard let date = formatter.date(from: text) else { return nil }
+        let subsecond = (exif["SubsecTimeOriginal" as CFString] as? String)
+            ?? (exif["SubsecTimeOriginal" as CFString] as? NSNumber)?.stringValue
+        guard let subsecond, let fraction = Double("0.\(subsecond)") else { return date }
+        return date.addingTimeInterval(fraction)
+    }
+
+    private static func captureCameraIdentity(from properties: [CFString: Any]) -> MotorsportCameraIdentity {
+        let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
+        let make = (tiff[kCGImagePropertyTIFFMake] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = (tiff[kCGImagePropertyTIFFModel] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = [make, model].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
+        guard !name.isEmpty else {
+            return unknownCameraIdentity
+        }
+        if let serial = bodySerial(in: properties) {
+            let id = "body:\(name.lowercased())|\(serial.lowercased())"
+            return MotorsportCameraIdentity(id: id,
+                                            displayName: "\(name) · camera body",
+                                            hasBodySerial: true)
+        }
+        let id = "model:\(name.lowercased())"
+        return MotorsportCameraIdentity(id: id,
+                                        displayName: "\(name) · model only",
+                                        hasBodySerial: false)
+    }
+
+    private static func bodySerial(in value: Any, depth: Int = 0) -> String? {
+        guard depth < 6, let dictionary = value as? NSDictionary else { return nil }
+        for (rawKey, rawValue) in dictionary {
+            let key = String(describing: rawKey).lowercased()
+            if (key.contains("bodyserial") || key.contains("camerabodyserial") || key == "serialnumber"),
+               !key.contains("lens") {
+                let serial = String(describing: rawValue)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !serial.isEmpty, serial != "0" { return serial }
+            }
+            if let nested = bodySerial(in: rawValue, depth: depth + 1) { return nested }
+        }
+        return nil
+    }
+
+    private static func captureCoordinate(from properties: [CFString: Any]) -> CLLocationCoordinate2D? {
+        guard let gps = properties[kCGImagePropertyGPSDictionary] as? [CFString: Any],
+              let latitude = (gps[kCGImagePropertyGPSLatitude] as? NSNumber)?.doubleValue,
+              let longitude = (gps[kCGImagePropertyGPSLongitude] as? NSNumber)?.doubleValue else { return nil }
+        let latitudeRef = gps[kCGImagePropertyGPSLatitudeRef] as? String ?? "N"
+        let longitudeRef = gps[kCGImagePropertyGPSLongitudeRef] as? String ?? "E"
+        let signedLatitude = latitudeRef == "S" ? -latitude : latitude
+        let signedLongitude = longitudeRef == "W" ? -longitude : longitude
+        guard (-90...90).contains(signedLatitude), (-180...180).contains(signedLongitude) else { return nil }
+        return CLLocationCoordinate2D(latitude: signedLatitude, longitude: signedLongitude)
     }
 }
 

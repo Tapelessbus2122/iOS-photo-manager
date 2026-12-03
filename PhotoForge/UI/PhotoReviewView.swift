@@ -68,6 +68,17 @@ enum PhotoAnnotationStore {
         annotations = updated
     }
 
+    static func removeAnnotations(for items: [RemoteItem], in location: StorageLocation) throws {
+        guard !items.isEmpty else { return }
+        var updated = annotations
+        for item in items {
+            updated.removeValue(forKey: key(for: item, in: location))
+        }
+        guard updated.count != annotations.count else { return }
+        try persist(updated)
+        annotations = updated
+    }
+
     static func renameAnnotations(_ paths: [(from: String, to: String)],
                                   in location: StorageLocation) throws {
         guard !paths.isEmpty else { return }
@@ -125,7 +136,7 @@ enum PhotoAnnotationStore {
     }
 }
 
-private struct GPXTrackPoint: Codable, Identifiable {
+struct GPXTrackPoint: Codable, Identifiable {
     let time: Date
     let latitude: Double
     let longitude: Double
@@ -135,19 +146,27 @@ private struct GPXTrackPoint: Codable, Identifiable {
 }
 
 @MainActor
-private enum GPXTrackStore {
-    private static let trackURL = FileManager.default
+enum GPXTrackStore {
+    private static let trackRoot = FileManager.default
         .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("PhotoForge", isDirectory: true)
-        .appendingPathComponent("motorsport-track.json")
 
     static func load() throws -> [GPXTrackPoint] {
+        try load(forEventID: nil)
+    }
+
+    static func load(forEventID eventID: UUID?) throws -> [GPXTrackPoint] {
+        let trackURL = trackURL(forEventID: eventID)
         guard FileManager.default.fileExists(atPath: trackURL.path) else { return [] }
         let data = try Data(contentsOf: trackURL)
         return try JSONDecoder().decode([GPXTrackPoint].self, from: data)
     }
 
     static func importTrack(from url: URL) throws -> [GPXTrackPoint] {
+        try importTrack(from: url, forEventID: nil)
+    }
+
+    static func importTrack(from url: URL, forEventID eventID: UUID?) throws -> [GPXTrackPoint] {
         let parserDelegate = GPXParser()
         let parser = XMLParser(contentsOf: url)
         guard let parser else { throw CocoaError(.fileReadCorruptFile) }
@@ -158,10 +177,17 @@ private enum GPXTrackStore {
         guard !parserDelegate.points.isEmpty else {
             throw RemoteError.protocolError("The GPX file contains no timestamped track points.")
         }
+        let trackURL = trackURL(forEventID: eventID)
         let directory = trackURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try JSONEncoder().encode(parserDelegate.points).write(to: trackURL, options: .atomic)
         return parserDelegate.points
+    }
+
+    static func removeTrack(forEventID eventID: UUID) throws {
+        let url = trackURL(forEventID: eventID)
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        try FileManager.default.removeItem(at: url)
     }
 
     static func nearestPoint(to date: Date, in points: [GPXTrackPoint]) -> (GPXTrackPoint, TimeInterval)? {
@@ -170,6 +196,12 @@ private enum GPXTrackStore {
         }) else { return nil }
         let delta = abs(nearest.time.timeIntervalSince(date))
         return delta <= 10 ? (nearest, delta) : nil
+    }
+
+    private static func trackURL(forEventID eventID: UUID?) -> URL {
+        let filename = eventID.map { "motorsport-track-\($0.uuidString.lowercased()).json" }
+            ?? "motorsport-track.json"
+        return trackRoot.appendingPathComponent(filename)
     }
 }
 
@@ -221,6 +253,8 @@ private final class GPXParser: NSObject, XMLParserDelegate {
 struct PhotoReviewView: View {
     let item: RemoteItem
     let location: StorageLocation
+    let gpxEventID: UUID?
+    let gpxClockOffset: TimeInterval
 
     @EnvironmentObject private var queue: DenoiseQueue
     @State private var image: UIImage?
@@ -241,6 +275,16 @@ struct PhotoReviewView: View {
     @State private var isAddingToDenoise = false
     @State private var isLoadingZoomImage = false
     @State private var hasDisappeared = false
+
+    init(item: RemoteItem,
+         location: StorageLocation,
+         gpxEventID: UUID? = nil,
+         gpxClockOffset: TimeInterval = 0) {
+        self.item = item
+        self.location = location
+        self.gpxEventID = gpxEventID
+        self.gpxClockOffset = gpxClockOffset
+    }
 
     private var isRawPhoto: Bool {
         ImportedFileStore.denoisableExtensions.contains(item.extensionLabel)
@@ -351,7 +395,7 @@ struct PhotoReviewView: View {
         .task {
             annotation = PhotoAnnotationStore.annotation(for: item, in: location)
             do {
-                trackPoints = try GPXTrackStore.load()
+                trackPoints = try GPXTrackStore.load(forEventID: gpxEventID)
             } catch {
                 errorText = "Could not load the saved GPX track: \(error.localizedDescription)"
             }
@@ -366,7 +410,7 @@ struct PhotoReviewView: View {
                 guard let url = urls.first else { return }
                 do {
                     defer { try? FileManager.default.removeItem(at: url) }
-                    trackPoints = try GPXTrackStore.importTrack(from: url)
+                    trackPoints = try GPXTrackStore.importTrack(from: url, forEventID: gpxEventID)
                     updateGPXMatch()
                     errorText = nil
                 } catch {
@@ -460,11 +504,17 @@ struct PhotoReviewView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 12))
 
                     if let gpxMatch {
-                        Text("Matched to GPX within \(Int(gpxMatch.delta.rounded())) seconds.")
+                        let adjustment = gpxClockOffset == 0
+                            ? ""
+                            : " after applying a \(gpxClockOffset > 0 ? "+" : "")\(Int(gpxClockOffset)) second camera-clock correction"
+                        Text("Matched to GPX within \(Int(gpxMatch.delta.rounded())) seconds\(adjustment).")
                             .font(.system(size: 11, design: .rounded))
                             .foregroundStyle(Theme.textSecondary)
                     } else if captureDate != nil && !trackPoints.isEmpty {
-                        Text("No GPX point was within 10 seconds of this photo's capture time.")
+                        let adjustment = gpxClockOffset == 0
+                            ? ""
+                            : " after a \(gpxClockOffset > 0 ? "+" : "")\(Int(gpxClockOffset)) second camera-clock correction"
+                        Text("No GPX point was within 10 seconds of this photo's capture time\(adjustment).")
                             .font(.system(size: 11, design: .rounded))
                             .foregroundStyle(Theme.textSecondary)
                     }
@@ -561,7 +611,10 @@ struct PhotoReviewView: View {
         let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
         let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
         let gps = properties[kCGImagePropertyGPSDictionary] as? [CFString: Any] ?? [:]
-        let captureDate = Self.captureDate(from: exif[kCGImagePropertyExifDateTimeOriginal] as? String)
+        let captureDate = Self.captureDate(
+            from: exif[kCGImagePropertyExifDateTimeOriginal] as? String,
+            subsecond: exif["SubsecTimeOriginal" as CFString].map { String(describing: $0) }
+        )
         var rows: [(String, String)] = []
         func add(_ title: String, _ value: Any?) {
             guard let value else { return }
@@ -599,16 +652,18 @@ struct PhotoReviewView: View {
             gpxMatch = nil
             return
         }
-        gpxMatch = GPXTrackStore.nearestPoint(to: captureDate, in: trackPoints)
+        gpxMatch = GPXTrackStore.nearestPoint(to: captureDate.addingTimeInterval(gpxClockOffset), in: trackPoints)
         captureCoordinate = exifCoordinate ?? gpxMatch?.point.coordinate
     }
 
-    private static func captureDate(from value: String?) -> Date? {
+    private static func captureDate(from value: String?, subsecond: String?) -> Date? {
         guard let value else { return nil }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
-        return formatter.date(from: value)
+        guard let date = formatter.date(from: value) else { return nil }
+        guard let subsecond, let fraction = Double("0.\(subsecond)") else { return date }
+        return date.addingTimeInterval(fraction)
     }
 
     private func saveAnnotation() {

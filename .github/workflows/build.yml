@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 env:
-  VERSION: "1.5.0"
+  VERSION: "1.6.0"
 
 jobs:
   build:
@@ -133,3 +133,7 @@ jobs:
             - Motorsport event/session catalog with hash-based import deduplication, color-label culling, reusable car/driver metadata presets, rename templates, XMP sidecars, and SHA-256-verified dual-destination backups
             - External-drive RAW files can be queued for denoising directly from the file browser; photo grids can be scoped to the current folder, its subfolders, or the drive root
             - Server profiles with keychain-stored credentials and verified SFTP host keys
+            - Multi-day race events with editable event and session details; past events automatically appear in the Archive menu
+            - Safe event/session deletion with PhotoForge-local photo and event metadata cleanup; external backup copies are unchanged
+            - Burst Assist for configurable capture-time grouping and advisory sharpness/exposure ranking
+            - Camera Clock corrections per event and camera, with corrected GPX-match previews that leave source photos and EXIF unchanged

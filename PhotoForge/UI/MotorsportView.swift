@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import MapKit
 
 private enum MotorsportFilter: String, CaseIterable, Identifiable {
     case all = "All"
@@ -8,6 +9,12 @@ private enum MotorsportFilter: String, CaseIterable, Identifiable {
     case unrated = "Unrated"
 
     var id: String { rawValue }
+}
+
+private enum MotorsportColorFilter: Hashable {
+    case all
+    case unlabelled
+    case label(MotorsportColorLabel)
 }
 
 private enum BackupDestinationSlot: String, Identifiable, Equatable {
@@ -21,14 +28,45 @@ private enum BackupDestinationSlot: String, Identifiable, Equatable {
     }
 }
 
+private enum MotorsportDeleteConfirmation {
+    case event(id: UUID, name: String)
+    case session(eventID: UUID, id: UUID, name: String, eventName: String)
+
+    var title: String {
+        switch self {
+        case .event(_, let name):
+            return "Delete \(name)?"
+        case .session(_, _, let name, _):
+            return "Delete \(name)?"
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .event(_, _):
+            return "This permanently deletes the event, its sessions and photos, and its GPX/map/clock data from PhotoForge. Copies in external backups are not affected."
+        case .session(_, _, _, let eventName):
+            return "This permanently deletes the session and its photos from PhotoForge's Motorsport library for \(eventName). Copies in external backups are not affected."
+        }
+    }
+}
+
 struct MotorsportView: View {
     @EnvironmentObject private var library: MotorsportLibrary
     @State private var showEventEditor = false
+    @State private var showEditEventEditor = false
     @State private var showSessionEditor = false
+    @State private var showEditSessionEditor = false
+    @State private var deleteConfirmation: MotorsportDeleteConfirmation?
     @State private var showImporter = false
+    @State private var pendingImport: MotorsportImportPlan?
+    @State private var showDuplicateImportDialog = false
     @State private var showMetadataEditor = false
     @State private var showRenameSheet = false
     @State private var showComparison = false
+    @State private var showTracksideMap = false
+    @State private var showBurstAssist = false
+    @State private var showClockCalibration = false
     @State private var previewPhoto: MotorsportPhoto?
     @State private var destinationSlot: BackupDestinationSlot?
     @State private var firstDestination: MotorsportBackupTarget?
@@ -37,6 +75,8 @@ struct MotorsportView: View {
     @State private var selectedPhotoIDs = Set<String>()
     @State private var metadataPhotoIDs = Set<String>()
     @State private var filter: MotorsportFilter = .all
+    @State private var ratingFilter: Int?
+    @State private var colorFilter = MotorsportColorFilter.all
     @State private var searchText = ""
     @State private var gridMode = true
 
@@ -51,6 +91,15 @@ struct MotorsportView: View {
                 photo.metadata.position
             ].joined(separator: " ")
             guard query.isEmpty || searchable.localizedCaseInsensitiveContains(query) else { return false }
+            guard ratingFilter == nil || photo.metadata.rating == ratingFilter else { return false }
+            switch colorFilter {
+            case .all:
+                break
+            case .unlabelled:
+                guard photo.metadata.colorLabel == nil else { return false }
+            case .label(let label):
+                guard photo.metadata.colorLabel == label else { return false }
+            }
             switch filter {
             case .all:
                 return true
@@ -70,6 +119,19 @@ struct MotorsportView: View {
 
     var body: some View {
         List {
+            if let banner = library.bannerText {
+                Section {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .tint(Theme.accent)
+                        Text(banner)
+                            .font(.system(size: 12, weight: .medium, design: .rounded))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(2)
+                    }
+                    .listRowBackground(Theme.surface)
+                }
+            }
             eventSection
             ingestSection
             cullingSection
@@ -79,6 +141,7 @@ struct MotorsportView: View {
         .scrollContentBackground(.hidden)
         .background(Theme.background)
         .refreshable {
+            guard !library.isImporting && !library.isBackingUp else { return }
             do {
                 try library.refreshPhotos()
             } catch {
@@ -111,6 +174,7 @@ struct MotorsportView: View {
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
+                .disabled(library.isBackingUp || library.isImporting || pendingImport != nil)
             }
         }
         .safeAreaInset(edge: .bottom) {
@@ -123,19 +187,42 @@ struct MotorsportView: View {
                 showImporter = false
                 Task {
                     do {
-                        try await library.importFiles(urls)
+                        let plan = try await library.prepareImport(urls)
+                        if plan.duplicateCandidates.isEmpty {
+                            defer { cleanupPickedFileCopies(plan.pickedFileCopies) }
+                            try await library.importFiles(plan, includingDuplicates: false)
+                        } else {
+                            pendingImport = plan
+                            showDuplicateImportDialog = true
+                        }
                     } catch {
                         library.errorMessage = error.localizedDescription
+                        cleanupPickedFileCopies(urls)
                     }
                 }
             }, onCancel: { showImporter = false })
         }
         .sheet(isPresented: $showEventEditor) {
-            MotorsportEventEditor { name, track, date in
+            MotorsportEventEditor { name, track, startDate, endDate in
                 do {
-                    try library.addEvent(name: name, track: track, date: date)
+                    try library.addEvent(name: name, track: track, startDate: startDate, endDate: endDate)
                 } catch {
                     library.errorMessage = error.localizedDescription
+                }
+            }
+        }
+        .sheet(isPresented: $showEditEventEditor) {
+            if let event = library.selectedEvent {
+                MotorsportEventEditor(event: event) { name, track, startDate, endDate in
+                    do {
+                        try library.updateEvent(id: event.id,
+                                                name: name,
+                                                track: track,
+                                                startDate: startDate,
+                                                endDate: endDate)
+                    } catch {
+                        library.errorMessage = error.localizedDescription
+                    }
                 }
             }
         }
@@ -146,6 +233,17 @@ struct MotorsportView: View {
                     selectedPhotoIDs.removeAll()
                 } catch {
                     library.errorMessage = error.localizedDescription
+                }
+            }
+        }
+        .sheet(isPresented: $showEditSessionEditor) {
+            if let session = library.selectedSession {
+                MotorsportSessionEditor(session: session) { name in
+                    do {
+                        try library.updateSession(id: session.id, name: name)
+                    } catch {
+                        library.errorMessage = error.localizedDescription
+                    }
                 }
             }
         }
@@ -185,8 +283,43 @@ struct MotorsportView: View {
         .sheet(isPresented: $showComparison) {
             MotorsportComparisonView(photos: Array(selectedPhotos.prefix(2)))
         }
+        .sheet(isPresented: $showTracksideMap) {
+            MotorsportTracksideMapView(photoIDs: selectedPhotoIDs)
+        }
+        .sheet(isPresented: $showBurstAssist) {
+            MotorsportBurstAssistView(photos: library.photos.map {
+                MotorsportBurstInput(id: $0.id,
+                                     url: $0.url,
+                                     captureDate: $0.correctedCaptureDate)
+            })
+        }
+        .sheet(isPresented: $showClockCalibration) {
+            MotorsportClockCalibrationView(photos: library.photos,
+                                           storedOffsets: library.cameraClockOffsets)
+        }
         .sheet(item: $previewPhoto, onDismiss: refreshPhotosAfterReview) { photo in
-            MotorsportSinglePhotoView(photo: photo)
+            MotorsportSinglePhotoView(photoIDs: library.photos.map(\.id),
+                                       initialPhotoID: photo.id,
+                                       eventID: library.selectedEventID)
+                .presentationDetents([.large])
+        }
+        .confirmationDialog("Possible duplicate photos",
+                            isPresented: $showDuplicateImportDialog,
+                            titleVisibility: .visible) {
+            Button("Import Duplicates Anyway") {
+                finishImport(includingDuplicates: true)
+            }
+            Button("Skip Duplicates") {
+                finishImport(includingDuplicates: false)
+            }
+            Button("Cancel", role: .cancel) {
+                discardPendingImport()
+            }
+        } message: {
+            Text(pendingImport?.duplicateSummary ?? "")
+        }
+        .onChange(of: showDuplicateImportDialog) { _, isPresented in
+            if !isPresented { discardPendingImport() }
         }
         .alert("Motorsport", isPresented: Binding(get: { library.errorMessage != nil },
                                                   set: { if !$0 { library.errorMessage = nil } })) {
@@ -194,11 +327,86 @@ struct MotorsportView: View {
         } message: {
             Text(library.errorMessage ?? "")
         }
+        .confirmationDialog(deleteConfirmation?.title ?? "Delete Motorsport item?",
+                            isPresented: Binding(get: { deleteConfirmation != nil },
+                                                 set: { if !$0 { deleteConfirmation = nil } }),
+                            titleVisibility: .visible) {
+            Button("Delete", role: .destructive) {
+                performConfirmedDelete()
+            }
+            Button("Cancel", role: .cancel) {
+                deleteConfirmation = nil
+            }
+        } message: {
+            Text(deleteConfirmation?.message ?? "")
+        }
     }
 
     private func refreshPhotosAfterReview() {
         do {
             try library.refreshPhotos()
+        } catch {
+            library.errorMessage = error.localizedDescription
+        }
+    }
+
+    private func finishImport(includingDuplicates: Bool) {
+        guard let plan = pendingImport else { return }
+        pendingImport = nil
+        Task {
+            defer { cleanupPickedFileCopies(plan.pickedFileCopies) }
+            do {
+                try await library.importFiles(plan, includingDuplicates: includingDuplicates)
+            } catch {
+                library.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func discardPendingImport() {
+        guard let plan = pendingImport else { return }
+        pendingImport = nil
+        cleanupPickedFileCopies(plan.pickedFileCopies)
+    }
+
+    private func cleanupPickedFileCopies(_ urls: [URL]) {
+        var failures: [String] = []
+        for url in urls where FileManager.default.fileExists(atPath: url.path) {
+            do {
+                try FileManager.default.removeItem(at: url)
+            } catch {
+                failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+        guard !failures.isEmpty else { return }
+        let previousError = library.errorMessage.map { "\($0)\n" } ?? ""
+        library.errorMessage = "\(previousError)Could not remove temporary picker copies:\n\(failures.prefix(5).joined(separator: "\n"))"
+    }
+
+    private func eventSelectionButton(_ event: MotorsportEvent) -> some View {
+        Button {
+            library.selectEvent(event.id)
+            selectedPhotoIDs.removeAll()
+        } label: {
+            if event.id == library.selectedEventID {
+                Label(event.name, systemImage: "checkmark")
+            } else {
+                Text(event.name)
+            }
+        }
+    }
+
+    private func performConfirmedDelete() {
+        guard let deleteConfirmation else { return }
+        self.deleteConfirmation = nil
+        selectedPhotoIDs.removeAll()
+        do {
+            switch deleteConfirmation {
+            case .event(let id, _):
+                try library.deleteEvent(id: id)
+            case .session(let eventID, let id, _, _):
+                try library.deleteSession(id: id, from: eventID)
+            }
         } catch {
             library.errorMessage = error.localizedDescription
         }
@@ -214,16 +422,35 @@ struct MotorsportView: View {
             } else {
                 HStack(spacing: 12) {
                     Menu {
-                        ForEach(library.events) { event in
-                            Button {
-                                library.selectEvent(event.id)
-                                selectedPhotoIDs.removeAll()
-                            } label: {
-                                if event.id == library.selectedEventID {
-                                    Label(event.name, systemImage: "checkmark")
-                                } else {
-                                    Text(event.name)
+                        let activeEvents = library.events.filter { !$0.isArchived }
+                        if !activeEvents.isEmpty {
+                            Section("Current & upcoming") {
+                                ForEach(activeEvents) { event in
+                                    eventSelectionButton(event)
                                 }
+                            }
+                        }
+                        let archivedEvents = library.events.filter(\.isArchived)
+                        if !archivedEvents.isEmpty {
+                            Menu {
+                                ForEach(archivedEvents) { event in
+                                    eventSelectionButton(event)
+                                }
+                            } label: {
+                                Label("Archive (\(archivedEvents.count))", systemImage: "archivebox")
+                            }
+                        }
+                        if let event = library.selectedEvent {
+                            Divider()
+                            Button {
+                                showEditEventEditor = true
+                            } label: {
+                                Label("Edit Event", systemImage: "pencil")
+                            }
+                            Button(role: .destructive) {
+                                deleteConfirmation = .event(id: event.id, name: event.name)
+                            } label: {
+                                Label("Delete Event", systemImage: "trash")
                             }
                         }
                     } label: {
@@ -231,7 +458,9 @@ struct MotorsportView: View {
                             Text("EVENT")
                                 .font(.system(size: 10, weight: .semibold, design: .rounded))
                                 .foregroundStyle(Theme.textSecondary)
-                            Text(library.selectedEvent?.name ?? "Choose event")
+                            Text(library.selectedEvent.map {
+                                $0.isArchived ? "\($0.name) · Archived" : $0.name
+                            } ?? "Choose event")
                                 .font(.system(size: 14, weight: .semibold, design: .rounded))
                                 .foregroundStyle(Theme.textPrimary)
                                 .lineLimit(1)
@@ -258,6 +487,23 @@ struct MotorsportView: View {
                         } label: {
                             Label("Add Session", systemImage: "plus")
                         }
+                        if let session = library.selectedSession,
+                           let event = library.selectedEvent {
+                            Divider()
+                            Button {
+                                showEditSessionEditor = true
+                            } label: {
+                                Label("Edit Session", systemImage: "pencil")
+                            }
+                            Button(role: .destructive) {
+                                deleteConfirmation = .session(eventID: event.id,
+                                                              id: session.id,
+                                                              name: session.name,
+                                                              eventName: event.name)
+                            } label: {
+                                Label("Delete Session", systemImage: "trash")
+                            }
+                        }
                     } label: {
                         VStack(alignment: .leading, spacing: 3) {
                             Text("SESSION")
@@ -273,10 +519,26 @@ struct MotorsportView: View {
                     .disabled(library.selectedEvent == nil)
                 }
                 if let event = library.selectedEvent {
-                    Label("\(event.track.isEmpty ? "Track not set" : event.track) · \(event.date.formatted(date: .abbreviated, time: .omitted))",
-                          systemImage: "location")
-                        .font(.system(size: 11, design: .rounded))
-                        .foregroundStyle(Theme.textSecondary)
+                    HStack {
+                        Label("\(event.track.isEmpty ? "Track not set" : event.track) · \(event.dateSummary)",
+                              systemImage: "location")
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                        Spacer()
+                        Button {
+                            showTracksideMap = true
+                        } label: {
+                            Label("Trackside Map", systemImage: "map")
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        }
+                        Button {
+                            showClockCalibration = true
+                        } label: {
+                            Label("Clock", systemImage: "clock.arrow.circlepath")
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        }
+                        .disabled(library.selectedEvent == nil)
+                    }
                 }
             }
         } header: {
@@ -284,7 +546,7 @@ struct MotorsportView: View {
         } footer: {
             Text("Organize by event and session, then tag images with driver, car number, class, and trackside position.")
         }
-        .disabled(library.isBackingUp)
+        .disabled(library.isBackingUp || library.isImporting || pendingImport != nil)
     }
 
     private var ingestSection: some View {
@@ -295,13 +557,13 @@ struct MotorsportView: View {
                 Label("Import Photos from Files or Card", systemImage: "square.and.arrow.down")
                     .foregroundStyle(Theme.accent)
             }
-            .disabled(library.selectedSession == nil || library.isBackingUp)
+            .disabled(library.selectedSession == nil || library.isBackingUp || library.isImporting)
 
             HStack(spacing: 10) {
                 destinationButton(.first, target: firstDestination)
                 destinationButton(.second, target: secondDestination)
             }
-            .disabled(library.isBackingUp)
+            .disabled(library.isBackingUp || library.isImporting)
 
             Button {
                 guard let firstDestination, let secondDestination else { return }
@@ -330,7 +592,8 @@ struct MotorsportView: View {
             }
             .buttonStyle(PrimaryButtonStyle())
             .disabled(library.selectedSession == nil || library.photos.isEmpty
-                      || firstDestination == nil || secondDestination == nil || library.isBackingUp)
+                      || firstDestination == nil || secondDestination == nil
+                      || library.isBackingUp || library.isImporting)
 
             if !library.photos.isEmpty {
                 Text("\(library.photos.count) photos · copies are SHA-256 verified; identical existing files are skipped.")
@@ -345,7 +608,7 @@ struct MotorsportView: View {
         } header: {
             SectionLabel(text: "Ingest & verified backup")
         } footer: {
-            Text("Imports are deduplicated by content hash. Backups preserve originals and are written under Motorsport / Event / Session on both selected destinations.")
+            Text("Imports are copy-only, checked for duplicates across the Motorsport library, and SHA-256 verified. Backups preserve originals and are written under Motorsport / Event / Session on both selected destinations.")
         }
     }
 
@@ -361,6 +624,24 @@ struct MotorsportView: View {
             }
             .pickerStyle(.segmented)
             HStack {
+                Picker("Rating", selection: $ratingFilter) {
+                    Text("Any Rating").tag(nil as Int?)
+                    ForEach(0...5, id: \.self) { rating in
+                        Text(rating == 0 ? "Unrated" : "\(rating) Stars").tag(Optional(rating))
+                    }
+                }
+                .pickerStyle(.menu)
+                Picker("Color", selection: $colorFilter) {
+                    Text("Any Color").tag(MotorsportColorFilter.all)
+                    Text("No Label").tag(MotorsportColorFilter.unlabelled)
+                    ForEach(MotorsportColorLabel.allCases) { label in
+                        Text(label.title).tag(MotorsportColorFilter.label(label))
+                    }
+                }
+                .pickerStyle(.menu)
+                Spacer()
+            }
+            HStack {
                 Button {
                     gridMode.toggle()
                 } label: {
@@ -370,6 +651,14 @@ struct MotorsportView: View {
                 .font(.system(size: 11, weight: .semibold, design: .rounded))
                 .foregroundStyle(Theme.accent)
                 Spacer()
+                Button {
+                    showBurstAssist = true
+                } label: {
+                    Label("Burst Assist", systemImage: "square.stack.3d.up")
+                }
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .foregroundStyle(Theme.accent)
+                .disabled(library.photos.count < 2)
             }
             HStack(spacing: 8) {
                 Pill(text: "\(filteredPhotos.count) shown")
@@ -388,9 +677,9 @@ struct MotorsportView: View {
         } header: {
             SectionLabel(text: "Cull & review")
         } footer: {
-            Text("Rate keepers, flag rejects, compare two frames, and apply color labels to sort a burst quickly.")
+            Text("Burst Assist ranks nearby frames by preview sharpness and clipping as a suggestion only; it never changes ratings or rejects.")
         }
-        .disabled(library.isBackingUp)
+        .disabled(library.isBackingUp || library.isImporting)
     }
 
     @ViewBuilder
@@ -447,7 +736,7 @@ struct MotorsportView: View {
             } header: {
                 SectionLabel(text: library.selectedSession?.name ?? "Photos")
             }
-            .disabled(library.isBackingUp)
+            .disabled(library.isBackingUp || library.isImporting)
         }
     }
 
@@ -476,6 +765,11 @@ struct MotorsportView: View {
                 } label: {
                     Label("Write XMP Sidecars", systemImage: "doc.badge.gearshape")
                 }
+                Button {
+                    showTracksideMap = true
+                } label: {
+                    Label("Trackside Position Map", systemImage: "map")
+                }
             } label: {
                 Image(systemName: "ellipsis")
                     .foregroundStyle(Theme.textPrimary)
@@ -499,7 +793,7 @@ struct MotorsportView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
         .background(.ultraThinMaterial)
-        .disabled(library.isBackingUp)
+        .disabled(library.isBackingUp || library.isImporting)
     }
 
     private func destinationButton(_ slot: BackupDestinationSlot, target: MotorsportBackupTarget?) -> some View {
@@ -757,27 +1051,46 @@ private struct MotorsportPhotoRow: View {
 
 private struct MotorsportEventEditor: View {
     @Environment(\.dismiss) private var dismiss
+    let event: MotorsportEvent?
     @State private var name = ""
     @State private var track = ""
-    @State private var date = Date()
-    let onSave: (String, String, Date) -> Void
+    @State private var startDate = Date()
+    @State private var endDate = Date()
+    let onSave: (String, String, Date, Date) -> Void
+
+    init(event: MotorsportEvent? = nil,
+         onSave: @escaping (String, String, Date, Date) -> Void) {
+        self.event = event
+        _name = State(initialValue: event?.name ?? "")
+        _track = State(initialValue: event?.track ?? "")
+        _startDate = State(initialValue: event?.date ?? Date())
+        _endDate = State(initialValue: event?.endDate ?? event?.date ?? Date())
+        self.onSave = onSave
+    }
 
     var body: some View {
         NavigationStack {
             Form {
                 TextField("Event name", text: $name)
                 TextField("Track / venue", text: $track)
-                DatePicker("Date", selection: $date, displayedComponents: .date)
+                DatePicker("Start date", selection: $startDate, displayedComponents: .date)
+                    .onChange(of: startDate) { _, newStartDate in
+                        let calendar = Calendar.current
+                        if calendar.startOfDay(for: endDate) < calendar.startOfDay(for: newStartDate) {
+                            endDate = newStartDate
+                        }
+                    }
+                DatePicker("End date", selection: $endDate, in: startDate..., displayedComponents: .date)
             }
-            .navigationTitle("New Race Event")
+            .navigationTitle(event == nil ? "New Race Event" : "Edit Race Event")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Create") {
-                        onSave(name, track, date)
+                    Button(event == nil ? "Create" : "Save") {
+                        onSave(name, track, startDate, endDate)
                         dismiss()
                     }
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -789,22 +1102,29 @@ private struct MotorsportEventEditor: View {
 
 private struct MotorsportSessionEditor: View {
     @Environment(\.dismiss) private var dismiss
+    let session: MotorsportSession?
     @State private var name = ""
     let onSave: (String) -> Void
+
+    init(session: MotorsportSession? = nil, onSave: @escaping (String) -> Void) {
+        self.session = session
+        _name = State(initialValue: session?.name ?? "")
+        self.onSave = onSave
+    }
 
     var body: some View {
         NavigationStack {
             Form {
                 TextField("Session name (e.g. Practice 1, Qualifying, Race)", text: $name)
             }
-            .navigationTitle("New Session")
+            .navigationTitle(session == nil ? "New Session" : "Edit Session")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Create") {
+                    Button(session == nil ? "Create" : "Save") {
                         onSave(name)
                         dismiss()
                     }
@@ -988,29 +1308,131 @@ private struct MotorsportComparisonView: View {
 
 private struct MotorsportSinglePhotoView: View {
     @Environment(\.dismiss) private var dismiss
-    let photo: MotorsportPhoto
+    @EnvironmentObject private var library: MotorsportLibrary
+    let photoIDs: [String]
+    let initialPhotoID: String
+    let eventID: UUID?
+
+    @State private var currentPhotoID: String
+
+    init(photoIDs: [String], initialPhotoID: String, eventID: UUID?) {
+        self.photoIDs = photoIDs
+        self.initialPhotoID = initialPhotoID
+        self.eventID = eventID
+        _currentPhotoID = State(initialValue: initialPhotoID)
+    }
+
+    private var currentPhoto: MotorsportPhoto? {
+        library.photos.first { $0.id == currentPhotoID }
+    }
+
+    private var currentIndex: Int {
+        photoIDs.firstIndex(of: currentPhotoID) ?? 0
+    }
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 16) {
-                MotorsportPreviewTile(photo: photo)
-                NavigationLink {
-                    PhotoReviewView(item: RemoteItem(name: photo.url.lastPathComponent,
-                                                     path: photo.url.path,
-                                                     isDirectory: false,
-                                                     size: 0,
-                                                     modified: nil),
-                                    location: .local)
-                        .navigationTitle("Capture Details")
-                } label: {
-                    Label("Capture details, GPS & annotations", systemImage: "info.circle")
-                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+            Group {
+                if let photo = currentPhoto {
+                    ScrollView {
+                        VStack(spacing: 16) {
+                            MotorsportPreviewTile(photo: photo)
+                                .gesture(DragGesture(minimumDistance: 35).onEnded { value in
+                                    if value.translation.width < -40 { move(by: 1) }
+                                    if value.translation.width > 40 { move(by: -1) }
+                                })
+
+                            HStack {
+                                Button {
+                                    move(by: -1)
+                                } label: {
+                                    Label("Previous", systemImage: "chevron.left")
+                                }
+                                .keyboardShortcut(.leftArrow, modifiers: [])
+                                .disabled(currentIndex == 0)
+                                Spacer()
+                                Text("\(currentIndex + 1) / \(photoIDs.count)")
+                                    .font(.system(size: 12, weight: .medium, design: .rounded).monospacedDigit())
+                                    .foregroundStyle(Theme.textSecondary)
+                                Spacer()
+                                Button {
+                                    move(by: 1)
+                                } label: {
+                                    Label("Next", systemImage: "chevron.right")
+                                }
+                                .keyboardShortcut(.rightArrow, modifiers: [])
+                                .disabled(currentIndex >= photoIDs.count - 1)
+                            }
+
+                            HStack(spacing: 8) {
+                                ForEach(0...5, id: \.self) { rating in
+                                    Button {
+                                        perform { try library.setRating(rating, for: photo.id) }
+                                    } label: {
+                                        Image(systemName: rating == 0
+                                              ? "star.slash"
+                                              : (rating <= photo.metadata.rating ? "star.fill" : "star"))
+                                            .font(.system(size: 22))
+                                            .foregroundStyle(rating == 0 ? Theme.textSecondary : Theme.accent)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(rating == 0 ? "Clear rating" : "Rate \(rating) stars")
+                                    .keyboardShortcut(ratingShortcut(rating), modifiers: [])
+                                }
+                            }
+
+                            HStack(spacing: 12) {
+                                Button {
+                                    perform { try library.toggleRejected(for: photo.id) }
+                                } label: {
+                                    Label(photo.metadata.rejected ? "Rejected" : "Reject",
+                                          systemImage: photo.metadata.rejected ? "xmark.circle.fill" : "xmark.circle")
+                                        .foregroundStyle(photo.metadata.rejected ? Theme.danger : Theme.textPrimary)
+                                }
+                                .keyboardShortcut("r", modifiers: [])
+
+                                Menu {
+                                    Button("No Color Label") {
+                                        perform { try library.setColorLabel(nil, for: photo.id) }
+                                    }
+                                    ForEach(MotorsportColorLabel.allCases) { label in
+                                        Button(label.title) {
+                                            perform { try library.setColorLabel(label, for: photo.id) }
+                                        }
+                                    }
+                                } label: {
+                                    Label(photo.metadata.colorLabel?.title ?? "Color Label",
+                                          systemImage: "circle.fill")
+                                        .foregroundStyle(photo.metadata.colorLabel?.color ?? Theme.textSecondary)
+                                }
+                                .keyboardShortcut("c", modifiers: [])
+                            }
+                            .buttonStyle(.bordered)
+
+                            NavigationLink {
+                                PhotoReviewView(item: RemoteItem(name: photo.url.lastPathComponent,
+                                                                 path: photo.url.path,
+                                                                 isDirectory: false,
+                                                                 size: 0,
+                                                                 modified: nil),
+                                                location: .local,
+                                                gpxEventID: eventID,
+                                                gpxClockOffset: TimeInterval(library.clockOffset(for: photo.camera.id)))
+                                    .navigationTitle("Capture Details")
+                            } label: {
+                                Label("Capture details, GPS & annotations", systemImage: "info.circle")
+                                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        .padding()
+                    }
+                } else {
+                    ContentUnavailableView("Photo unavailable", systemImage: "photo")
                 }
-                .buttonStyle(.bordered)
             }
-            .padding()
             .background(Theme.background)
-            .navigationTitle("Review Photo")
+            .navigationTitle(currentPhoto?.url.lastPathComponent ?? "Review Photos")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -1018,6 +1440,548 @@ private struct MotorsportSinglePhotoView: View {
                 }
             }
         }
+    }
+
+    private func move(by offset: Int) {
+        let nextIndex = currentIndex + offset
+        guard photoIDs.indices.contains(nextIndex) else { return }
+        currentPhotoID = photoIDs[nextIndex]
+    }
+
+    private func ratingShortcut(_ rating: Int) -> KeyEquivalent {
+        switch rating {
+        case 0: return "0"
+        case 1: return "1"
+        case 2: return "2"
+        case 3: return "3"
+        case 4: return "4"
+        default: return "5"
+        }
+    }
+
+    private func perform(_ action: () throws -> Void) {
+        do {
+            try action()
+        } catch {
+            library.errorMessage = error.localizedDescription
+        }
+    }
+}
+
+private struct MotorsportTracksideMapView: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var library: MotorsportLibrary
+    let photoIDs: Set<String>
+
+    @State private var selectedPinID: UUID?
+    @State private var pendingCoordinate: CLLocationCoordinate2D?
+    @State private var pinName = ""
+    @State private var showPinEditor = false
+    @State private var showTrackImporter = false
+
+    private var selectedPhotos: [MotorsportPhoto] {
+        library.photos.filter { photoIDs.contains($0.id) }
+    }
+
+    private var suggestionCount: Int {
+        selectedPhotos.filter { library.suggestedTracksidePosition(for: $0.id) != nil }.count
+    }
+
+    private var simplifiedTrack: [GPXTrackPoint] {
+        let strideSize = max(1, library.trackPoints.count / 1200)
+        return Array(library.trackPoints.enumerated().compactMap {
+            $0.offset.isMultiple(of: strideSize) ? $0.element : nil
+        })
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    MapReader { proxy in
+                        Map(initialPosition: .automatic) {
+                            if library.trackPoints.count > 1 {
+                                MapPolyline(coordinates: simplifiedTrack.map(\.coordinate))
+                                    .stroke(Theme.accent, lineWidth: 3)
+                            }
+                            ForEach(library.tracksidePins) { pin in
+                                Annotation(pin.name, coordinate: pin.coordinate) {
+                                    Button {
+                                        selectedPinID = pin.id
+                                    } label: {
+                                        Image(systemName: selectedPinID == pin.id ? "mappin.circle.fill" : "mappin.circle")
+                                            .font(.system(size: 25))
+                                            .foregroundStyle(selectedPinID == pin.id ? Theme.accent : Theme.danger)
+                                            .padding(3)
+                                            .background(.regularMaterial, in: Circle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            ForEach(selectedPhotos.prefix(80)) { photo in
+                                if let coordinate = photo.coordinate {
+                                    Marker(photo.url.lastPathComponent, coordinate: coordinate)
+                                        .tint(.orange)
+                                }
+                            }
+                        }
+                        .mapControls {
+                            MapCompass()
+                            MapScaleView()
+                        }
+                        .frame(height: 340)
+                        .onTapGesture { point in
+                            guard let coordinate = proxy.convert(point, from: .local) else { return }
+                            pendingCoordinate = coordinate
+                            pinName = ""
+                            showPinEditor = true
+                        }
+                    }
+                    .listRowInsets(EdgeInsets())
+
+                    HStack {
+                        Label("\(library.trackPoints.count) GPX points", systemImage: "point.topleft.down.curvedto.point.bottomright.up")
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                        Spacer()
+                        Button(library.trackPoints.isEmpty ? "Import GPX" : "Replace GPX") {
+                            showTrackImporter = true
+                        }
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    }
+                    Text("Tap the map to add a named photographer position. Orange markers show GPS-tagged selected photos.")
+                        .font(.system(size: 11, design: .rounded))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+
+                Section("Saved positions") {
+                    if library.tracksidePins.isEmpty {
+                        Text("No named positions yet. Add one by tapping its location on the map.")
+                            .font(.system(size: 12, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    ForEach(library.tracksidePins) { pin in
+                        HStack {
+                            Button {
+                                selectedPinID = pin.id
+                            } label: {
+                                HStack {
+                                    Image(systemName: selectedPinID == pin.id ? "checkmark.circle.fill" : "mappin")
+                                        .foregroundStyle(selectedPinID == pin.id ? Theme.accent : Theme.textSecondary)
+                                    Text(pin.name)
+                                        .foregroundStyle(Theme.textPrimary)
+                                    Spacer()
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            Button(role: .destructive) {
+                                do {
+                                    try library.removeTracksidePin(pin.id)
+                                    if selectedPinID == pin.id { selectedPinID = nil }
+                                } catch {
+                                    library.errorMessage = error.localizedDescription
+                                }
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Delete \(pin.name)")
+                        }
+                    }
+                }
+
+                if !photoIDs.isEmpty {
+                    Section("Apply to selected photos") {
+                        Text("\(selectedPhotos.count) selected in \(library.selectedSession?.name ?? "this session").")
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                        Button {
+                            guard let selectedPinID else { return }
+                            do {
+                                try library.applyTracksidePin(selectedPinID, to: photoIDs)
+                                library.statusMessage = "Applied the selected trackside position to \(selectedPhotos.count) photos."
+                            } catch {
+                                library.errorMessage = error.localizedDescription
+                            }
+                        } label: {
+                            Label("Apply Selected Pin", systemImage: "tag")
+                        }
+                        .disabled(selectedPinID == nil || selectedPhotos.isEmpty)
+
+                        Button {
+                            do {
+                                let applied = try library.applySuggestedTracksidePositions(to: photoIDs)
+                                library.statusMessage = "Applied \(applied) GPS/GPX position suggestions."
+                            } catch {
+                                library.errorMessage = error.localizedDescription
+                            }
+                        } label: {
+                            Label("Apply GPS/GPX Suggestions (\(suggestionCount))", systemImage: "location")
+                        }
+                        .disabled(suggestionCount == 0)
+
+                        ForEach(selectedPhotos) { photo in
+                            HStack {
+                                Text(photo.url.lastPathComponent)
+                                    .lineLimit(1)
+                                Spacer()
+                                if let suggestion = library.suggestedTracksidePosition(for: photo.id) {
+                                    Text("\(suggestion.pin.name) · \(Int(suggestion.distanceMeters.rounded())) m")
+                                        .font(.system(size: 10, design: .rounded))
+                                        .foregroundStyle(Theme.accent)
+                                } else {
+                                    Text("No nearby match")
+                                        .font(.system(size: 10, design: .rounded))
+                                        .foregroundStyle(Theme.textSecondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Trackside Map")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .alert("Add Trackside Position", isPresented: $showPinEditor) {
+            TextField("Position name (e.g. Turn 1)", text: $pinName)
+            Button("Cancel", role: .cancel) { pendingCoordinate = nil }
+            Button("Save") {
+                guard let pendingCoordinate else { return }
+                do {
+                    try library.addTracksidePin(named: pinName, at: pendingCoordinate)
+                } catch {
+                    library.errorMessage = error.localizedDescription
+                }
+                self.pendingCoordinate = nil
+            }
+        } message: {
+            Text("Name this photographer position for the selected race event.")
+        }
+        .sheet(isPresented: $showTrackImporter) {
+            DocumentPicker(multiple: false, onPick: { urls in
+                showTrackImporter = false
+                guard let url = urls.first else { return }
+                do {
+                    defer { try? FileManager.default.removeItem(at: url) }
+                    try library.importTrack(from: url)
+                } catch {
+                    library.errorMessage = error.localizedDescription
+                }
+            }, onCancel: { showTrackImporter = false })
+        }
+    }
+}
+
+private struct MotorsportBurstAssistView: View {
+    @Environment(\.dismiss) private var dismiss
+    let photos: [MotorsportBurstInput]
+
+    @State private var groupingInterval = 1.0
+    @State private var groups: [MotorsportBurstGroup] = []
+    @State private var isAnalyzing = false
+    @State private var analysisRequest = UUID()
+    @State private var regroupTask: Task<Void, Never>?
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Group consecutive frames by capture-time gap.")
+                            .font(.system(size: 13, weight: .medium, design: .rounded))
+                        Slider(value: $groupingInterval, in: 0.2...5, step: 0.1)
+                        HStack {
+                            Text("Grouping interval")
+                            Spacer()
+                            Text("\(groupingInterval, specifier: "%.1f") sec")
+                                .monospacedDigit()
+                        }
+                        .font(.system(size: 12, design: .rounded))
+                        .foregroundStyle(Theme.textSecondary)
+                        Text("Sharpness relative to each burst and clipped highlights/shadows are measured from a small on-device preview. Treat the ranking as a guide, not a verdict.")
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    .padding(14)
+                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 14))
+
+                    if isAnalyzing {
+                        HStack(spacing: 10) {
+                            ProgressView().tint(Theme.accent)
+                            Text("Analyzing previews…")
+                                .font(.system(size: 12, design: .rounded))
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 24)
+                    } else if groups.isEmpty {
+                        ContentUnavailableView("No bursts found",
+                                               systemImage: "square.stack.3d.up",
+                                               description: Text("Try a wider interval or review a session with closer-together frames."))
+                    } else {
+                        ForEach(groups.indices, id: \.self) { index in
+                            let group = groups[index]
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack {
+                                    Text("Burst \(index + 1)")
+                                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                                    Spacer()
+                                    Text("\(group.photos.count) frames")
+                                        .font(.system(size: 11, design: .rounded))
+                                        .foregroundStyle(Theme.textSecondary)
+                                }
+                                if let suggested = group.suggestedPhoto {
+                                    Label("Suggested keeper: \(suggested.input.url.lastPathComponent)",
+                                          systemImage: "sparkles")
+                                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                        .foregroundStyle(Theme.accent)
+                                        .lineLimit(1)
+                                } else {
+                                    Text("No frame could be ranked from its preview.")
+                                        .font(.system(size: 11, design: .rounded))
+                                        .foregroundStyle(Theme.textSecondary)
+                                }
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(alignment: .top, spacing: 8) {
+                                        ForEach(group.photos) { photo in
+                                            MotorsportBurstScoreTile(photo: photo)
+                                        }
+                                    }
+                                }
+                                if group.unscoredCount > 0 {
+                                    Text("\(group.unscoredCount) preview\(group.unscoredCount == 1 ? "" : "s") could not be analyzed.")
+                                        .font(.system(size: 10, design: .rounded))
+                                        .foregroundStyle(Theme.textSecondary)
+                                }
+                            }
+                            .padding(14)
+                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 14))
+                        }
+                    }
+                }
+                .padding()
+            }
+            .background(Theme.background)
+            .navigationTitle("Burst Assist")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .task { await analyze() }
+        .onChange(of: groupingInterval) { _, _ in
+            analysisRequest = UUID()
+            regroupTask?.cancel()
+            regroupTask = Task {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard !Task.isCancelled else { return }
+                await analyze()
+            }
+        }
+    }
+
+    private func analyze() async {
+        let request = UUID()
+        analysisRequest = request
+        isAnalyzing = true
+        let result = await MotorsportBurstAnalyzer.analyze(photos, groupingInterval: groupingInterval)
+        guard analysisRequest == request else { return }
+        groups = result
+        isAnalyzing = false
+    }
+}
+
+private struct MotorsportBurstScoreTile: View {
+    let photo: MotorsportBurstPhotoScore
+    @State private var image: UIImage?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Group {
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    Rectangle()
+                        .fill(Theme.surfaceRaised)
+                        .overlay(Image(systemName: "photo").foregroundStyle(Theme.textSecondary))
+                }
+            }
+            .frame(width: 112, height: 78)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            if let rank = photo.rank {
+                Text(rank == 1 ? "Top suggestion" : "Rank \(rank)")
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .foregroundStyle(rank == 1 ? Theme.accent : Theme.textSecondary)
+            } else {
+                Text("Unranked")
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Theme.textSecondary)
+            }
+            Text(photo.input.url.lastPathComponent)
+                .font(.system(size: 9, design: .rounded))
+                .foregroundStyle(Theme.textPrimary)
+                .lineLimit(1)
+                .frame(width: 112, alignment: .leading)
+            if let sharpness = photo.sharpness, let exposure = photo.exposureQuality {
+                Text("Sharp(rel) \(Int((sharpness * 100).rounded())) · Unclipped \(Int((exposure * 100).rounded()))")
+                    .font(.system(size: 9, design: .rounded))
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+            }
+        }
+        .task(id: photo.id) {
+            image = await Task.detached(priority: .utility) {
+                Thumbnails.load(url: photo.input.url, maxPixel: 180)
+            }.value
+        }
+    }
+}
+
+private struct MotorsportClockCalibrationView: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var library: MotorsportLibrary
+    let photos: [MotorsportPhoto]
+
+    @State private var offsetDrafts: [String: String]
+    @State private var errorText: String?
+
+    init(photos: [MotorsportPhoto], storedOffsets: [String: Int]) {
+        self.photos = photos
+        let initialOffsets = Dictionary(photos.map {
+            ($0.camera.id, String(storedOffsets[$0.camera.id] ?? 0))
+        },
+                                        uniquingKeysWith: { first, _ in first })
+        _offsetDrafts = State(initialValue: initialOffsets)
+    }
+
+    private var cameras: [MotorsportCameraIdentity] {
+        Dictionary(grouping: photos, by: \.camera.id)
+            .compactMap { $0.value.first?.camera }
+            .sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Text("Enter how many seconds to add to this camera's EXIF capture time when matching photos to the event GPX track. Positive values move the time later. Original photos and EXIF are never changed.")
+                        .font(.system(size: 12, design: .rounded))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                if cameras.isEmpty {
+                    ContentUnavailableView("No camera data in this session",
+                                           systemImage: "camera",
+                                           description: Text("Import photos with EXIF camera details before calibrating a camera clock."))
+                }
+                ForEach(cameras) { camera in
+                    Section(camera.displayName) {
+                        if camera.id == "unknown-camera" {
+                            Text("These photos do not include a camera make/model in EXIF. They share one fallback offset for this event.")
+                                .font(.system(size: 11, design: .rounded))
+                                .foregroundStyle(Theme.textSecondary)
+                        } else if !camera.hasBodySerial {
+                            Text("No body serial was found in EXIF; cameras of this same make and model share this event offset.")
+                                .font(.system(size: 11, design: .rounded))
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                        HStack {
+                            TextField("Offset in seconds", text: offsetBinding(for: camera.id))
+                                .keyboardType(.numbersAndPunctuation)
+                                .textFieldStyle(.roundedBorder)
+                            Button("Save") {
+                                saveOffset(for: camera.id)
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                        Text("Current: \(formattedOffset(library.clockOffset(for: camera.id)))")
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                        if library.trackPoints.isEmpty {
+                            Text("Import a GPX track for this event to preview the corrected match.")
+                                .font(.system(size: 10, design: .rounded))
+                                .foregroundStyle(Theme.textSecondary)
+                        } else if photosForCamera(camera.id).isEmpty {
+                            Text("No EXIF capture timestamps are available for this camera in the selected session.")
+                                .font(.system(size: 10, design: .rounded))
+                                .foregroundStyle(Theme.textSecondary)
+                        } else {
+                            ForEach(photosForCamera(camera.id).prefix(3)) { photo in
+                                Text(gpxMatchSummary(for: photo, cameraID: camera.id))
+                                    .font(.system(size: 10, design: .rounded))
+                                    .foregroundStyle(Theme.textSecondary)
+                            }
+                        }
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Theme.background)
+            .navigationTitle("Camera Clock")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .alert("Clock Calibration", isPresented: Binding(get: { errorText != nil },
+                                                          set: { if !$0 { errorText = nil } })) {
+            Button("OK", role: .cancel) { errorText = nil }
+        } message: {
+            Text(errorText ?? "")
+        }
+    }
+
+    private func offsetBinding(for cameraID: String) -> Binding<String> {
+        Binding(get: { offsetDrafts[cameraID] ?? "0" },
+                set: { offsetDrafts[cameraID] = $0 })
+    }
+
+    private func saveOffset(for cameraID: String) {
+        guard let value = Int(offsetDrafts[cameraID] ?? "") else {
+            errorText = "Enter a whole number of seconds, including a minus sign for an earlier camera clock."
+            return
+        }
+        do {
+            try library.setCameraClockOffset(value, for: cameraID)
+            offsetDrafts[cameraID] = String(value)
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
+    private func photosForCamera(_ cameraID: String) -> [MotorsportPhoto] {
+        photos.filter { $0.camera.id == cameraID && $0.hasEXIFCaptureDate }
+            .sorted { $0.captureDate < $1.captureDate }
+    }
+
+    private func gpxMatchSummary(for photo: MotorsportPhoto, cameraID: String) -> String {
+        let draftOffset = Int(offsetDrafts[cameraID] ?? "")
+            ?? library.clockOffset(for: cameraID)
+        let correctedDate = photo.captureDate.addingTimeInterval(TimeInterval(draftOffset))
+        if let match = GPXTrackStore.nearestPoint(to: correctedDate, in: library.trackPoints) {
+            return "\(photo.url.lastPathComponent): GPX match within \(Int(match.1.rounded())) sec at \(match.0.time.formatted(date: .omitted, time: .standard))."
+        }
+        return "\(photo.url.lastPathComponent): no GPX point within 10 sec at this offset."
+    }
+
+    private func formattedOffset(_ seconds: Int) -> String {
+        let sign = seconds < 0 ? "−" : "+"
+        let magnitude = abs(seconds)
+        let hours = magnitude / 3600
+        let minutes = (magnitude % 3600) / 60
+        let remainder = magnitude % 60
+        return "\(sign)\(String(format: "%02d:%02d:%02d", hours, minutes, remainder))"
     }
 }
 
