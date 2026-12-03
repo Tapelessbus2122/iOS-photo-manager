@@ -1,32 +1,68 @@
 import SwiftUI
 import UIKit
 
+private enum DrivePhotoScope: String, CaseIterable, Identifiable, Hashable {
+    case currentFolder
+    case currentFolderAndSubfolders
+    case rootAndSubfolders
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .currentFolder: return "Current folder"
+        case .currentFolderAndSubfolders: return "Current folder + subfolders"
+        case .rootAndSubfolders: return "Root + subfolders"
+        }
+    }
+}
+
 struct DrivePhotoView: View {
     let drive: ExternalDrive
+    let path: String
 
     @State private var photos: [RemoteItem] = []
     @State private var searchText = ""
     @State private var isLoading = false
     @State private var errorText: String?
+    @State private var scope = DrivePhotoScope.rootAndSubfolders
 
     private let columns = [GridItem(.adaptive(minimum: 112), spacing: 3)]
 
+    private var scopedPhotos: [RemoteItem] {
+        let currentPath = normalizedCurrentPath
+        switch scope {
+        case .currentFolder:
+            return photos.filter { RemotePath.parent(of: $0.path) == currentPath }
+        case .currentFolderAndSubfolders:
+            return photos.filter {
+                RemotePath.parent(of: $0.path) == currentPath || isBelow($0.path, directory: currentPath)
+            }
+        case .rootAndSubfolders:
+            return photos
+        }
+    }
+
     private var filteredPhotos: [RemoteItem] {
-        guard !searchText.isEmpty else { return photos }
-        return photos.filter {
+        guard !searchText.isEmpty else { return scopedPhotos }
+        return scopedPhotos.filter {
             $0.name.localizedCaseInsensitiveContains(searchText)
                 || $0.path.localizedCaseInsensitiveContains(searchText)
         }
+    }
+
+    private var normalizedCurrentPath: String {
+        let trimmed = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return trimmed.isEmpty ? "/" : "/" + trimmed
     }
 
     var body: some View {
         ScrollView {
             if filteredPhotos.isEmpty && !isLoading && errorText == nil {
                 ContentUnavailableView(
-                    searchText.isEmpty ? "No photos on this drive" : "No matching photos",
+                    searchText.isEmpty ? emptyTitle : "No matching photos",
                     systemImage: searchText.isEmpty ? "photo.on.rectangle.angled" : "magnifyingglass",
                     description: Text(searchText.isEmpty
-                                      ? "Supported photos on the drive will appear here."
+                                      ? emptyDescription
                                       : "Try searching by file name or folder.")
                 )
                 .padding(.top, 48)
@@ -67,9 +103,41 @@ struct DrivePhotoView: View {
         .refreshable { await loadPhotos(refreshIndex: true) }
         .navigationTitle("Photos")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Picker("Photo scope", selection: $scope) {
+                        ForEach(DrivePhotoScope.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                } label: {
+                    Image(systemName: "line.3.horizontal.decrease.circle")
+                }
+                .accessibilityLabel("Photo scope")
+            }
+        }
         .task {
             await loadPhotos()
         }
+    }
+
+    private var emptyTitle: String {
+        switch scope {
+        case .currentFolder: return "No photos in this folder"
+        case .currentFolderAndSubfolders: return "No photos in this folder or its subfolders"
+        case .rootAndSubfolders: return "No photos on this drive"
+        }
+    }
+
+    private var emptyDescription: String {
+        scope == .rootAndSubfolders
+            ? "Supported photos on the drive will appear here."
+            : "Try a different photo scope or folder."
+    }
+
+    private func isBelow(_ itemPath: String, directory: String) -> Bool {
+        directory == "/" ? itemPath.hasPrefix("/") : itemPath.hasPrefix(directory + "/")
     }
 
     @MainActor

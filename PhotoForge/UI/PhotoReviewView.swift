@@ -188,6 +188,7 @@ struct PhotoReviewView: View {
     let item: RemoteItem
     let location: StorageLocation
 
+    @EnvironmentObject private var queue: DenoiseQueue
     @State private var image: UIImage?
     @State private var metadata: [(String, String)] = []
     @State private var annotation = PhotoAnnotation()
@@ -201,16 +202,40 @@ struct PhotoReviewView: View {
     @State private var captureCoordinate: CLLocationCoordinate2D?
     @State private var exifCoordinate: CLLocationCoordinate2D?
     @State private var gpxMatch: (point: GPXTrackPoint, delta: TimeInterval)?
+    @State private var showZoomViewer = false
+    @State private var zoomImage: UIImage?
+    @State private var isAddingToDenoise = false
+    @State private var isLoadingZoomImage = false
+    @State private var hasDisappeared = false
+
+    private var isRawPhoto: Bool {
+        ImportedFileStore.denoisableExtensions.contains(item.extensionLabel)
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 Group {
                     if let image {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(maxWidth: .infinity)
+                        Button {
+                            openZoomViewer()
+                        } label: {
+                            Image(uiImage: image)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(maxWidth: .infinity)
+                                .overlay(alignment: .bottomTrailing) {
+                                    Label("Zoom", systemImage: "magnifyingglass")
+                                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 7)
+                                        .background(.black.opacity(0.65), in: Capsule())
+                                        .foregroundStyle(.white)
+                                        .padding(10)
+                                }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Zoom photo")
                     } else if isLoading {
                         ProgressView().frame(maxWidth: .infinity, minHeight: 220)
                     } else {
@@ -264,9 +289,29 @@ struct PhotoReviewView: View {
         .navigationTitle(item.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            if isRawPhoto {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        addToDenoise()
+                    } label: {
+                        if isAddingToDenoise {
+                            ProgressView()
+                        } else {
+                            Image(systemName: "wand.and.stars")
+                        }
+                    }
+                    .accessibilityLabel("Add to Denoise")
+                    .disabled(isLoading || isAddingToDenoise)
+                }
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Button("Save") { saveAnnotation() }
                     .disabled(isLoading)
+            }
+        }
+        .fullScreenCover(isPresented: $showZoomViewer, onDismiss: { zoomImage = nil }) {
+            if let image {
+                ZoomablePhotoView(image: zoomImage ?? image)
             }
         }
         .task {
@@ -277,6 +322,9 @@ struct PhotoReviewView: View {
                 errorText = "Could not load the saved GPX track: \(error.localizedDescription)"
             }
             await loadPreview()
+        }
+        .onAppear {
+            hasDisappeared = false
         }
         .sheet(isPresented: $showGPXPicker) {
             DocumentPicker(multiple: false, onPick: { urls in
@@ -293,9 +341,8 @@ struct PhotoReviewView: View {
             }, onCancel: { showGPXPicker = false })
         }
         .onDisappear {
-            if let temporaryURL {
-                try? FileManager.default.removeItem(at: temporaryURL)
-            }
+            hasDisappeared = true
+            cleanupTemporaryURLIfNeeded()
         }
     }
 
@@ -541,5 +588,192 @@ struct PhotoReviewView: View {
         } catch {
             errorText = "Could not save photo tags: \(error.localizedDescription)"
         }
+    }
+
+    @MainActor
+    private func addToDenoise() {
+        guard isRawPhoto, !isAddingToDenoise else { return }
+        isAddingToDenoise = true
+        Task {
+            defer {
+                isAddingToDenoise = false
+                cleanupTemporaryURLIfNeeded()
+            }
+            do {
+                let copiedURL: URL
+                switch location {
+                case .local:
+                    let sourceURL = try LocalStore.localURL(path: item.path, in: location)
+                    copiedURL = try await Task.detached(priority: .userInitiated) {
+                        try ImportedFileStore.copy(url: sourceURL)
+                    }.value
+                case .external(let drive):
+                    _ = try ExternalDriveStore.shared.beginAccess(drive)
+                    defer { ExternalDriveStore.shared.endAccess(drive) }
+                    let sourceURL = try LocalStore.localURL(path: item.path, in: location)
+                    copiedURL = try await Task.detached(priority: .userInitiated) {
+                        try ImportedFileStore.copy(url: sourceURL)
+                    }.value
+                case .server:
+                    guard let temporaryURL,
+                          FileManager.default.fileExists(atPath: temporaryURL.path) else {
+                        throw CocoaError(.fileNoSuchFile)
+                    }
+                    copiedURL = try await Task.detached(priority: .userInitiated) {
+                        try ImportedFileStore.copy(url: temporaryURL)
+                    }.value
+                }
+                queue.add(urls: [copiedURL])
+                saveMessage = "Added to the Denoise queue."
+                errorText = nil
+            } catch {
+                errorText = "Could not add photo to Denoise: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    @MainActor
+    private func openZoomViewer() {
+        showZoomViewer = true
+        guard !isLoadingZoomImage else { return }
+        isLoadingZoomImage = true
+        Task {
+            defer {
+                isLoadingZoomImage = false
+                cleanupTemporaryURLIfNeeded()
+            }
+            do {
+                let sourceURL: URL
+                switch location {
+                case .local:
+                    sourceURL = try LocalStore.localURL(path: item.path, in: location)
+                case .external(let drive):
+                    _ = try ExternalDriveStore.shared.beginAccess(drive)
+                    defer { ExternalDriveStore.shared.endAccess(drive) }
+                    sourceURL = try LocalStore.localURL(path: item.path, in: location)
+                    let loadedImage = try await Self.loadZoomImage(from: sourceURL)
+                    guard showZoomViewer else { return }
+                    zoomImage = loadedImage
+                    return
+                case .server:
+                    guard let temporaryURL,
+                          FileManager.default.fileExists(atPath: temporaryURL.path) else {
+                        throw CocoaError(.fileNoSuchFile)
+                    }
+                    sourceURL = temporaryURL
+                }
+                let loadedImage = try await Self.loadZoomImage(from: sourceURL)
+                guard showZoomViewer else { return }
+                zoomImage = loadedImage
+            } catch {
+                errorText = "Could not load a detailed preview: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    @MainActor
+    private func cleanupTemporaryURLIfNeeded() {
+        guard hasDisappeared,
+              !showZoomViewer,
+              !isAddingToDenoise,
+              !isLoadingZoomImage,
+              let temporaryURL else { return }
+        try? FileManager.default.removeItem(at: temporaryURL)
+        self.temporaryURL = nil
+    }
+
+    private static func loadZoomImage(from url: URL) async throws -> UIImage {
+        try await Task.detached(priority: .userInitiated) {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 4096
+            ]
+            guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            return UIImage(cgImage: thumbnail)
+        }
+        .value
+    }
+}
+
+private struct ZoomablePhotoView: View {
+    let image: UIImage
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var scale: CGFloat = 1
+    @State private var savedScale: CGFloat = 1
+    @State private var offset: CGSize = .zero
+    @State private var savedOffset: CGSize = .zero
+
+    var body: some View {
+        GeometryReader { geometry in
+            ZStack(alignment: .topTrailing) {
+                Color.black.ignoresSafeArea()
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: geometry.size.width, height: geometry.size.height)
+                    .scaleEffect(scale)
+                    .offset(offset)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        MagnificationGesture()
+                            .onChanged { value in
+                                scale = min(max(savedScale * value, 1), 6)
+                            }
+                            .onEnded { _ in
+                                savedScale = scale
+                                if scale == 1 {
+                                    offset = .zero
+                                    savedOffset = .zero
+                                }
+                            }
+                    )
+                    .simultaneousGesture(
+                        DragGesture()
+                            .onChanged { value in
+                                guard scale > 1 else { return }
+                                offset = CGSize(width: savedOffset.width + value.translation.width,
+                                                height: savedOffset.height + value.translation.height)
+                            }
+                            .onEnded { _ in savedOffset = offset }
+                    )
+                    .onTapGesture(count: 2) {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            scale = scale > 1 ? 1 : 2.5
+                            savedScale = scale
+                            if scale == 1 {
+                                offset = .zero
+                                savedOffset = .zero
+                            }
+                        }
+                    }
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(12)
+                        .background(.white.opacity(0.18), in: Circle())
+                }
+                .padding(.top, 12)
+                .padding(.trailing, 16)
+                .accessibilityLabel("Close zoomed photo")
+            }
+            .overlay(alignment: .bottom) {
+                Text("Pinch to zoom · Double-tap to reset")
+                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.8))
+                    .padding(.bottom, 24)
+                    .allowsHitTesting(false)
+            }
+        }
+        .statusBarHidden()
     }
 }

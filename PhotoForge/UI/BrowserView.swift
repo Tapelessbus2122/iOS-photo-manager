@@ -19,6 +19,7 @@ private enum PhotoReviewFilter: String, CaseIterable, Identifiable, Hashable {
 struct BrowserView: View {
     @StateObject private var model: BrowserModel
     @EnvironmentObject private var transfers: TransferManager
+    @EnvironmentObject private var denoiseQueue: DenoiseQueue
 
     @State private var selection = Set<String>()
     @State private var editing = false
@@ -37,6 +38,8 @@ struct BrowserView: View {
     @State private var confirmDelete = false
     @State private var searchText = ""
     @State private var reviewFilter = PhotoReviewFilter.all
+    @State private var denoiseQueueMessage: String?
+    @State private var isAddingToDenoise = false
 
     init(location: StorageLocation, path: String) {
         _model = StateObject(wrappedValue: BrowserModel(location: location, path: path))
@@ -44,6 +47,12 @@ struct BrowserView: View {
 
     private var selectedItems: [RemoteItem] {
         model.items.filter { selection.contains($0.id) }
+    }
+
+    private var selectedDenoiseItems: [RemoteItem] {
+        selectedItems.filter {
+            !$0.isDirectory && ImportedFileStore.denoisableExtensions.contains($0.extensionLabel)
+        }
     }
 
     private var displayedItems: [RemoteItem] {
@@ -158,6 +167,13 @@ struct BrowserView: View {
             } message: {
                 Text(model.errorText ?? "")
             }
+            .alert("Denoise queue",
+                   isPresented: Binding(get: { denoiseQueueMessage != nil },
+                                        set: { if !$0 { denoiseQueueMessage = nil } })) {
+                Button("OK", role: .cancel) { denoiseQueueMessage = nil }
+            } message: {
+                Text(denoiseQueueMessage ?? "")
+            }
             .sheet(isPresented: $showImporter) {
                 DocumentPicker(multiple: true, onPick: { urls in
                     showImporter = false
@@ -240,6 +256,16 @@ struct BrowserView: View {
             }
             .tag(item.id)
             .contextMenu {
+                if model.location.drive != nil,
+                   ImportedFileStore.denoisableExtensions.contains(item.extensionLabel) {
+                    Button {
+                        addToDenoise([item])
+                    } label: {
+                        Label(isAddingToDenoise ? "Adding…" : "Add to Denoise",
+                              systemImage: "wand.and.stars")
+                    }
+                    .disabled(isAddingToDenoise)
+                }
                 Button {
                     beginRename(item)
                 } label: { Label("Rename", systemImage: "pencil") }
@@ -266,7 +292,7 @@ struct BrowserView: View {
         if let drive = model.location.drive {
             ToolbarItem(placement: .topBarTrailing) {
                 NavigationLink {
-                    DrivePhotoView(drive: drive)
+                    DrivePhotoView(drive: drive, path: model.path)
                 } label: {
                     Image(systemName: "square.grid.3x3")
                 }
@@ -299,6 +325,17 @@ struct BrowserView: View {
                         batchRenamePrefix = ""
                         showBatchRename = true
                     } label: { Label("Batch Rename Photos", systemImage: "textformat") }
+                }
+                if editing && model.location.drive != nil && !selectedDenoiseItems.isEmpty {
+                    Button {
+                        addToDenoise(selectedDenoiseItems)
+                    } label: {
+                        Label(isAddingToDenoise
+                              ? "Adding to Denoise…"
+                              : "Add \(selectedDenoiseItems.count) to Denoise",
+                              systemImage: "wand.and.stars")
+                    }
+                    .disabled(isAddingToDenoise)
                 }
                 if editing && selectedItems.filter(Self.isPhoto).count == 2 {
                     Button {
@@ -351,6 +388,59 @@ struct BrowserView: View {
         renameTarget = item
         renameText = item.name
         showRename = true
+    }
+
+    @MainActor
+    private func addToDenoise(_ items: [RemoteItem]) {
+        guard !isAddingToDenoise, let drive = model.location.drive else { return }
+        let targets = items.filter {
+            !$0.isDirectory && ImportedFileStore.denoisableExtensions.contains($0.extensionLabel)
+        }
+        guard !targets.isEmpty else { return }
+
+        isAddingToDenoise = true
+        Task {
+            defer { isAddingToDenoise = false }
+            do {
+                _ = try ExternalDriveStore.shared.beginAccess(drive)
+                defer { ExternalDriveStore.shared.endAccess(drive) }
+                let sourceURLs = try targets.map {
+                    try LocalStore.localURL(path: $0.path, in: model.location)
+                }
+                let result = await Task.detached(priority: .userInitiated) {
+                    var copiedURLs: [URL] = []
+                    var failures: [String] = []
+                    for (item, sourceURL) in zip(targets, sourceURLs) {
+                        do {
+                            copiedURLs.append(try ImportedFileStore.copy(url: sourceURL))
+                        } catch {
+                            failures.append("\(item.name): \(error.localizedDescription)")
+                        }
+                    }
+                    return (copiedURLs, failures)
+                }.value
+
+                if !result.0.isEmpty {
+                    denoiseQueue.add(urls: result.0)
+                    selection.removeAll()
+                    editing = false
+                }
+                if result.1.isEmpty {
+                    denoiseQueueMessage = "Added \(result.0.count) file\(result.0.count == 1 ? "" : "s") to the Denoise queue."
+                } else {
+                    let addedCount = result.0.count
+                    let addedText = addedCount == 0
+                        ? "No files were added."
+                        : "Added \(addedCount) file\(addedCount == 1 ? "" : "s")."
+                    let failures = result.1.prefix(4).joined(separator: "\n")
+                    let remainingCount = result.1.count - min(result.1.count, 4)
+                    let remainingText = remainingCount == 0 ? "" : "\nAnd \(remainingCount) more."
+                    denoiseQueueMessage = "\(addedText)\nCould not copy:\n\(failures)\(remainingText)"
+                }
+            } catch {
+                denoiseQueueMessage = "Could not add files to Denoise: \(error.localizedDescription)"
+            }
+        }
     }
 
     private static func isPhoto(_ item: RemoteItem) -> Bool {

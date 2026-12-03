@@ -58,6 +58,10 @@ final class ModelCache: @unchecked Sendable {
 /// picker arrive as security-scoped URLs that lose access once the callback
 /// returns, so the queue works on private copies instead.
 enum ImportedFileStore {
+    static let denoisableExtensions: Set<String> = [
+        "DNG", "CR2", "CR3", "NEF", "ARW", "RAF", "ORF", "RW2"
+    ]
+
     static var inbox: URL {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let directory = documents.appendingPathComponent("Inbox", isDirectory: true)
@@ -66,24 +70,22 @@ enum ImportedFileStore {
     }
 
     static func copy(urls: [URL]) -> [URL] {
-        urls.compactMap { url in
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            let name = url.lastPathComponent
-            var candidate = inbox.appendingPathComponent(name)
-            var counter = 2
-            while FileManager.default.fileExists(atPath: candidate.path) {
-                let base = url.deletingPathExtension().lastPathComponent
-                candidate = inbox.appendingPathComponent("\(base)-\(counter).\(url.pathExtension)")
-                counter += 1
-            }
-            do {
-                try FileManager.default.copyItem(at: url, to: candidate)
-                return candidate
-            } catch {
-                return nil
-            }
+        urls.compactMap { try? copy(url: $0) }
+    }
+
+    static func copy(url: URL) throws -> URL {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let name = url.lastPathComponent
+        var candidate = inbox.appendingPathComponent(name)
+        var counter = 2
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            let base = url.deletingPathExtension().lastPathComponent
+            candidate = inbox.appendingPathComponent("\(base)-\(counter).\(url.pathExtension)")
+            counter += 1
         }
+        try FileManager.default.copyItem(at: url, to: candidate)
+        return candidate
     }
 }
 
