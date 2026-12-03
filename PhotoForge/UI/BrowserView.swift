@@ -1,21 +1,45 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+private enum PhotoReviewFilter: String, CaseIterable, Identifiable, Hashable {
+    case all
+    case rated
+    case rejected
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .all: return "All photos"
+        case .rated: return "Rated"
+        case .rejected: return "Rejected"
+        }
+    }
+}
+
 struct BrowserView: View {
     @StateObject private var model: BrowserModel
     @EnvironmentObject private var transfers: TransferManager
+    @EnvironmentObject private var denoiseQueue: DenoiseQueue
 
     @State private var selection = Set<String>()
     @State private var editing = false
     @State private var showNewFolder = false
     @State private var newFolderName = ""
     @State private var showImporter = false
+    @State private var showDateImporter = false
     @State private var showDestination = false
     @State private var destinationIsMove = false
     @State private var showRename = false
     @State private var renameTarget: RemoteItem?
     @State private var renameText = ""
+    @State private var showBatchRename = false
+    @State private var batchRenamePrefix = ""
+    @State private var showCompare = false
     @State private var confirmDelete = false
+    @State private var searchText = ""
+    @State private var reviewFilter = PhotoReviewFilter.all
+    @State private var denoiseQueueMessage: String?
+    @State private var isAddingToDenoise = false
 
     init(location: StorageLocation, path: String) {
         _model = StateObject(wrappedValue: BrowserModel(location: location, path: path))
@@ -23,6 +47,42 @@ struct BrowserView: View {
 
     private var selectedItems: [RemoteItem] {
         model.items.filter { selection.contains($0.id) }
+    }
+
+    private var selectedDenoiseItems: [RemoteItem] {
+        selectedItems.filter {
+            !$0.isDirectory && ImportedFileStore.denoisableExtensions.contains($0.extensionLabel)
+        }
+    }
+
+    private var displayedItems: [RemoteItem] {
+        let results: [RemoteItem]
+        if searchText.isEmpty {
+            results = model.items
+        } else {
+            let taggedResults = PhotoAnnotationStore.searchResults(query: searchText, in: model.location)
+            if model.location.drive != nil {
+                results = Dictionary((model.photoResults + taggedResults).map { ($0.id, $0) },
+                                     uniquingKeysWith: { first, _ in first }).values
+                    .sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+            } else {
+                results = Dictionary((model.items.filter {
+                    $0.name.localizedCaseInsensitiveContains(searchText)
+                        || $0.path.localizedCaseInsensitiveContains(searchText)
+                } + taggedResults).map { ($0.id, $0) },
+                                     uniquingKeysWith: { first, _ in first }).values
+                    .sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+            }
+        }
+        return results.filter { item in
+            guard !item.isDirectory, reviewFilter != .all else { return true }
+            let annotation = PhotoAnnotationStore.annotation(for: item, in: model.location)
+            switch reviewFilter {
+            case .all: return true
+            case .rated: return annotation.rating > 0
+            case .rejected: return annotation.rejected
+            }
+        }
     }
 
     var body: some View {
@@ -33,14 +93,20 @@ struct BrowserView: View {
             .overlay {
                 if model.isLoading && model.items.isEmpty {
                     ProgressView().tint(Theme.accent)
-                } else if !model.isLoading && model.items.isEmpty {
+                } else if !model.isLoading && displayedItems.isEmpty {
                     ContentUnavailableView {
-                        Label("Empty folder", systemImage: "folder")
+                        Label(searchText.isEmpty ? "Empty folder" : "No matching photos",
+                              systemImage: searchText.isEmpty ? "folder" : "magnifyingglass")
                     } description: {
-                        Text("Import files or create a folder.")
+                        Text(searchText.isEmpty ? "Import files or create a folder." : "Try a different name or folder.")
                     }
                     .foregroundStyle(Theme.textSecondary)
                 }
+            }
+            .searchable(text: $searchText,
+                        prompt: model.location.drive == nil ? "Search this folder" : "Search photos on drive")
+            .task(id: searchText) {
+                await model.searchPhotos(query: searchText)
             }
             .refreshable { await model.refresh() }
             .task { await model.load() }
@@ -74,6 +140,17 @@ struct BrowserView: View {
                 }
                 Button("Cancel", role: .cancel) { renameTarget = nil }
             }
+            .alert("Batch rename photos", isPresented: $showBatchRename) {
+                TextField("Name prefix", text: $batchRenamePrefix)
+                Button("Rename") {
+                    let prefix = batchRenamePrefix
+                    batchRenamePrefix = ""
+                    Task { await model.batchRenamePhotos(selectedItems.filter(Self.isPhoto), prefix: prefix) }
+                }
+                Button("Cancel", role: .cancel) { batchRenamePrefix = "" }
+            } message: {
+                Text("Selected photos will be named prefix_001, prefix_002, and so on. File extensions are kept.")
+            }
             .alert("Delete \(selectedItems.count) item\(selectedItems.count == 1 ? "" : "s")?",
                    isPresented: $confirmDelete) {
                 Button("Delete", role: .destructive) {
@@ -90,11 +167,24 @@ struct BrowserView: View {
             } message: {
                 Text(model.errorText ?? "")
             }
+            .alert("Denoise queue",
+                   isPresented: Binding(get: { denoiseQueueMessage != nil },
+                                        set: { if !$0 { denoiseQueueMessage = nil } })) {
+                Button("OK", role: .cancel) { denoiseQueueMessage = nil }
+            } message: {
+                Text(denoiseQueueMessage ?? "")
+            }
             .sheet(isPresented: $showImporter) {
                 DocumentPicker(multiple: true, onPick: { urls in
                     showImporter = false
                     Task { await model.importFiles(urls) }
                 }, onCancel: { showImporter = false })
+            }
+            .sheet(isPresented: $showDateImporter) {
+                DocumentPicker(multiple: true, onPick: { urls in
+                    showDateImporter = false
+                    Task { await model.importPhotosByCaptureDate(urls) }
+                }, onCancel: { showDateImporter = false })
             }
             .sheet(isPresented: $showDestination) {
                 DestinationPicker(initial: model.location,
@@ -105,6 +195,12 @@ struct BrowserView: View {
                     editing = false
                     transfers.transfer(items, from: model.location, to: location,
                                        destinationPath: path, move: destinationIsMove)
+                }
+            }
+            .sheet(isPresented: $showCompare) {
+                NavigationStack {
+                    PhotoCompareView(items: selectedItems.filter(Self.isPhoto),
+                                     location: model.location)
                 }
             }
     }
@@ -119,8 +215,26 @@ struct BrowserView: View {
                         .foregroundStyle(Theme.textSecondary)
                 }
             }
-            ForEach(model.items) { item in
-                browserRow(item)
+            ForEach(displayedItems) { item in
+                if !searchText.isEmpty, model.location.drive != nil, !item.isDirectory {
+                    NavigationLink {
+                        if Self.isPhoto(item) {
+                            PhotoReviewView(item: item, location: model.location)
+                        } else {
+                            BrowserView(location: model.location, path: RemotePath.parent(of: item.path))
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            ItemRow(item: item)
+                            Text(RemotePath.parent(of: item.path))
+                                .font(.system(size: 11, design: .rounded))
+                                .foregroundStyle(Theme.textSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+                } else {
+                    browserRow(item)
+                }
             }
         }
     }
@@ -134,6 +248,31 @@ struct BrowserView: View {
                 ItemRow(item: item)
             }
             .tag(item.id)
+        } else if Self.isPhoto(item) {
+            NavigationLink {
+                PhotoReviewView(item: item, location: model.location)
+            } label: {
+                ItemRow(item: item)
+            }
+            .tag(item.id)
+            .contextMenu {
+                if model.location.drive != nil,
+                   ImportedFileStore.denoisableExtensions.contains(item.extensionLabel) {
+                    Button {
+                        addToDenoise([item])
+                    } label: {
+                        Label(isAddingToDenoise ? "Adding…" : "Add to Denoise",
+                              systemImage: "wand.and.stars")
+                    }
+                    .disabled(isAddingToDenoise)
+                }
+                Button {
+                    beginRename(item)
+                } label: { Label("Rename", systemImage: "pencil") }
+                Button(role: .destructive) {
+                    Task { await model.delete([item]) }
+                } label: { Label("Delete", systemImage: "trash") }
+            }
         } else {
             ItemRow(item: item)
                 .tag(item.id)
@@ -150,6 +289,16 @@ struct BrowserView: View {
 
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
+        if let drive = model.location.drive {
+            ToolbarItem(placement: .topBarTrailing) {
+                NavigationLink {
+                    DrivePhotoView(drive: drive, path: model.path)
+                } label: {
+                    Image(systemName: "square.grid.3x3")
+                }
+                .accessibilityLabel("Photo view")
+            }
+        }
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
                 Button {
@@ -158,11 +307,41 @@ struct BrowserView: View {
                 Button {
                     showImporter = true
                 } label: { Label("Import Files", systemImage: "square.and.arrow.down") }
+                Button {
+                    showDateImporter = true
+                } label: { Label("Import by Capture Date", systemImage: "calendar.badge.plus") }
+                Picker("Photo review", selection: $reviewFilter) {
+                    ForEach(PhotoReviewFilter.allCases) { filter in
+                        Text(filter.title).tag(filter)
+                    }
+                }
                 Divider()
                 Button {
                     editing.toggle()
                     if !editing { selection.removeAll() }
                 } label: { Label(editing ? "Done" : "Select", systemImage: "checkmark.circle") }
+                if editing && !selectedItems.filter(Self.isPhoto).isEmpty {
+                    Button {
+                        batchRenamePrefix = ""
+                        showBatchRename = true
+                    } label: { Label("Batch Rename Photos", systemImage: "textformat") }
+                }
+                if editing && model.location.drive != nil && !selectedDenoiseItems.isEmpty {
+                    Button {
+                        addToDenoise(selectedDenoiseItems)
+                    } label: {
+                        Label(isAddingToDenoise
+                              ? "Adding to Denoise…"
+                              : "Add \(selectedDenoiseItems.count) to Denoise",
+                              systemImage: "wand.and.stars")
+                    }
+                    .disabled(isAddingToDenoise)
+                }
+                if editing && selectedItems.filter(Self.isPhoto).count == 2 {
+                    Button {
+                        showCompare = true
+                    } label: { Label("Compare Selected Photos", systemImage: "rectangle.split.2x1") }
+                }
                 Button {
                     Task { await model.refresh() }
                 } label: { Label("Refresh", systemImage: "arrow.clockwise") }
@@ -209,6 +388,64 @@ struct BrowserView: View {
         renameTarget = item
         renameText = item.name
         showRename = true
+    }
+
+    @MainActor
+    private func addToDenoise(_ items: [RemoteItem]) {
+        guard !isAddingToDenoise, let drive = model.location.drive else { return }
+        let targets = items.filter {
+            !$0.isDirectory && ImportedFileStore.denoisableExtensions.contains($0.extensionLabel)
+        }
+        guard !targets.isEmpty else { return }
+
+        isAddingToDenoise = true
+        Task {
+            defer { isAddingToDenoise = false }
+            do {
+                _ = try ExternalDriveStore.shared.beginAccess(drive)
+                defer { ExternalDriveStore.shared.endAccess(drive) }
+                let sourceURLs = try targets.map {
+                    try LocalStore.localURL(path: $0.path, in: model.location)
+                }
+                let result = await Task.detached(priority: .userInitiated) {
+                    var copiedURLs: [URL] = []
+                    var failures: [String] = []
+                    for (item, sourceURL) in zip(targets, sourceURLs) {
+                        do {
+                            copiedURLs.append(try ImportedFileStore.copy(url: sourceURL))
+                        } catch {
+                            failures.append("\(item.name): \(error.localizedDescription)")
+                        }
+                    }
+                    return (copiedURLs, failures)
+                }.value
+
+                if !result.0.isEmpty {
+                    denoiseQueue.add(urls: result.0)
+                    selection.removeAll()
+                    editing = false
+                }
+                if result.1.isEmpty {
+                    denoiseQueueMessage = "Added \(result.0.count) file\(result.0.count == 1 ? "" : "s") to the Denoise queue."
+                } else {
+                    let addedCount = result.0.count
+                    let addedText = addedCount == 0
+                        ? "No files were added."
+                        : "Added \(addedCount) file\(addedCount == 1 ? "" : "s")."
+                    let failures = result.1.prefix(4).joined(separator: "\n")
+                    let remainingCount = result.1.count - min(result.1.count, 4)
+                    let remainingText = remainingCount == 0 ? "" : "\nAnd \(remainingCount) more."
+                    denoiseQueueMessage = "\(addedText)\nCould not copy:\n\(failures)\(remainingText)"
+                }
+            } catch {
+                denoiseQueueMessage = "Could not add files to Denoise: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private static func isPhoto(_ item: RemoteItem) -> Bool {
+        ["DNG", "CR2", "CR3", "NEF", "ARW", "RAF", "ORF", "RW2",
+         "TIF", "TIFF", "JPG", "JPEG", "HEIC", "PNG"].contains(item.extensionLabel)
     }
 }
 

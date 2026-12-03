@@ -68,6 +68,7 @@ final class ExternalDriveStore: ObservableObject {
     }
 
     func delete(_ drive: ExternalDrive) {
+        ExternalDriveIndex.shared.invalidate(drive)
         resolvedURLs.removeValue(forKey: drive.id)
         drives.removeAll { $0.id == drive.id }
         persist()

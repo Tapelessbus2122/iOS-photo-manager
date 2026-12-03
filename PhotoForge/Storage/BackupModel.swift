@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import CryptoKit
 
 /// A file that is in the backup source but not at the destination.
 struct BackupFile: Identifiable, Sendable {
@@ -67,6 +68,7 @@ struct BackupResult {
     /// Files written to the destination (copied, or moved).
     var copied = 0
     var copiedBytes: Int64 = 0
+    var verifiedFiles = 0
     var failures: [BackupFailure] = []
     var cancelled = false
     /// Emptied source folders removed after a move.
@@ -161,6 +163,10 @@ final class BackupModel: ObservableObject {
     /// The mode of the run in progress or last finished.
     @Published private(set) var runningMode: Mode = .backup
     @Published var errorText: String?
+    @Published var verifyCopies = UserDefaults.standard.bool(forKey: "backup.verifyCopies") {
+        didSet { UserDefaults.standard.set(verifyCopies, forKey: "backup.verifyCopies") }
+    }
+    @Published private(set) var verifiedFiles = 0
 
     private var scanTask: Task<Void, Never>?
     private var runTask: Task<Void, Never>?
@@ -391,6 +397,7 @@ final class BackupModel: ObservableObject {
         phase = .running
         runningMode = mode
         result = BackupResult()
+        verifiedFiles = 0
         progress = BackupProgress(totalFiles: plan.files.count, totalBytes: plan.totalBytes)
         knownFolders = plan.existingFolders
         beginBackgroundWork()
@@ -441,9 +448,11 @@ final class BackupModel: ObservableObject {
                         try await move(file, index: index, source: source, destination: destination,
                                        root: root, rootURL: rootURL)
                     }
+                    outcome.verifiedFiles = verifiedFiles
                     outcome.copied += 1
                     outcome.copiedBytes += file.size
                 } catch let error as SourceNotRemovedError {
+                    outcome.verifiedFiles = verifiedFiles
                     outcome.copied += 1
                     outcome.copiedBytes += file.size
                     outcome.failures.append(BackupFailure(path: file.relativePath, message: error.localizedDescription))
@@ -469,6 +478,13 @@ final class BackupModel: ObservableObject {
         } catch {
             outcome.failures.append(BackupFailure(path: destination.title, message: error.localizedDescription))
             AppDiagnostics.recordError("backup.failed", error: error)
+        }
+
+        if let drive = destination.drive {
+            ExternalDriveIndex.shared.invalidate(drive)
+        }
+        if mode == .move, let drive = source.drive {
+            ExternalDriveIndex.shared.invalidate(drive)
         }
 
         result = outcome
@@ -630,6 +646,20 @@ final class BackupModel: ObservableObject {
                     throw error
                 }
             }
+            if verifyCopies {
+                do {
+                    try await verifyCopy(sourcePath: file.sourcePath, source: source,
+                                         destinationPath: finalURL.path, destination: destination)
+                    verifiedFiles += 1
+                } catch let verificationError {
+                    do {
+                        try FileManager.default.removeItem(at: finalURL)
+                    } catch let cleanupError {
+                        throw RemoteError.protocolError("\(verificationError.localizedDescription) Could not remove the unverified destination copy: \(cleanupError.localizedDescription)")
+                    }
+                    throw verificationError
+                }
+            }
             return
         }
 
@@ -659,10 +689,66 @@ final class BackupModel: ObservableObject {
                                                      progress: progressHandler(index: index, offset: 0.5, scale: 0.5))
             }
             try await destinationProvider.rename(from: partialPath, to: finalPath)
+            if verifyCopies {
+                do {
+                    try await verifyCopy(sourcePath: file.sourcePath, source: source,
+                                         destinationPath: finalPath, destination: destination)
+                    verifiedFiles += 1
+                } catch let verificationError {
+                    do {
+                        try await destinationProvider.remove(path: finalPath, isDirectory: false)
+                    } catch let cleanupError {
+                        throw RemoteError.protocolError("\(verificationError.localizedDescription) Could not remove the unverified destination copy: \(cleanupError.localizedDescription)")
+                    }
+                    throw verificationError
+                }
+            }
         } catch {
             try? await destinationProvider.remove(path: partialPath, isDirectory: false)
             throw error
         }
+    }
+
+    private func verifyCopy(sourcePath: String, source: StorageLocation,
+                            destinationPath: String, destination: StorageLocation) async throws {
+        let (sourceURL, removeSourceURL) = try await verificationURL(path: sourcePath, in: source)
+        defer { if removeSourceURL { try? FileManager.default.removeItem(at: sourceURL) } }
+        let (destinationURL, removeDestinationURL) = try await verificationURL(path: destinationPath, in: destination)
+        defer { if removeDestinationURL { try? FileManager.default.removeItem(at: destinationURL) } }
+
+        let (sourceHash, destinationHash) = try await Task.detached(priority: .utility) {
+            (try Self.sha256(of: sourceURL), try Self.sha256(of: destinationURL))
+        }.value
+        guard sourceHash == destinationHash else {
+            throw RemoteError.protocolError("SHA-256 verification failed for \(RemotePath.lastComponent(sourcePath)).")
+        }
+    }
+
+    private func verificationURL(path: String, in location: StorageLocation) async throws -> (URL, Bool) {
+        switch location {
+        case .local, .external:
+            return (try LocalStore.localURL(path: path, in: location), false)
+        case .server(let profile):
+            let temporary = FileManager.default.temporaryDirectory
+                .appendingPathComponent("PhotoForge-verify-\(UUID().uuidString)")
+            do {
+                try await provider(profile).download(path: path, to: temporary) { _ in }
+                return (temporary, true)
+            } catch {
+                try? FileManager.default.removeItem(at: temporary)
+                throw error
+            }
+        }
+    }
+
+    nonisolated private static func sha256(of url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let chunk = try handle.read(upToCount: 1_048_576), !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     /// Creates the destination folders a file needs on a server, skipping
@@ -732,7 +818,13 @@ final class BackupModel: ObservableObject {
 
     private func listEntries(_ location: StorageLocation, path: String) async throws -> [BackupEntry] {
         switch location {
-        case .local, .external:
+        case .local:
+            let url = try LocalStore.localURL(path: path, in: location)
+            return try await Task.detached(priority: .userInitiated) {
+                try Self.listFilesystem(url)
+            }.value
+        case .external(let drive):
+            try await ExternalDriveIndex.shared.ensureIndexed(drive)
             let url = try LocalStore.localURL(path: path, in: location)
             return try await Task.detached(priority: .userInitiated) {
                 try Self.listFilesystem(url)

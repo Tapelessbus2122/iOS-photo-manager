@@ -152,7 +152,10 @@ struct DestinationPicker: View {
         do {
             let items: [RemoteItem]
             switch location {
-            case .local, .external:
+            case .local:
+                items = try LocalStore.list(path: path, in: location)
+            case .external(let drive):
+                try await ExternalDriveIndex.shared.ensureIndexed(drive)
                 items = try LocalStore.list(path: path, in: location)
             case .server(let profile):
                 let provider = ServerStore.shared.provider(for: profile)

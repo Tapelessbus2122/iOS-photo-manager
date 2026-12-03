@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 env:
-  VERSION: "1.2"
+  VERSION: "1.4.0"
 
 jobs:
   build:
@@ -126,6 +126,9 @@ jobs:
             **Contents**
             - Batch RAW → 16-bit linear DNG denoise using TreeNetDenoise, Light, SuperLight and Heavy (Core ML, on-device)
             - Incremental backup and move between this device, external drives and NAS servers: choose files and folders, scan for what the destination is missing, and copy or move only those files
+            - Optional SHA-256 verification for completed file transfers
             - External drive (USB-C / Lightning SSD) support: add a drive once and browse, copy, move, rename, delete and import files directly on it. PhotoForge warns when the install's signature or LiveContainer settings will stop iOS from handing it the drive
             - File browser with copy/move/rename/delete in local storage, external drives and transfers to SMB shares, FTP, SFTP and WebDAV
+            - Photo review with full-screen zoom, EXIF/GPS details, ratings, reject flags, searchable motorsport tags, GPX route matching, side-by-side comparison, batch rename, and capture-date imports
+            - External-drive RAW files can be queued for denoising directly from the file browser; photo grids can be scoped to the current folder, its subfolders, or the drive root
             - Server profiles with keychain-stored credentials and verified SFTP host keys

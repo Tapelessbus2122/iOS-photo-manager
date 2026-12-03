@@ -27,6 +27,8 @@ Open the **Transfer** tab and choose **Back Up** or **Move** at the top:
 
 Each selected item goes into the destination folder under its own name, so backing up `DCIM` to `NAS:/Backups` fills `NAS:/Backups/DCIM/…`. Files are written under a hidden `.name.photoforge-partial` name and renamed once complete, so an interrupted run never leaves a truncated file that the next scan would treat as already there. Hidden files are skipped, and existing files at the destination are never changed or deleted. Keep the app open while a transfer runs; the screen stays awake until it finishes.
 
+Turn on **Verify transferred files (SHA-256)** before scanning to compare each completed copy with its source. A mismatch or read-back failure is reported as an error and the destination copy is removed; for Move, the source is kept unless verification succeeds.
+
 **Move** asks for confirmation, then:
 
 - Within one device or server (for example two folders on the same SSD or NAS), each file is renamed into place, which is instant.
@@ -35,6 +37,8 @@ Each selected item goes into the destination folder under its own name, so backi
 - Afterwards, the moved folders are created at the destination (so empty folders come along too) and source folders the move left empty are removed. Folders that still hold skipped or hidden files are kept, and a device's top folder or an SMB share is never removed.
 
 The **Move** action in the Files browser still moves single files directly; use **Transfer → Move** for folders and anything going to or from a NAS.
+
+Tap a supported photo in the browser to review its preview and capture metadata, assign a 1–5 star rating or reject flag, and add event, track, session/lap, car number, driver, and corner tags. Import a GPX file from the photo review to show its route and match the photo to a track point within ten seconds of its capture time. After saving a review, Search in Files also matches those tags and the displayed capture details. These annotations are kept in PhotoForge's private on-device catalog; they do not modify photo files or automatically sync to another device. In Select mode, choose photos and use **Batch Rename Photos** to apply a numbered prefix while preserving extensions, or choose **Compare Selected Photos** for a side-by-side burst check. Choose **Import by Capture Date** in the browser menu to organize picked photos into dated folders.
 
 The app is written in SwiftUI, has no analytics and does all inference on device.
 
@@ -85,6 +89,8 @@ The GitHub Actions workflow builds an unsigned IPA on every push to `main`, and 
 - **FTP** is plain FTP (no FTPS). SFTP uses SSH with password authentication and requires explicit verification of the server host key on first connection.
 - **Diagnostic logs** can be exported from Files > Troubleshooting > Export App Logs. The log omits file names and folder paths.
 - **Network folders** are not mounted in the Files app; transfers happen inside PhotoForge. Background time is limited by iOS, so very large transfers should be kept in the foreground.
-- **External drives.** Plug in a USB-C or Lightning drive, then add it from Files → External storage. iOS hands PhotoForge a security-scoped bookmark so the drive stays accessible across launches; if iOS revokes that access (for example after a long time away), just re-add the drive. Copy, move, delete and import all work directly against the drive.
+- **External drives.** Plug in a USB-C or Lightning drive, then add it from Files → External storage. iOS hands PhotoForge a security-scoped bookmark so the drive stays accessible across launches; if iOS revokes that access (for example after a long time away), just re-add the drive. The first time PhotoForge browses a drive, it indexes its folder listings and supported photo/RAW files. Search in the drive browser finds photos by filename or folder path; folder listings and the photo index are cached for later visits, and Refresh rebuilds the index. Copy, move, delete and import all work directly against the drive and invalidate its cached index as needed.
+- **Photo view.** Open an external drive and tap the grid icon to browse its indexed photos as thumbnails. Search by file name or folder path, pull down to rebuild the index, and tap a thumbnail to open photo review.
+- **Photo view.** Open an external drive and tap the grid icon to browse its indexed photos as thumbnails. Search by file name or folder path, pull down to rebuild the index, and tap a thumbnail to open photo review.
 - **Signing and external drives.** iOS only grants in-place folder access to an app whose bundle ID matches the App ID it is signed with. If a re-signing tool applies an explicit App ID without changing the bundle ID, or leaves a literal `TEAMID.*` wildcard in the signature, the Files picker stays open after **Open** and the drive is never added. PhotoForge detects this and shows a warning under External storage. Re-sign so the bundle ID and the signing App ID match, then add the drive again. File imports use copy mode, so they keep working either way.
 - **LiveContainer.** LiveContainer runs PhotoForge inside its own signed process but reports PhotoForge's bundle ID to the Files picker, so the same refusal happens. In LiveContainer, open PhotoForge's settings, turn on **Fix File Picker**, leave **(Legacy) Fix File Picker** off (it forces copies, and a folder can't be copied), then relaunch PhotoForge. PhotoForge reads these settings and tells you under External storage if they need changing.

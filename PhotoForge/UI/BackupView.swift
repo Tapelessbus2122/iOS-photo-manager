@@ -65,6 +65,10 @@ struct BackupView: View {
             }
             .pickerStyle(.segmented)
             .disabled(backup.isBusy)
+
+            Toggle("Verify transferred files (SHA-256)", isOn: $backup.verifyCopies)
+                .font(.system(size: 13, design: .rounded))
+                .disabled(backup.isBusy)
         } footer: {
             Text(isMove
                  ? "Moves the files the destination doesn't have yet. Each file is removed from the source once its copy is complete; files already at the destination stay in the source."
@@ -309,6 +313,9 @@ struct BackupView: View {
         if moved && result.removedFolders > 0 {
             detail += " Removed \(result.removedFolders) emptied folder\(result.removedFolders == 1 ? "" : "s") from the source."
         }
+        if result.verifiedFiles > 0 {
+            detail += " Verified \(result.verifiedFiles) file\(result.verifiedFiles == 1 ? "" : "s") with SHA-256."
+        }
         return VStack(alignment: .leading, spacing: 4) {
             Label(title, systemImage: symbol)
                 .font(.system(size: 14, weight: .semibold, design: .rounded))
@@ -470,7 +477,10 @@ struct BackupSourceBrowser: View {
         do {
             let listed: [RemoteItem]
             switch location {
-            case .local, .external:
+            case .local:
+                listed = try LocalStore.list(path: path, in: location)
+            case .external(let drive):
+                try await ExternalDriveIndex.shared.ensureIndexed(drive)
                 listed = try LocalStore.list(path: path, in: location)
             case .server(let profile):
                 let provider = ServerStore.shared.provider(for: profile)
