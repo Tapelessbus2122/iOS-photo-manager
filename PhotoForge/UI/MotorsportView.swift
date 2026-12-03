@@ -2058,15 +2058,25 @@ private struct MotorsportClockCalibrationView: View {
                         .foregroundStyle(Theme.textSecondary)
                 }
                 Section("Sony GPS and camera time") {
-                    Text("PhotoForge cannot pair with Sony cameras directly. For compatible models, Sony's Imaging Edge Mobile app can share your phone's GPS location and automatically correct the camera clock over Bluetooth.")
+                    Text("PhotoForge cannot pair with Sony cameras directly. For supported newer bodies, Creators' App can share your phone's GPS location and automatically correct the camera clock. Some older bodies use Imaging Edge Mobile.")
                         .font(.system(size: 12, design: .rounded))
                         .foregroundStyle(Theme.textSecondary)
-                    if let sonySetupURL = URL(string: "https://support.d-imaging.sony.co.jp/app/iemobile/en/instruction/2_3_location_ios.php") {
-                        Link(destination: sonySetupURL) {
-                            Label("Open Sony iPhone setup instructions", systemImage: "arrow.up.right.square")
+                    if let creatorsAppURL = URL(string: "https://apps.apple.com/us/app/sony-creators-app/id1616622856") {
+                        Link(destination: creatorsAppURL) {
+                            Label("Open Creators' App in the App Store", systemImage: "arrow.up.right.square")
                         }
                     }
-                    Text("Enable Location Information Link in Imaging Edge Mobile and on the camera. Sony may require Location Services access set to Always for updates while the phone is locked.")
+                    if let creatorsSetupURL = URL(string: "https://www.sony.com/electronics/support/articles/00345864") {
+                        Link(destination: creatorsSetupURL) {
+                            Label("Creators' App GPS/time setup", systemImage: "location")
+                        }
+                    }
+                    if let imagingEdgeSetupURL = URL(string: "https://support.d-imaging.sony.co.jp/app/iemobile/en/instruction/2_3_location_ios.php") {
+                        Link(destination: imagingEdgeSetupURL) {
+                            Label("Imaging Edge Mobile setup (older models)", systemImage: "arrow.up.right.square")
+                        }
+                    }
+                    Text("Enable Location Information Link and Auto Time Correction in Sony's app and on the camera. Background location permission may be needed while the phone is locked.")
                         .font(.system(size: 10, design: .rounded))
                         .foregroundStyle(Theme.textSecondary)
                 }

@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 env:
-  VERSION: "1.7.0"
+  VERSION: "1.8.0"
 
 jobs:
   build:
@@ -139,7 +139,8 @@ jobs:
             - Camera settings explorer for EXIF camera, lens, shutter, aperture, focal length and ISO comparisons across keepers and rejects
             - On-device car-number suggestions with manual confirmation before tagging
             - Burst Assist for configurable capture-time grouping and advisory sharpness, exposure and center-versus-edge motion scoring
-            - Sony GPS/time setup guide for Imaging Edge Mobile; direct Bluetooth pairing is handled by Sony's app
+            - Sony GPS/time setup links for Creators' App on newer supported bodies and Imaging Edge Mobile on older models
             - Camera Clock corrections per event and camera, with corrected GPX-match previews that leave source photos and EXIF unchanged
+            - Clear App Cache from Denoise settings, without removing photos, exports, events, sessions, servers or credentials
             - Improved Cull & Review filter alignment and balanced view-toggle / Burst Assist controls
             - GPX imports now support coordinate-only tracks without timestamps; route display works while time-based photo matching remains limited to timestamped points

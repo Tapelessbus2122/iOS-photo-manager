@@ -5,6 +5,10 @@ import UIKit
 enum Thumbnails {
     private static let cache = NSCache<NSString, UIImage>()
 
+    static func clearCache() {
+        cache.removeAllObjects()
+    }
+
     static func load(url: URL, maxPixel: CGFloat = 240) -> UIImage? {
         if let cached = cache.object(forKey: url.path as NSString) { return cached }
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
@@ -54,11 +58,16 @@ struct DenoiseView: View {
         .background(Theme.background)
         .navigationTitle("Denoise")
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
                 NavigationLink {
                     BrowserView(location: .local, path: LocalStore.exports.path)
                 } label: {
                     Image(systemName: "folder")
+                }
+                NavigationLink {
+                    AppSettingsView()
+                } label: {
+                    Image(systemName: "gearshape")
                 }
             }
         }

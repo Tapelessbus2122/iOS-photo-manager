@@ -37,6 +37,18 @@ final class ExternalDriveIndex {
         snapshot(for: drive) != nil
     }
 
+    func clearCachedIndexes() throws {
+        snapshots.removeAll()
+        let directory = indexDirectory
+        guard FileManager.default.fileExists(atPath: directory.path) else { return }
+        do {
+            try FileManager.default.removeItem(at: directory)
+        } catch {
+            AppDiagnostics.recordError("external_drive.index_cache_clear_failed", error: error)
+            throw error
+        }
+    }
+
     func ensureIndexed(_ drive: ExternalDrive) async throws {
         let root = try ExternalDriveStore.shared.beginAccess(drive)
         defer { ExternalDriveStore.shared.endAccess(drive) }

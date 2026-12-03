@@ -52,6 +52,12 @@ final class ModelCache: @unchecked Sendable {
         models[key] = loaded
         return loaded
     }
+
+    func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        models.removeAll()
+    }
 }
 
 /// Copies picked files into the app's own storage. Files chosen in the system
