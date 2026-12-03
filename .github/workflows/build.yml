@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 env:
-  VERSION: "1.9.1"
+  VERSION: "1.9.2"
 
 jobs:
   build:
@@ -130,6 +130,7 @@ jobs:
             - External drive (USB-C / Lightning SSD) support: add a drive once and browse, copy, move, rename, delete and import files directly on it. PhotoForge warns when the install's signature or LiveContainer settings will stop iOS from handing it the drive
             - File browser with copy/move/rename/delete in local storage, external drives and transfers to SMB shares, FTP, SFTP and WebDAV
             - Photo review with full-screen zoom, EXIF/GPS details, ratings, reject flags, searchable motorsport tags, GPX route matching, side-by-side comparison, batch rename, and capture-date imports
+            - Photo details support horizontal browsing, full-resolution full-screen viewing, and swipe-down dismissal when zoomed out
             - Motorsport event/session catalog with hash-based import deduplication, color-label culling, reusable car/driver metadata presets, rename templates, XMP sidecars, and SHA-256-verified dual-destination backups
             - External-drive RAW files can be queued for denoising directly from the file browser; photo grids can be scoped to the current folder, its subfolders, or the drive root
             - Server profiles with keychain-stored credentials and verified SFTP host keys

@@ -273,6 +273,51 @@ private final class GPXParser: NSObject, XMLParserDelegate {
     }
 }
 
+struct PhotoReviewPager: View {
+    let items: [RemoteItem]
+    let location: StorageLocation
+    let gpxEventID: UUID?
+    let gpxClockOffset: TimeInterval
+
+    @State private var selectedItemID: String
+
+    init(items: [RemoteItem],
+         selectedItemID: String,
+         location: StorageLocation,
+         gpxEventID: UUID? = nil,
+         gpxClockOffset: TimeInterval = 0) {
+        self.items = items
+        self.location = location
+        self.gpxEventID = gpxEventID
+        self.gpxClockOffset = gpxClockOffset
+        _selectedItemID = State(initialValue: selectedItemID)
+    }
+
+    var body: some View {
+        Group {
+            if items.isEmpty {
+                ContentUnavailableView("No photos", systemImage: "photo")
+            } else if items.count == 1, let item = items.first {
+                PhotoReviewView(item: item,
+                                location: location,
+                                gpxEventID: gpxEventID,
+                                gpxClockOffset: gpxClockOffset)
+            } else {
+                TabView(selection: $selectedItemID) {
+                    ForEach(items) { item in
+                        PhotoReviewView(item: item,
+                                        location: location,
+                                        gpxEventID: gpxEventID,
+                                        gpxClockOffset: gpxClockOffset)
+                            .tag(item.id)
+                    }
+                }
+                .tabViewStyle(.page(indexDisplayMode: .never))
+            }
+        }
+    }
+}
+
 struct PhotoReviewView: View {
     let item: RemoteItem
     let location: StorageLocation
@@ -804,10 +849,18 @@ struct PhotoReviewView: View {
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
                 throw CocoaError(.fileReadCorruptFile)
             }
+            let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] ?? [:]
             let options: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: 4096
+                kCGImageSourceThumbnailMaxPixelSize: max(
+                    1,
+                    max(
+                        (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 4096,
+                        (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 4096
+                    )
+                ),
+                kCGImageSourceShouldCacheImmediately: true,
             ]
             guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
                 throw CocoaError(.fileReadCorruptFile)
@@ -860,6 +913,17 @@ private struct ZoomablePhotoView: View {
                             }
                             .onEnded { _ in savedOffset = offset }
                     )
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 24)
+                            .onEnded { value in
+                                let isZoomedOut = scale <= 1.01
+                                let isSwipeDown = value.translation.height > 110
+                                    && abs(value.translation.width) < value.translation.height * 0.6
+                                if isZoomedOut && isSwipeDown {
+                                    dismiss()
+                                }
+                            }
+                    )
                     .onTapGesture(count: 2) {
                         withAnimation(.easeInOut(duration: 0.2)) {
                             scale = scale > 1 ? 1 : 2.5
@@ -884,7 +948,7 @@ private struct ZoomablePhotoView: View {
                 .accessibilityLabel("Close zoomed photo")
             }
             .overlay(alignment: .bottom) {
-                Text("Pinch to zoom · Double-tap to reset")
+                Text("Swipe down to close · Pinch to zoom · Double-tap to reset")
                     .font(.system(size: 12, weight: .medium, design: .rounded))
                     .foregroundStyle(.white.opacity(0.8))
                     .padding(.bottom, 24)

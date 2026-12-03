@@ -70,7 +70,9 @@ struct DrivePhotoView: View {
                 LazyVGrid(columns: columns, spacing: 3) {
                     ForEach(filteredPhotos) { photo in
                         NavigationLink {
-                            PhotoReviewView(item: photo, location: .external(drive))
+                            PhotoReviewPager(items: filteredPhotos,
+                                             selectedItemID: photo.id,
+                                             location: .external(drive))
                         } label: {
                             DrivePhotoThumbnail(item: photo, drive: drive)
                         }

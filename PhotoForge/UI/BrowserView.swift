@@ -219,7 +219,9 @@ struct BrowserView: View {
                 if !searchText.isEmpty, model.location.drive != nil, !item.isDirectory {
                     NavigationLink {
                         if Self.isPhoto(item) {
-                            PhotoReviewView(item: item, location: model.location)
+                            PhotoReviewPager(items: displayedItems.filter(Self.isPhoto),
+                                             selectedItemID: item.id,
+                                             location: model.location)
                         } else {
                             BrowserView(location: model.location, path: RemotePath.parent(of: item.path))
                         }
@@ -250,7 +252,9 @@ struct BrowserView: View {
             .tag(item.id)
         } else if Self.isPhoto(item) {
             NavigationLink {
-                PhotoReviewView(item: item, location: model.location)
+                PhotoReviewPager(items: displayedItems.filter(Self.isPhoto),
+                                 selectedItemID: item.id,
+                                 location: model.location)
             } label: {
                 ItemRow(item: item)
             }
