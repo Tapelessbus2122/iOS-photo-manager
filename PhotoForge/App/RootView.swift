@@ -5,6 +5,7 @@ struct RootView: View {
     @EnvironmentObject private var transfers: TransferManager
     @EnvironmentObject private var backup: BackupModel
     @EnvironmentObject private var motorsport: MotorsportLibrary
+    @EnvironmentObject private var appearance: AppearanceSettings
 
     enum Tab: Hashable {
         case files
@@ -21,36 +22,40 @@ struct RootView: View {
     }
 
     var body: some View {
-        TabView(selection: $selection) {
-            NavigationStack {
-                FilesView()
-            }
-            .tabItem { Label("Files", systemImage: "folder") }
-            .tag(Tab.files)
+        ZStack {
+            AppAppearanceBackground(appearance: appearance)
+            TabView(selection: $selection) {
+                NavigationStack {
+                    FilesView()
+                }
+                .tabItem { Label("Files", systemImage: "folder") }
+                .tag(Tab.files)
 
-            NavigationStack {
-                BackupView()
-            }
-            .tabItem { Label("Transfer", systemImage: "arrow.left.arrow.right") }
-            .tag(Tab.backup)
+                NavigationStack {
+                    BackupView()
+                }
+                .tabItem { Label("Transfer", systemImage: "arrow.left.arrow.right") }
+                .tag(Tab.backup)
 
-            NavigationStack {
-                MotorsportView()
-            }
-            .tabItem { Label("Motorsport", systemImage: "flag.checkered") }
-            .tag(Tab.motorsport)
+                NavigationStack {
+                    MotorsportView()
+                }
+                .tabItem { Label("Motorsport", systemImage: "flag.checkered") }
+                .tag(Tab.motorsport)
 
-            NavigationStack {
-                DenoiseView()
-            }
-            .tabItem { Label("Denoise", systemImage: "wand.and.stars") }
-            .tag(Tab.denoise)
+                NavigationStack {
+                    DenoiseView()
+                }
+                .tabItem { Label("Denoise", systemImage: "wand.and.stars") }
+                .tag(Tab.denoise)
 
-            NavigationStack {
-                ServersView()
+                NavigationStack {
+                    ServersView()
+                }
+                .tabItem { Label("Servers", systemImage: "server.rack") }
+                .tag(Tab.servers)
             }
-            .tabItem { Label("Servers", systemImage: "server.rack") }
-            .tag(Tab.servers)
+            .background(.clear)
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             if let text = bannerText {

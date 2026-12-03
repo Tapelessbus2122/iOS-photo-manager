@@ -38,6 +38,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 
 struct DenoiseView: View {
     @EnvironmentObject private var queue: DenoiseQueue
+    @EnvironmentObject private var appearance: AppearanceSettings
     @State private var showImporter = false
     @State private var shareURL: URL?
     @State private var showShare = false
@@ -57,17 +58,14 @@ struct DenoiseView: View {
         }
         .background(Theme.background)
         .navigationTitle("Denoise")
+        .tint(appearance.accentColor)
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
+            AppSettingsToolbar()
+            ToolbarItem(placement: .topBarTrailing) {
                 NavigationLink {
                     BrowserView(location: .local, path: LocalStore.exports.path)
                 } label: {
                     Image(systemName: "folder")
-                }
-                NavigationLink {
-                    AppSettingsView()
-                } label: {
-                    Image(systemName: "gearshape")
                 }
             }
         }

@@ -1,13 +1,18 @@
 import SwiftUI
 
 enum Theme {
-    static let background = Color(red: 0.043, green: 0.047, blue: 0.055)
-    static let surface = Color(red: 0.082, green: 0.090, blue: 0.102)
-    static let surfaceRaised = Color(red: 0.114, green: 0.125, blue: 0.141)
-    static let accent = Color(red: 0.965, green: 0.651, blue: 0.235)
-    static let accentSoft = Color(red: 0.965, green: 0.651, blue: 0.235).opacity(0.16)
-    static let textPrimary = Color(white: 0.96)
-    static let textSecondary = Color(white: 0.62)
+    static var background: Color {
+        let appearance = AppearanceSettings.shared
+        return appearance.backgroundImageURL == nil
+            ? appearance.themePreset.background
+            : appearance.themePreset.background.opacity(0.52)
+    }
+    static var surface: Color { AppearanceSettings.shared.themePreset.surface }
+    static var surfaceRaised: Color { AppearanceSettings.shared.themePreset.surfaceRaised }
+    static var accent: Color { AppearanceSettings.shared.accentColor }
+    static var accentSoft: Color { accent.opacity(0.16) }
+    static var textPrimary: Color { AppearanceSettings.shared.themePreset.textPrimary }
+    static var textSecondary: Color { AppearanceSettings.shared.themePreset.textSecondary }
     static let divider = Color(white: 0.22)
     static let success = Color(red: 0.42, green: 0.80, blue: 0.55)
     static let danger = Color(red: 0.94, green: 0.42, blue: 0.40)

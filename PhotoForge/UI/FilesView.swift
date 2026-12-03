@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 struct FilesView: View {
     @EnvironmentObject private var servers: ServerStore
     @EnvironmentObject private var drives: ExternalDriveStore
+    @EnvironmentObject private var appearance: AppearanceSettings
     @State private var showDiagnosticsShare = false
     @State private var diagnosticsExportURL: URL?
     @State private var errorAlertTitle = "Something went wrong"
@@ -123,6 +124,8 @@ struct FilesView: View {
         .scrollContentBackground(.hidden)
         .background(Theme.background)
         .navigationTitle("Files")
+        .tint(appearance.accentColor)
+        .toolbar { AppSettingsToolbar() }
         .sheet(isPresented: $showDiagnosticsShare, onDismiss: { diagnosticsExportURL = nil }) {
             if let diagnosticsExportURL {
                 ShareSheet(items: [diagnosticsExportURL])

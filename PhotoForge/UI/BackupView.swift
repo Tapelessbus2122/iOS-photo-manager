@@ -6,6 +6,7 @@ struct BackupView: View {
     @EnvironmentObject private var backup: BackupModel
     @EnvironmentObject private var servers: ServerStore
     @EnvironmentObject private var drives: ExternalDriveStore
+    @EnvironmentObject private var appearance: AppearanceSettings
     @State private var showDestinationPicker = false
     @State private var confirmMove = false
 
@@ -26,6 +27,8 @@ struct BackupView: View {
         .scrollContentBackground(.hidden)
         .background(Theme.background)
         .navigationTitle(backup.mode.title)
+        .tint(appearance.accentColor)
+        .toolbar { AppSettingsToolbar() }
         .sheet(isPresented: $showDestinationPicker) {
             DestinationPicker(initial: backup.destination ?? .local,
                               initialPath: backup.destination == nil ? "/" : backup.destinationPath,

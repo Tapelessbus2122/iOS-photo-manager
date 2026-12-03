@@ -1,11 +1,75 @@
 import SwiftUI
+import PhotosUI
+import UIKit
 
 struct AppSettingsView: View {
+    @EnvironmentObject private var appearance: AppearanceSettings
+    @State private var selectedBackground: PhotosPickerItem?
     @State private var showingClearConfirmation = false
-    @State private var resultMessage: String?
+    @State private var alertTitle = "App Settings"
+    @State private var alertMessage: String?
 
     var body: some View {
         List {
+            Section("Theme") {
+                Picker("Color theme", selection: $appearance.themePreset) {
+                    ForEach(ThemePreset.allCases) { preset in
+                        Text(preset.title).tag(preset)
+                    }
+                }
+
+                ColorPicker("Accent color", selection: accentColorBinding, supportsOpacity: false)
+                if appearance.hasCustomAccent {
+                    Button("Use theme accent") {
+                        appearance.resetAccentColor()
+                    }
+                }
+            }
+
+            Section("Background") {
+                PhotosPicker(
+                    selection: $selectedBackground,
+                    matching: .images,
+                    photoLibrary: .shared()
+                ) {
+                    Label(
+                        appearance.backgroundImageURL == nil ? "Choose Background Photo" : "Change Background Photo",
+                        systemImage: "photo"
+                    )
+                }
+
+                if let url = appearance.backgroundImageURL,
+                   let image = UIImage(contentsOfFile: url.path) {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 130)
+                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Photo visibility: \(Int(appearance.backgroundOpacity * 100))%")
+                        Slider(value: $appearance.backgroundOpacity, in: 0.1...1)
+                    }
+                    .font(.system(size: 12, design: .rounded))
+                    .foregroundStyle(Theme.textSecondary)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Background blur: \(Int(appearance.backgroundBlur))")
+                        Slider(value: $appearance.backgroundBlur, in: 0...16, step: 1)
+                    }
+                    .font(.system(size: 12, design: .rounded))
+                    .foregroundStyle(Theme.textSecondary)
+
+                    Button("Remove Background Photo", role: .destructive, action: removeBackground)
+                } else {
+                    Text("Choose a photo to personalize the background across the app.")
+                        .font(.system(size: 12, design: .rounded))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+            }
+
             Section("Storage") {
                 Button(role: .destructive) {
                     showingClearConfirmation = true
@@ -28,26 +92,74 @@ struct AppSettingsView: View {
         } message: {
             Text("Cached data will be rebuilt as needed. Your photos and app data will not be deleted.")
         }
-        .alert("App Cache", isPresented: Binding(
-            get: { resultMessage != nil },
-            set: { if !$0 { resultMessage = nil } }
+        .onChange(of: selectedBackground) { _, item in
+            guard let item else { return }
+            Task { await loadBackground(item) }
+        }
+        .alert(alertTitle, isPresented: Binding(
+            get: { alertMessage != nil },
+            set: { if !$0 { alertMessage = nil } }
         )) {
-            Button("OK", role: .cancel) { resultMessage = nil }
+            Button("OK", role: .cancel) { alertMessage = nil }
         } message: {
-            Text(resultMessage ?? "")
+            Text(alertMessage ?? "")
+        }
+    }
+
+    private var accentColorBinding: Binding<Color> {
+        Binding(
+            get: { appearance.accentColor },
+            set: { appearance.setAccentColor($0) }
+        )
+    }
+
+    private func loadBackground(_ item: PhotosPickerItem) async {
+        do {
+            guard let data = try await item.loadTransferable(type: Data.self) else {
+                alertTitle = "Background Photo"
+                alertMessage = "The selected photo could not be loaded."
+                return
+            }
+            try appearance.setBackgroundImage(data: data)
+        } catch {
+            alertTitle = "Background Photo"
+            alertMessage = error.localizedDescription
+        }
+    }
+
+    private func removeBackground() {
+        do {
+            try appearance.clearBackgroundImage()
+        } catch {
+            alertTitle = "Background Photo"
+            alertMessage = error.localizedDescription
         }
     }
 
     private func clearCache() {
+        alertTitle = "App Cache"
         Thumbnails.clearCache()
         ModelCache.shared.clear()
         URLCache.shared.removeAllCachedResponses()
 
         do {
             try ExternalDriveIndex.shared.clearCachedIndexes()
-            resultMessage = "The app cache was cleared. External-drive indexes will be rebuilt when needed."
+            alertMessage = "The app cache was cleared. External-drive indexes will be rebuilt when needed."
         } catch {
-            resultMessage = "Some cached data could not be removed: \(error.localizedDescription)"
+            alertMessage = "Some cached data could not be removed: \(error.localizedDescription)"
+        }
+    }
+}
+
+struct AppSettingsToolbar: ToolbarContent {
+    var body: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            NavigationLink {
+                AppSettingsView()
+            } label: {
+                Image(systemName: "gearshape")
+            }
+            .accessibilityLabel("Settings")
         }
     }
 }

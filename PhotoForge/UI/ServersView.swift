@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ServersView: View {
     @EnvironmentObject private var servers: ServerStore
+    @EnvironmentObject private var appearance: AppearanceSettings
     @State private var draft: ServerProfile?
 
     var body: some View {
@@ -47,7 +48,9 @@ struct ServersView: View {
         .scrollContentBackground(.hidden)
         .background(Theme.background)
         .navigationTitle("Servers")
+        .tint(appearance.accentColor)
         .toolbar {
+            AppSettingsToolbar()
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     var profile = ServerProfile()

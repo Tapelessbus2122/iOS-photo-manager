@@ -10,7 +10,7 @@ PhotoForge does five things:
 4. **Incremental backup and move.** Back up or move chosen files and folders between the device, external drives and NAS servers. A scan finds the files the destination does not have yet, and only those are transferred.
 5. **Motorsport photo workflow.** Organize race weekends by event and session, import and deduplicate photos, cull with ratings and color labels, compare frames, tag drivers/cars/trackside positions, batch rename, write XMP sidecars, and make SHA-256-verified copies to two destinations.
 
-Open **Denoise → Settings** to clear cached thumbnails, loaded denoising models, external-drive indexes, and network responses. Imported photos, exports, motorsport events and sessions, server profiles, and credentials are preserved.
+Open **Settings** from the gear button on any main tab to choose a color theme, set an accent color, and personalize the app background with a photo, opacity, and blur controls. The same menu includes **Clear App Cache**; it clears cached thumbnails, loaded denoising models, external-drive indexes, and network responses while preserving imported photos, exports, motorsport events and sessions, server profiles, and credentials.
 
 ## Motorsport workflow
 

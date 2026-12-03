@@ -99,6 +99,7 @@ private enum MotorsportDeleteConfirmation {
 
 struct MotorsportView: View {
     @EnvironmentObject private var library: MotorsportLibrary
+    @EnvironmentObject private var appearance: AppearanceSettings
     @State private var showEventEditor = false
     @State private var showEditEventEditor = false
     @State private var showSessionEditor = false
@@ -213,7 +214,9 @@ struct MotorsportView: View {
             }
         }
         .navigationTitle("Motorsport")
+        .tint(appearance.accentColor)
         .toolbar {
+            AppSettingsToolbar()
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button {
