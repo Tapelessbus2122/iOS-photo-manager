@@ -33,7 +33,7 @@ struct DestinationPicker: View {
                     Menu {
                         Button {
                             switchLocation(.local)
-                        } label: { Label("On My iPhone", systemImage: "iphone") }
+                        } label: { Label(StorageLocation.local.title, systemImage: StorageLocation.local.symbol) }
                         ForEach(drives.drives) { drive in
                             Button {
                                 switchLocation(.external(drive))

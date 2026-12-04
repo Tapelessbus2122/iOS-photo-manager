@@ -86,7 +86,7 @@ struct BackupView: View {
             Menu {
                 Button {
                     backup.source = .local
-                } label: { Label("On My iPhone", systemImage: "iphone") }
+                } label: { Label(StorageLocation.local.title, systemImage: StorageLocation.local.symbol) }
                 ForEach(drives.drives) { drive in
                     Button {
                         backup.source = .external(drive)

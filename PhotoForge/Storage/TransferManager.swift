@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 enum StorageLocation: Hashable, Identifiable {
     case local
@@ -15,7 +16,8 @@ enum StorageLocation: Hashable, Identifiable {
 
     var title: String {
         switch self {
-        case .local: return "On My iPhone"
+        case .local:
+            return UIDevice.current.userInterfaceIdiom == .pad ? "On My iPad" : "On My iPhone"
         case .external(let drive): return drive.name
         case .server(let profile): return profile.displayName
         }
@@ -23,7 +25,8 @@ enum StorageLocation: Hashable, Identifiable {
 
     var symbol: String {
         switch self {
-        case .local: return "iphone"
+        case .local:
+            return UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
         case .external: return "externaldrive"
         case .server(let profile): return profile.kind.symbol
         }

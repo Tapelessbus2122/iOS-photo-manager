@@ -16,9 +16,9 @@ struct FilesView: View {
                 NavigationLink {
                     BrowserView(location: .local, path: "/")
                 } label: {
-                    LocationRow(title: "On My iPhone",
+                    LocationRow(title: StorageLocation.local.title,
                                 subtitle: "App documents and exports",
-                                symbol: "iphone",
+                                symbol: StorageLocation.local.symbol,
                                 tint: Theme.accent)
                 }
                 NavigationLink {

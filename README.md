@@ -26,7 +26,7 @@ The Motorsport and Files photo-review screens share local ratings, reject flags,
 
 Open the **Transfer** tab and choose **Back Up** or **Move** at the top:
 
-1. Under **Back up from** / **Move from**, choose the device (On My iPhone, an external drive or a server), then tap **Choose Files and Folders** and tick what to transfer. A ticked folder includes everything inside it.
+1. Under **Back up from** / **Move from**, choose this device, an external drive or a server, then tap **Choose Files and Folders** and tick what to transfer. A ticked folder includes everything inside it.
 2. Under **Back up to** / **Move to**, choose the destination device and folder.
 3. Tap **Scan**. PhotoForge walks the selection and compares it with the destination, listing each destination folder once. A file counts as already there when a file with the same name exists in the same relative place.
 4. Tap **Back Up** or **Move** to transfer only the files the destination doesn't have. Folders that don't exist yet are created.
