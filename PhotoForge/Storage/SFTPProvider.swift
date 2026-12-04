@@ -345,15 +345,50 @@ private actor SFTPAsyncLock {
 enum SSHKeyUtility {
     static func generateEd25519KeyPair(comment: String = "photoforge") -> (privateKeyPEM: String, publicKeyOpenSSH: String) {
         let key = Curve25519.Signing.PrivateKey()
-        let privateKeyPEM = key.makeSSHRepresentation(comment: comment)
-        var blob = Data()
-        appendSSHString("ssh-ed25519", to: &blob)
-        appendSSHData(key.publicKey.rawRepresentation, to: &blob)
         let suffix = comment.trimmingCharacters(in: .whitespacesAndNewlines)
+        var publicBlob = Data()
+        appendSSHString("ssh-ed25519", to: &publicBlob)
+        appendSSHData(key.publicKey.rawRepresentation, to: &publicBlob)
+        let privateKeyPEM = makeOpenSSHPrivateKeyPEM(for: key, publicBlob: publicBlob, comment: suffix)
         let publicKey = suffix.isEmpty
-            ? "ssh-ed25519 \(blob.base64EncodedString())"
-            : "ssh-ed25519 \(blob.base64EncodedString()) \(suffix)"
+            ? "ssh-ed25519 \(publicBlob.base64EncodedString())"
+            : "ssh-ed25519 \(publicBlob.base64EncodedString()) \(suffix)"
         return (privateKeyPEM, publicKey)
+    }
+
+    private static func makeOpenSSHPrivateKeyPEM(for key: Curve25519.Signing.PrivateKey,
+                                                 publicBlob: Data,
+                                                 comment: String) -> String {
+        var container = Data("openssh-key-v1\0".utf8)
+        appendSSHString("none", to: &container)     // cipher
+        appendSSHString("none", to: &container)     // kdf
+        appendSSHData(Data(), to: &container)       // kdf options
+        appendUInt32(1, to: &container)             // key count
+        appendSSHData(publicBlob, to: &container)   // public key blob
+
+        var privateSection = Data()
+        let check = UInt32.random(in: UInt32.min...UInt32.max)
+        appendUInt32(check, to: &privateSection)
+        appendUInt32(check, to: &privateSection)
+        appendSSHString("ssh-ed25519", to: &privateSection)
+        appendSSHData(key.publicKey.rawRepresentation, to: &privateSection)
+        appendSSHData(key.rawRepresentation + key.publicKey.rawRepresentation, to: &privateSection)
+        appendSSHString(comment, to: &privateSection)
+
+        var pad: UInt8 = 1
+        while privateSection.count % 8 != 0 {
+            privateSection.append(pad)
+            pad &+= 1
+        }
+        appendSSHData(privateSection, to: &container)
+
+        let base64 = container.base64EncodedString(options: [.lineLength64Characters, .endLineWithLineFeed])
+        return "-----BEGIN OPENSSH PRIVATE KEY-----\n\(base64)\n-----END OPENSSH PRIVATE KEY-----\n"
+    }
+
+    private static func appendUInt32(_ value: UInt32, to buffer: inout Data) {
+        var big = value.bigEndian
+        withUnsafeBytes(of: &big) { buffer.append(contentsOf: $0) }
     }
 
     static func publicKeyOpenSSH(fromPrivateKeyPEM pem: String) -> String? {

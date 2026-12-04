@@ -161,32 +161,30 @@ struct OpenMotorsportIntent: AppIntent {
 
 struct PhotoForgeShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
-        [
-            AppShortcut(
-                intent: QueueDenoiseIntent(),
-                phrases: [
-                    "Denoise RAW photos in \(.applicationName)",
-                    "Queue RAW files with \(.applicationName)",
-                ],
-                shortTitle: "Denoise RAWs",
-                systemImageName: "wand.and.stars"
-            ),
-            AppShortcut(
-                intent: ImportToMotorsportIntent(),
-                phrases: [
-                    "Import photos to Motorsport in \(.applicationName)",
-                ],
-                shortTitle: "Import to Motorsport",
-                systemImageName: "flag.checkered"
-            ),
-            AppShortcut(
-                intent: OpenMotorsportIntent(),
-                phrases: [
-                    "Open Motorsport in \(.applicationName)",
-                ],
-                shortTitle: "Open Motorsport",
-                systemImageName: "flag.checkered"
-            )
-        ]
+        AppShortcut(
+            intent: QueueDenoiseIntent(),
+            phrases: [
+                "Denoise RAW photos in \(.applicationName)",
+                "Queue RAW files with \(.applicationName)",
+            ],
+            shortTitle: "Denoise RAWs",
+            systemImageName: "wand.and.stars"
+        )
+        AppShortcut(
+            intent: ImportToMotorsportIntent(),
+            phrases: [
+                "Import photos to Motorsport in \(.applicationName)",
+            ],
+            shortTitle: "Import to Motorsport",
+            systemImageName: "flag.checkered"
+        )
+        AppShortcut(
+            intent: OpenMotorsportIntent(),
+            phrases: [
+                "Open Motorsport in \(.applicationName)",
+            ],
+            shortTitle: "Open Motorsport",
+            systemImageName: "flag.checkered"
+        )
     }
 }
