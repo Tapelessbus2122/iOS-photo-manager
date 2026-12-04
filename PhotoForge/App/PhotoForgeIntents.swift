@@ -1,6 +1,5 @@
 import AppIntents
 import Foundation
-import UniformTypeIdentifiers
 
 @MainActor
 final class AppNavigationState: ObservableObject {
@@ -69,7 +68,7 @@ struct QueueDenoiseIntent: AppIntent {
     static var description = IntentDescription("Copies RAW photos into PhotoForge's TreeNet denoise queue and opens the Denoise tab.")
     static var openAppWhenRun: Bool = true
 
-    @Parameter(title: "RAW Photos", supportedContentTypes: [.rawImage, .image])
+    @Parameter(title: "RAW Photos", supportedTypeIdentifiers: ["public.camera-raw-image", "public.image"])
     var photos: [IntentFile]
 
     @Parameter(title: "Model", default: .treeNetLight)
@@ -112,7 +111,7 @@ struct ImportToMotorsportIntent: AppIntent {
     static var description = IntentDescription("Imports photos into the active Motorsport event and session in PhotoForge.")
     static var openAppWhenRun: Bool = true
 
-    @Parameter(title: "Photos", supportedContentTypes: [.image, .rawImage])
+    @Parameter(title: "Photos", supportedTypeIdentifiers: ["public.image", "public.camera-raw-image"])
     var photos: [IntentFile]
 
     @Parameter(title: "Skip Duplicates", default: true)
@@ -162,30 +161,32 @@ struct OpenMotorsportIntent: AppIntent {
 
 struct PhotoForgeShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
-        AppShortcut(
-            intent: QueueDenoiseIntent(),
-            phrases: [
-                "Denoise RAW photos in \(.applicationName)",
-                "Queue RAW files with \(.applicationName)",
-            ],
-            shortTitle: "Denoise RAWs",
-            systemImageName: "wand.and.stars"
-        )
-        AppShortcut(
-            intent: ImportToMotorsportIntent(),
-            phrases: [
-                "Import photos to Motorsport in \(.applicationName)",
-            ],
-            shortTitle: "Import to Motorsport",
-            systemImageName: "flag.checkered"
-        )
-        AppShortcut(
-            intent: OpenMotorsportIntent(),
-            phrases: [
-                "Open Motorsport in \(.applicationName)",
-            ],
-            shortTitle: "Open Motorsport",
-            systemImageName: "flag.checkered"
-        )
+        [
+            AppShortcut(
+                intent: QueueDenoiseIntent(),
+                phrases: [
+                    "Denoise RAW photos in \(.applicationName)",
+                    "Queue RAW files with \(.applicationName)",
+                ],
+                shortTitle: "Denoise RAWs",
+                systemImageName: "wand.and.stars"
+            ),
+            AppShortcut(
+                intent: ImportToMotorsportIntent(),
+                phrases: [
+                    "Import photos to Motorsport in \(.applicationName)",
+                ],
+                shortTitle: "Import to Motorsport",
+                systemImageName: "flag.checkered"
+            ),
+            AppShortcut(
+                intent: OpenMotorsportIntent(),
+                phrases: [
+                    "Open Motorsport in \(.applicationName)",
+                ],
+                shortTitle: "Open Motorsport",
+                systemImageName: "flag.checkered"
+            )
+        ]
     }
 }

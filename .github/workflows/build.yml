@@ -87,7 +87,7 @@ jobs:
 
       - name: Show compile errors
         if: failure()
-        run: grep -a "error:" build.log | head -40 || true
+        run: grep -a "error:" test.log build.log 2>/dev/null | head -60 || true
 
       - name: Package unsigned IPA
         if: success()
@@ -135,7 +135,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: build-log
-          path: build.log
+          path: |
+            build.log
+            test.log
           if-no-files-found: ignore
 
       - name: Release

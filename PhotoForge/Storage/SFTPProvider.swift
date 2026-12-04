@@ -210,7 +210,7 @@ final class SFTPProvider: RemoteProvider, @unchecked Sendable {
             let localFile = try FileHandle(forReadingFrom: localURL)
             do {
                 try localFile.seek(toOffset: UInt64(startOffset))
-                let flags: SFTPFileFlags = startOffset > 0 ? [.write, .create] : [.write, .create, .truncate]
+                let flags: SFTPOpenFileFlags = startOffset > 0 ? [.write, .create] : [.write, .create, .truncate]
                 let remoteFile = try await sftp.openFile(
                     filePath: path,
                     flags: flags
