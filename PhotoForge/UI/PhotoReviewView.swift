@@ -311,14 +311,16 @@ struct PhotoReviewPager: View {
                 PhotoReviewView(item: item,
                                 location: location,
                                 gpxEventID: gpxEventID,
-                                gpxClockOffset: gpxClockOffset)
+                                gpxClockOffset: gpxClockOffset,
+                                showsToolbar: true)
             } else {
                 TabView(selection: $selectedItemID) {
                     ForEach(items) { item in
                         PhotoReviewView(item: item,
                                         location: location,
                                         gpxEventID: gpxEventID,
-                                        gpxClockOffset: gpxClockOffset)
+                                        gpxClockOffset: gpxClockOffset,
+                                        showsToolbar: selectedItemID == item.id)
                             .tag(item.id)
                     }
                 }
@@ -333,6 +335,7 @@ struct PhotoReviewView: View {
     let location: StorageLocation
     let gpxEventID: UUID?
     let gpxClockOffset: TimeInterval
+    let showsToolbar: Bool
 
     @EnvironmentObject private var queue: DenoiseQueue
     @State private var image: UIImage?
@@ -358,11 +361,13 @@ struct PhotoReviewView: View {
     init(item: RemoteItem,
          location: StorageLocation,
          gpxEventID: UUID? = nil,
-         gpxClockOffset: TimeInterval = 0) {
+         gpxClockOffset: TimeInterval = 0,
+         showsToolbar: Bool = true) {
         self.item = item
         self.location = location
         self.gpxEventID = gpxEventID
         self.gpxClockOffset = gpxClockOffset
+        self.showsToolbar = showsToolbar
     }
 
     private var isRawPhoto: Bool {
@@ -446,24 +451,26 @@ struct PhotoReviewView: View {
         .navigationTitle(item.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if isRawPhoto {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        addToDenoise()
-                    } label: {
-                        if isAddingToDenoise {
-                            ProgressView()
-                        } else {
-                            Image(systemName: "wand.and.stars")
+            if showsToolbar {
+                if isRawPhoto {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            addToDenoise()
+                        } label: {
+                            if isAddingToDenoise {
+                                ProgressView()
+                            } else {
+                                Image(systemName: "wand.and.stars")
+                            }
                         }
+                        .accessibilityLabel("Add to Denoise")
+                        .disabled(isLoading || isAddingToDenoise)
                     }
-                    .accessibilityLabel("Add to Denoise")
-                    .disabled(isLoading || isAddingToDenoise)
                 }
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button("Save") { saveAnnotation() }
-                    .disabled(isLoading)
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Save") { saveAnnotation() }
+                        .disabled(isLoading)
+                }
             }
         }
         .fullScreenCover(isPresented: $showZoomViewer, onDismiss: {
