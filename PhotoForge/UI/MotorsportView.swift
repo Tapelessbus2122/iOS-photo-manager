@@ -106,6 +106,11 @@ struct MotorsportView: View {
     @State private var showEditSessionEditor = false
     @State private var deleteConfirmation: MotorsportDeleteConfirmation?
     @State private var showImporter = false
+    @State private var showProfileImporter = false
+    @State private var showProfileExporter = false
+    @State private var profileExportURL: URL?
+    @State private var pendingProfile: MotorsportProfile?
+    @State private var showProfileImportConfirmation = false
     @State private var pendingImport: MotorsportImportPlan?
     @State private var showDuplicateImportDialog = false
     @State private var showMetadataEditor = false
@@ -199,6 +204,7 @@ struct MotorsportView: View {
             }
             eventSection
             ingestSection
+            profileSection
             cullingSection
             photoSection
         }
@@ -426,6 +432,38 @@ struct MotorsportView: View {
             } catch {
                 library.errorMessage = error.localizedDescription
             }
+        }
+    }
+
+    private func exportMotorsportProfile() {
+        do {
+            profileExportURL = try library.makeProfileExportFile()
+            showProfileExporter = true
+        } catch {
+            library.errorMessage = error.localizedDescription
+        }
+    }
+
+    private func finishProfileExport() {
+        showProfileExporter = false
+        guard let profileExportURL else { return }
+        self.profileExportURL = nil
+        do {
+            try FileManager.default.removeItem(at: profileExportURL)
+        } catch {
+            library.errorMessage = "The profile was exported, but its temporary file could not be removed: \(error.localizedDescription)"
+        }
+    }
+
+    private func importMotorsportProfile() {
+        guard let profile = pendingProfile else { return }
+        pendingProfile = nil
+        do {
+            let summary = try library.importProfile(profile)
+            library.statusMessage = summary.message
+            library.errorMessage = nil
+        } catch {
+            library.errorMessage = error.localizedDescription
         }
     }
 
@@ -700,6 +738,58 @@ struct MotorsportView: View {
             SectionLabel(text: "Ingest & verified backup")
         } footer: {
             Text("Imports are copy-only, checked for duplicates across the Motorsport library, and SHA-256 verified. Backups preserve originals and are written under Motorsport / Event / Session on both selected destinations.")
+        }
+    }
+
+    private var profileSection: some View {
+        Section {
+            Button {
+                exportMotorsportProfile()
+            } label: {
+                Label("Export Motorsport Profile", systemImage: "square.and.arrow.up")
+            }
+            .disabled(library.events.isEmpty || library.isBackingUp || library.isImporting)
+            .sheet(isPresented: $showProfileExporter) {
+                if let profileExportURL {
+                    DocumentExporter(documentURL: profileExportURL, onFinish: finishProfileExport)
+                }
+            }
+
+            Button {
+                showProfileImporter = true
+            } label: {
+                Label("Import Motorsport Profile", systemImage: "square.and.arrow.down")
+            }
+            .disabled(library.isBackingUp || library.isImporting || pendingProfile != nil)
+            .sheet(isPresented: $showProfileImporter) {
+                DocumentPicker(multiple: false, onPick: { urls in
+                    showProfileImporter = false
+                    Task {
+                        defer { cleanupPickedFileCopies(urls) }
+                        guard let url = urls.first else { return }
+                        do {
+                            pendingProfile = try library.loadProfile(from: url)
+                            showProfileImportConfirmation = true
+                        } catch {
+                            library.errorMessage = error.localizedDescription
+                        }
+                    }
+                }, onCancel: { showProfileImporter = false })
+            }
+            .confirmationDialog("Import Motorsport profile?",
+                                isPresented: $showProfileImportConfirmation,
+                                titleVisibility: .visible) {
+                Button("Import & Merge") { importMotorsportProfile() }
+                Button("Cancel", role: .cancel) { pendingProfile = nil }
+            } message: {
+                Text("Imports \(pendingProfile?.events.count ?? 0) events, sessions, annotations, trackside pins, GPX routes, and camera clock offsets. Matching IDs are merged; local-only events and data are kept. Photo files are not included.")
+            }
+
+            Text("Transfer all event and map setup to another device with a profile file. Photos aren't included.")
+                .font(.system(size: 12, design: .rounded))
+                .foregroundStyle(Theme.textSecondary)
+        } header: {
+            SectionLabel(text: "Motorsport profile")
         }
     }
 

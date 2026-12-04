@@ -178,6 +178,101 @@ struct MotorsportBackupSummary {
     var failures: [String] = []
 }
 
+struct MotorsportProfile: Codable {
+    static let formatIdentifier = "com.tapelessbus.photoforge.motorsport-profile"
+    static let currentVersion = 1
+
+    let format: String
+    let version: Int
+    let exportedAt: Date
+    let events: [MotorsportEvent]
+    let tracksidePins: [String: [MotorsportPositionPin]]
+    let gpxTracks: [String: [GPXTrackPoint]]
+    let cameraClockOffsets: [String: [String: Int]]
+
+    init(events: [MotorsportEvent],
+         tracksidePins: [String: [MotorsportPositionPin]],
+         gpxTracks: [String: [GPXTrackPoint]],
+         cameraClockOffsets: [String: [String: Int]]) {
+        format = Self.formatIdentifier
+        version = Self.currentVersion
+        exportedAt = Date()
+        self.events = events
+        self.tracksidePins = tracksidePins
+        self.gpxTracks = gpxTracks
+        self.cameraClockOffsets = cameraClockOffsets
+    }
+
+    func validate() throws {
+        guard format == Self.formatIdentifier else {
+            throw RemoteError.protocolError("This file is not a PhotoForge Motorsport profile.")
+        }
+        guard version == Self.currentVersion else {
+            throw RemoteError.protocolError("This Motorsport profile version is not supported.")
+        }
+        guard !events.isEmpty else {
+            throw RemoteError.protocolError("This Motorsport profile contains no events.")
+        }
+
+        let eventIDs = events.map(\.id)
+        guard Set(eventIDs).count == eventIDs.count else {
+            throw RemoteError.protocolError("This Motorsport profile contains duplicate events.")
+        }
+        for event in events {
+            let sessionIDs = event.sessions.map(\.id)
+            guard Set(sessionIDs).count == sessionIDs.count else {
+                throw RemoteError.protocolError("Event “\(event.name)” contains duplicate sessions.")
+            }
+        }
+
+        let allowedEventKeys = Set(eventIDs.map(\.uuidString))
+        let metadataKeys = Set(tracksidePins.keys)
+            .union(gpxTracks.keys)
+            .union(cameraClockOffsets.keys)
+        guard metadataKeys.isSubset(of: allowedEventKeys) else {
+            throw RemoteError.protocolError("This Motorsport profile contains data for an unknown event.")
+        }
+        for pin in tracksidePins.values.flatMap({ $0 }) {
+            guard pin.latitude.isFinite, (-90...90).contains(pin.latitude),
+                  pin.longitude.isFinite, (-180...180).contains(pin.longitude) else {
+                throw RemoteError.protocolError("This Motorsport profile contains an invalid map pin.")
+            }
+        }
+        for points in gpxTracks.values {
+            guard !points.isEmpty else {
+                throw RemoteError.protocolError("This Motorsport profile contains an empty GPX route.")
+            }
+            for point in points {
+                guard point.latitude.isFinite, (-90...90).contains(point.latitude),
+                      point.longitude.isFinite, (-180...180).contains(point.longitude) else {
+                    throw RemoteError.protocolError("This Motorsport profile contains an invalid GPX route.")
+                }
+            }
+        }
+        for offsets in cameraClockOffsets.values {
+            guard offsets.values.allSatisfy({ (-86_400...86_400).contains($0) }) else {
+                throw RemoteError.protocolError("This Motorsport profile contains an invalid camera clock offset.")
+            }
+        }
+    }
+}
+
+struct MotorsportProfileImportSummary {
+    let addedEvents: Int
+    let mergedEvents: Int
+    let importedPins: Int
+    let importedRoutes: Int
+    let importedClockOffsets: Int
+
+    var message: String {
+        let addedLabel = addedEvents == 1 ? "new event" : "new events"
+        let mergedLabel = mergedEvents == 1 ? "existing event merged" : "existing events merged"
+        return "Profile imported: \(addedEvents) \(addedLabel), \(mergedEvents) \(mergedLabel), "
+            + "\(importedPins) map pins, \(importedRoutes) GPX routes, and "
+            + "\(importedClockOffsets) camera clock offsets."
+    }
+}
+
 private enum MotorsportFileError: LocalizedError {
     case noEventOrSession
     case invalidTemplate(String)
@@ -285,6 +380,135 @@ final class MotorsportLibrary: ObservableObject {
 
     var selectedSession: MotorsportSession? {
         selectedEvent?.sessions.first { $0.id == selectedSessionID }
+    }
+
+    func makeProfileExportFile() throws -> URL {
+        guard !events.isEmpty else {
+            throw RemoteError.protocolError("Create a Motorsport event before exporting a profile.")
+        }
+
+        var gpxTracks: [String: [GPXTrackPoint]] = [:]
+        for event in events {
+            let points = try GPXTrackStore.load(forEventID: event.id)
+            if !points.isEmpty {
+                gpxTracks[event.id.uuidString] = points
+            }
+        }
+        let profile = MotorsportProfile(events: events,
+                                        tracksidePins: pinsByEvent,
+                                        gpxTracks: gpxTracks,
+                                        cameraClockOffsets: clockOffsetsByEvent)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(profile)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PhotoForge-Motorsport-Profile-\(UUID().uuidString).json")
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+
+    func loadProfile(from url: URL) throws -> MotorsportProfile {
+        let profile = try JSONDecoder().decode(MotorsportProfile.self, from: Data(contentsOf: url))
+        try profile.validate()
+        return profile
+    }
+
+    func importProfile(_ profile: MotorsportProfile) throws -> MotorsportProfileImportSummary {
+        try profile.validate()
+        guard !isBackingUp, !isImporting else {
+            throw RemoteError.protocolError("Wait for the current Motorsport operation to finish before importing a profile.")
+        }
+
+        isImporting = true
+        importStatus = "Importing Motorsport profile…"
+        defer {
+            isImporting = false
+            importStatus = ""
+        }
+
+        var updatedEvents = events
+        var addedEvents = 0
+        var mergedEvents = 0
+        for importedEvent in profile.events {
+            if let index = updatedEvents.firstIndex(where: { $0.id == importedEvent.id }) {
+                var sessions = updatedEvents[index].sessions
+                for importedSession in importedEvent.sessions {
+                    if let sessionIndex = sessions.firstIndex(where: { $0.id == importedSession.id }) {
+                        var mergedSession = importedSession
+                        mergedSession.annotations = sessions[sessionIndex].annotations
+                            .merging(importedSession.annotations) { _, imported in imported }
+                        sessions[sessionIndex] = mergedSession
+                    } else {
+                        sessions.append(importedSession)
+                    }
+                }
+                var mergedEvent = importedEvent
+                mergedEvent.sessions = sessions
+                updatedEvents[index] = mergedEvent
+                mergedEvents += 1
+            } else {
+                updatedEvents.append(importedEvent)
+                addedEvents += 1
+            }
+        }
+
+        var updatedPins = pinsByEvent
+        var importedPins = 0
+        for (eventKey, importedEventPins) in profile.tracksidePins {
+            var pins = updatedPins[eventKey] ?? []
+            for importedPin in importedEventPins {
+                if let index = pins.firstIndex(where: { $0.id == importedPin.id }) {
+                    pins[index] = importedPin
+                } else {
+                    pins.append(importedPin)
+                }
+                importedPins += 1
+            }
+            updatedPins[eventKey] = pins
+        }
+
+        var updatedClockOffsets = clockOffsetsByEvent
+        var importedClockOffsets = 0
+        for (eventKey, importedOffsets) in profile.cameraClockOffsets {
+            var offsets = updatedClockOffsets[eventKey] ?? [:]
+            for (cameraID, offset) in importedOffsets {
+                offsets[cameraID] = offset
+                importedClockOffsets += 1
+            }
+            updatedClockOffsets[eventKey] = offsets
+        }
+
+        for (eventKey, points) in profile.gpxTracks {
+            guard let eventID = UUID(uuidString: eventKey) else {
+                throw RemoteError.protocolError("This Motorsport profile contains an invalid event identifier.")
+            }
+            try GPXTrackStore.save(points, forEventID: eventID)
+        }
+        try persistTracksidePins(updatedPins)
+        try persistCameraClockOffsets(updatedClockOffsets)
+        try persist(updatedEvents)
+
+        events = updatedEvents
+        pinsByEvent = updatedPins
+        clockOffsetsByEvent = updatedClockOffsets
+        if let selectedEventID,
+           let selectedEvent = updatedEvents.first(where: { $0.id == selectedEventID }) {
+            if !selectedEvent.sessions.contains(where: { $0.id == selectedSessionID }) {
+                selectedSessionID = selectedEvent.sessions.first?.id
+            }
+        } else {
+            selectedEventID = profile.events.first?.id ?? updatedEvents.first?.id
+            selectedSessionID = updatedEvents.first(where: { $0.id == selectedEventID })?.sessions.first?.id
+        }
+        cameraClockOffsets = selectedEventID.flatMap { updatedClockOffsets[$0.uuidString] } ?? [:]
+        try loadTracksideData(for: selectedEventID)
+        try refreshPhotos()
+
+        return MotorsportProfileImportSummary(addedEvents: addedEvents,
+                                              mergedEvents: mergedEvents,
+                                              importedPins: importedPins,
+                                              importedRoutes: profile.gpxTracks.count,
+                                              importedClockOffsets: importedClockOffsets)
     }
 
     var bannerText: String? {
@@ -1422,14 +1646,22 @@ final class MotorsportLibrary: ObservableObject {
     }
 
     private func persistTracksidePins() throws {
+        try persistTracksidePins(pinsByEvent)
+    }
+
+    private func persistTracksidePins(_ pins: [String: [MotorsportPositionPin]]) throws {
         try fileManager.createDirectory(at: Self.libraryRoot, withIntermediateDirectories: true)
-        let data = try JSONEncoder().encode(pinsByEvent)
+        let data = try JSONEncoder().encode(pins)
         try data.write(to: Self.tracksidePinsURL, options: .atomic)
     }
 
     private func persistCameraClockOffsets() throws {
+        try persistCameraClockOffsets(clockOffsetsByEvent)
+    }
+
+    private func persistCameraClockOffsets(_ offsets: [String: [String: Int]]) throws {
         try fileManager.createDirectory(at: Self.libraryRoot, withIntermediateDirectories: true)
-        let data = try JSONEncoder().encode(clockOffsetsByEvent)
+        let data = try JSONEncoder().encode(offsets)
         try data.write(to: Self.cameraClockOffsetsURL, options: .atomic)
     }
 
@@ -1453,6 +1685,10 @@ final class MotorsportLibrary: ObservableObject {
     }
 
     private func persist() throws {
+        try persist(events)
+    }
+
+    private func persist(_ events: [MotorsportEvent]) throws {
         try fileManager.createDirectory(at: Self.libraryRoot, withIntermediateDirectories: true)
         let data = try JSONEncoder().encode(events)
         try data.write(to: Self.catalogURL, options: .atomic)

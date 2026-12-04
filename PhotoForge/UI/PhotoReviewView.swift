@@ -183,6 +183,16 @@ enum GPXTrackStore {
         return parserDelegate.points
     }
 
+    static func save(_ points: [GPXTrackPoint], forEventID eventID: UUID) throws {
+        guard !points.isEmpty else {
+            throw RemoteError.protocolError("A GPX route must contain at least one track point.")
+        }
+        let trackURL = trackURL(forEventID: eventID)
+        try FileManager.default.createDirectory(at: trackURL.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try JSONEncoder().encode(points).write(to: trackURL, options: .atomic)
+    }
+
     static func removeTrack(forEventID eventID: UUID) throws {
         let url = trackURL(forEventID: eventID)
         guard FileManager.default.fileExists(atPath: url.path) else { return }

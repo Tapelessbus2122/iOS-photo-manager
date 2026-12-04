@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 env:
-  VERSION: "1.9.5"
+  VERSION: "1.9.6"
 
 jobs:
   build:
@@ -133,6 +133,8 @@ jobs:
             - Photo details support horizontal browsing, full-resolution full-screen viewing, and swipe-down dismissal when zoomed out
             - Local storage is labeled On My iPhone or On My iPad according to the device
             - Improved Motorsport photo-import picker presentation and clarified when a session must be selected
+            - Portable Motorsport profiles export/import events, sessions, annotations, trackside pins, GPX routes, and camera clock offsets between devices
+            - Clear Exported Files from Settings removes the contents of Files → Exports without affecting photos or backups
             - Motorsport event/session catalog with hash-based import deduplication, color-label culling, reusable car/driver metadata presets, rename templates, XMP sidecars, and SHA-256-verified dual-destination backups
             - External-drive RAW files can be queued for denoising directly from the file browser; photo grids can be scoped to the current folder, its subfolders, or the drive root
             - Server profiles with keychain-stored credentials and verified SFTP host keys
