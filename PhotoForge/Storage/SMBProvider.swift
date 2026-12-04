@@ -3,6 +3,7 @@ import Foundation
 
 final class SMBProvider: RemoteProvider, @unchecked Sendable {
     let kind: ServerKind = .smb
+    var supportsResumableUpload: Bool { true }
 
     private let profile: ServerProfile
     private let password: String
@@ -107,6 +108,26 @@ final class SMBProvider: RemoteProvider, @unchecked Sendable {
         progress(1)
     }
 
+    func fileSize(at path: String) async throws -> Int64? {
+        let (share, inner) = split(path)
+        guard let share else { return nil }
+        let manager = try await shareManager(for: share)
+        guard let attributes = try? await manager.attributesOfItem(atPath: inner),
+              let size = attributes[.fileSizeKey] as? NSNumber else {
+            return nil
+        }
+        return size.int64Value
+    }
+
+    func downloadRange(path: String, offset: Int64, length: Int) async throws -> Data {
+        guard length > 0, offset >= 0 else { return Data() }
+        let (share, inner) = split(path)
+        guard let share else { throw RemoteError.notFound(path) }
+        let manager = try await shareManager(for: share)
+        let range = UInt64(offset)..<UInt64(offset + Int64(length))
+        return try await manager.contents(atPath: inner, range: range, progress: { _, _ in true })
+    }
+
     func upload(localURL: URL, to path: String, progress: @escaping @Sendable (Double) -> Void) async throws {
         let (share, inner) = split(path)
         guard let share else { throw RemoteError.connection("choose a share first") }
@@ -115,6 +136,33 @@ final class SMBProvider: RemoteProvider, @unchecked Sendable {
         try await manager.uploadItem(at: localURL, toPath: inner) { written in
             progress(total > 0 ? min(1, Double(written) / total) : 0)
             return true
+        }
+        progress(1)
+    }
+
+    func uploadResuming(localURL: URL, to path: String, offset: Int64, progress: @escaping @Sendable (Double) -> Void) async throws {
+        guard offset > 0 else {
+            try await upload(localURL: localURL, to: path, progress: progress)
+            return
+        }
+        let (share, inner) = split(path)
+        guard let share else { throw RemoteError.connection("choose a share first") }
+        let manager = try await shareManager(for: share)
+        let total = (try? FileManager.default.attributesOfItem(atPath: localURL.path)[.size] as? NSNumber)?.doubleValue ?? 0
+        let handle = try FileHandle(forReadingFrom: localURL)
+        defer { try? handle.close() }
+        try handle.seek(toOffset: UInt64(offset))
+
+        var currentOffset = offset
+        let chunkSize = 512 * 1024
+        while true {
+            let chunk = try handle.read(upToCount: chunkSize) ?? Data()
+            guard !chunk.isEmpty else { break }
+            try await manager.append(data: chunk, toPath: inner, offset: currentOffset) { _ in true }
+            currentOffset += Int64(chunk.count)
+            if total > 0 {
+                progress(min(1, Double(currentOffset) / total))
+            }
         }
         progress(1)
     }

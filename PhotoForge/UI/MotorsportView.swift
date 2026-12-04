@@ -99,6 +99,7 @@ private enum MotorsportDeleteConfirmation {
 
 struct MotorsportView: View {
     @EnvironmentObject private var library: MotorsportLibrary
+    @EnvironmentObject private var denoiseQueue: DenoiseQueue
     @EnvironmentObject private var appearance: AppearanceSettings
     @State private var showEventEditor = false
     @State private var showEditEventEditor = false
@@ -121,6 +122,8 @@ struct MotorsportView: View {
     @State private var showClockCalibration = false
     @State private var showSettingsExplorer = false
     @State private var showCarNumberSuggestions = false
+    @State private var showEntryList = false
+    @State private var denoiseQueueMessage: String?
     @State private var previewPhoto: MotorsportPhoto?
     @State private var destinationSlot: BackupDestinationSlot?
     @State private var firstDestination: MotorsportBackupTarget?
@@ -169,6 +172,20 @@ struct MotorsportView: View {
 
     private var selectedPhotos: [MotorsportPhoto] {
         library.photos.filter { selectedPhotoIDs.contains($0.id) }
+    }
+
+    private var keeperRawPhotos: [MotorsportPhoto] {
+        library.photos.filter {
+            !$0.metadata.rejected
+                && $0.metadata.rating >= 4
+                && ImportedFileStore.denoisableExtensions.contains($0.url.pathExtension.uppercased())
+        }
+    }
+
+    private var selectedRawPhotos: [MotorsportPhoto] {
+        selectedPhotos.filter {
+            ImportedFileStore.denoisableExtensions.contains($0.url.pathExtension.uppercased())
+        }
     }
 
     private var selectedRatingTitle: String {
@@ -236,6 +253,12 @@ struct MotorsportView: View {
                         Label("New Session", systemImage: "flag.checkered")
                     }
                     .disabled(library.selectedEvent == nil)
+                    Button {
+                        showEntryList = true
+                    } label: {
+                        Label("Entry List (\(library.currentRoster.count))", systemImage: "list.bullet.rectangle")
+                    }
+                    .disabled(library.selectedEvent == nil)
                     Divider()
                     Button {
                         showSettingsExplorer = true
@@ -249,6 +272,12 @@ struct MotorsportView: View {
                         Label("Suggest Car Numbers", systemImage: "text.viewfinder")
                     }
                     .disabled(selectedPhotos.isEmpty)
+                    Button {
+                        queueForDenoise(keeperRawPhotos, label: "4★+ keeper")
+                    } label: {
+                        Label("Denoise Keepers (4★+ RAWs)", systemImage: "wand.and.stars")
+                    }
+                    .disabled(keeperRawPhotos.isEmpty)
                     Divider()
                     Button {
                         selectionMode.toggle()
@@ -369,6 +398,9 @@ struct MotorsportView: View {
         .sheet(isPresented: $showCarNumberSuggestions) {
             MotorsportCarNumberSuggestionsView(photos: selectedPhotos)
         }
+        .sheet(isPresented: $showEntryList) {
+            MotorsportEntryListView()
+        }
         .sheet(item: $previewPhoto, onDismiss: refreshPhotosAfterReview) { photo in
             MotorsportSinglePhotoView(photoIDs: library.photos.map(\.id),
                                        initialPhotoID: photo.id,
@@ -398,6 +430,12 @@ struct MotorsportView: View {
             Button("OK", role: .cancel) { library.errorMessage = nil }
         } message: {
             Text(library.errorMessage ?? "")
+        }
+        .alert("Denoise Queue", isPresented: Binding(get: { denoiseQueueMessage != nil },
+                                                     set: { if !$0 { denoiseQueueMessage = nil } })) {
+            Button("OK", role: .cancel) { denoiseQueueMessage = nil }
+        } message: {
+            Text(denoiseQueueMessage ?? "")
         }
         .confirmationDialog(deleteConfirmation?.title ?? "Delete Motorsport item?",
                             isPresented: Binding(get: { deleteConfirmation != nil },
@@ -643,6 +681,23 @@ struct MotorsportView: View {
                         }
                         .disabled(library.selectedEvent == nil)
                     }
+                    Button {
+                        showEntryList = true
+                    } label: {
+                        HStack {
+                            Label("Entry List", systemImage: "list.bullet.rectangle")
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .foregroundStyle(Theme.textPrimary)
+                            Spacer()
+                            Pill(
+                                text: event.roster.isEmpty
+                                    ? "Import CSV / JSON"
+                                    : "\(event.roster.count) car\(event.roster.count == 1 ? "" : "s")",
+                                tone: event.roster.isEmpty ? Theme.textSecondary : Theme.accent
+                            )
+                        }
+                    }
+                    .buttonStyle(.plain)
                 }
             }
         } header: {
@@ -991,6 +1046,12 @@ struct MotorsportView: View {
 
             Menu {
                 Button {
+                    queueForDenoise(selectedPhotos, label: "selected")
+                } label: {
+                    Label("Denoise Selected RAWs", systemImage: "wand.and.stars")
+                }
+                .disabled(selectedRawPhotos.isEmpty)
+                Button {
                     perform {
                         try library.writeXMP(photoIDs: selectedPhotoIDs)
                     }
@@ -1059,6 +1120,39 @@ struct MotorsportView: View {
 
     private func destination(for slot: BackupDestinationSlot) -> MotorsportBackupTarget? {
         slot == .first ? firstDestination : secondDestination
+    }
+
+    private func queueForDenoise(_ photos: [MotorsportPhoto], label: String) {
+        let rawPhotos = photos.filter {
+            ImportedFileStore.denoisableExtensions.contains($0.url.pathExtension.uppercased())
+        }
+        guard !rawPhotos.isEmpty else {
+            denoiseQueueMessage = "No supported RAW files found in the \(label) photos."
+            return
+        }
+
+        let beforeCount = denoiseQueue.jobs.count
+        var xmpByURL: [URL: Data] = [:]
+        for photo in rawPhotos {
+            if let data = library.xmpData(for: photo) {
+                xmpByURL[photo.url] = data
+            }
+        }
+        denoiseQueue.add(urls: rawPhotos.map(\.url), xmpByURL: xmpByURL)
+        let addedCount = denoiseQueue.jobs.count - beforeCount
+        let skippedNonRaw = photos.count - rawPhotos.count
+
+        var parts: [String] = []
+        if addedCount > 0 {
+            parts.append("Queued \(addedCount) RAW photo\(addedCount == 1 ? "" : "s") with Motorsport XMP metadata.")
+        } else {
+            parts.append("All \(rawPhotos.count) matching RAW photo\(rawPhotos.count == 1 ? "" : "s") are already in the Denoise queue.")
+        }
+        if skippedNonRaw > 0 {
+            parts.append("Skipped \(skippedNonRaw) non-RAW file\(skippedNonRaw == 1 ? "" : "s").")
+        }
+        parts.append("Open the Denoise tab to start the batch.")
+        denoiseQueueMessage = parts.joined(separator: " ")
     }
 
     private func toggleSelection(_ id: String) {
@@ -1407,11 +1501,47 @@ private struct MotorsportMetadataEditor: View {
                     }
                     .disabled(presetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                TextField("Driver", text: $metadata.driver)
-                TextField("Car number", text: $metadata.carNumber)
-                    .keyboardType(.numberPad)
-                TextField("Class", text: $metadata.carClass)
-                TextField("Photographer position / corner", text: $metadata.position)
+                if !library.currentRoster.isEmpty {
+                    Section("Entry list") {
+                        Menu {
+                            ForEach(library.currentRoster) { entry in
+                                Button("#\(entry.carNumber) · \(entry.displaySummary.isEmpty ? "No details" : entry.displaySummary)") {
+                                    metadata.carNumber = entry.carNumber
+                                    if !entry.driver.isEmpty { metadata.driver = entry.driver }
+                                    if !entry.carClass.isEmpty { metadata.carClass = entry.carClass }
+                                }
+                            }
+                        } label: {
+                            Label("Pick Car from Entry List (\(library.currentRoster.count))",
+                                  systemImage: "list.bullet.rectangle")
+                        }
+                    }
+                }
+                Section("Tags") {
+                    TextField("Driver", text: $metadata.driver)
+                    TextField("Car number", text: $metadata.carNumber)
+                        .keyboardType(.numbersAndPunctuation)
+                    if let match = library.rosterEntry(forCarNumber: metadata.carNumber),
+                       (!match.driver.isEmpty && match.driver != metadata.driver)
+                        || (!match.carClass.isEmpty && match.carClass != metadata.carClass) {
+                        HStack(spacing: 8) {
+                            Text("Entry list: #\(match.carNumber)\(match.displaySummary.isEmpty ? "" : " · \(match.displaySummary)")")
+                                .font(.system(size: 11, design: .rounded))
+                                .foregroundStyle(Theme.accent)
+                                .lineLimit(2)
+                            Spacer()
+                            Button("Fill") {
+                                if !match.driver.isEmpty { metadata.driver = match.driver }
+                                if !match.carClass.isEmpty { metadata.carClass = match.carClass }
+                            }
+                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+                            .buttonStyle(.borderedProminent)
+                            .tint(Theme.accent)
+                        }
+                    }
+                    TextField("Class", text: $metadata.carClass)
+                    TextField("Photographer position / corner", text: $metadata.position)
+                }
             }
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
@@ -1502,38 +1632,23 @@ private struct MotorsportRenameSheet: View {
 }
 
 private struct MotorsportComparisonView: View {
-    @Environment(\.dismiss) private var dismiss
     let photos: [MotorsportPhoto]
+
+    private var compareItems: [RemoteItem] {
+        photos.map { photo in
+            RemoteItem(name: photo.url.lastPathComponent,
+                       path: photo.url.path,
+                       isDirectory: false,
+                       size: 0,
+                       modified: photo.captureDate)
+        }
+    }
 
     var body: some View {
         NavigationStack {
-            GeometryReader { geometry in
-                Group {
-                    if geometry.size.width >= 700 {
-                        HStack(alignment: .top, spacing: 12) {
-                            ForEach(photos) { photo in
-                                MotorsportPreviewTile(photo: photo)
-                            }
-                        }
-                    } else {
-                        VStack(spacing: 12) {
-                            ForEach(photos) { photo in
-                                MotorsportPreviewTile(photo: photo)
-                            }
-                        }
-                    }
-                }
-                .padding()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .background { AppAppearanceBackground(appearance: .shared) }
-            .navigationTitle("Compare Frames")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
-                }
-            }
+            PhotoCompareView(items: compareItems,
+                             location: .local,
+                             title: "Compare Frames")
         }
     }
 }
@@ -1546,6 +1661,9 @@ private struct MotorsportSinglePhotoView: View {
     let eventID: UUID?
 
     @State private var currentPhotoID: String
+    @State private var showHistogram = false
+    @State private var showClipping = false
+    @State private var showFocusPeaking = false
 
     init(photoIDs: [String], initialPhotoID: String, eventID: UUID?) {
         self.photoIDs = photoIDs
@@ -1568,11 +1686,22 @@ private struct MotorsportSinglePhotoView: View {
                 if let photo = currentPhoto {
                     ScrollView {
                         VStack(spacing: 16) {
-                            MotorsportPreviewTile(photo: photo)
-                                .gesture(DragGesture(minimumDistance: 35).onEnded { value in
-                                    if value.translation.width < -40 { move(by: 1) }
-                                    if value.translation.width > 40 { move(by: -1) }
-                                })
+                            MotorsportPreviewTile(
+                                photo: photo,
+                                showHistogram: showHistogram,
+                                showClipping: showClipping,
+                                showFocusPeaking: showFocusPeaking
+                            )
+                            .gesture(DragGesture(minimumDistance: 35).onEnded { value in
+                                if value.translation.width < -40 { move(by: 1) }
+                                if value.translation.width > 40 { move(by: -1) }
+                            })
+
+                            PhotoOverlayControlsBar(
+                                showHistogram: $showHistogram,
+                                showClipping: $showClipping,
+                                showFocusPeaking: $showFocusPeaking
+                            )
 
                             HStack {
                                 Button {
@@ -2496,6 +2625,7 @@ private struct MotorsportCarNumberSuggestionsView: View {
     @State private var suggestions: [MotorsportCarNumberSuggestion] = []
     @State private var drafts: [String: String] = [:]
     @State private var isAnalyzing = true
+    @State private var autoFillRosterDetails = true
 
     var body: some View {
         NavigationStack {
@@ -2504,6 +2634,10 @@ private struct MotorsportCarNumberSuggestionsView: View {
                     Text("On-device text recognition looks for text containing numbers. Choose a suggestion or edit it, then apply it yourself. Nothing is tagged automatically.")
                         .font(.system(size: 11, design: .rounded))
                         .foregroundStyle(Theme.textSecondary)
+                    if !library.currentRoster.isEmpty {
+                        Toggle("Auto-fill driver & class from entry list", isOn: $autoFillRosterDetails)
+                            .font(.system(size: 13, design: .rounded))
+                    }
                 }
                 if isAnalyzing {
                     HStack(spacing: 10) {
@@ -2532,10 +2666,22 @@ private struct MotorsportCarNumberSuggestionsView: View {
                                     ScrollView(.horizontal, showsIndicators: false) {
                                         HStack {
                                             ForEach(suggestion.candidates, id: \.self) { candidate in
-                                                Button(candidate) {
-                                                    drafts[suggestion.photoID] = candidate
+                                                let rosterMatch = library.rosterEntry(forCarNumber: candidate)
+                                                let chipLabel = rosterMatch.flatMap {
+                                                    $0.driver.isEmpty ? nil : "\(candidate) · \($0.driver)"
+                                                } ?? candidate
+                                                if rosterMatch != nil {
+                                                    Button(chipLabel) {
+                                                        drafts[suggestion.photoID] = candidate
+                                                    }
+                                                    .buttonStyle(.borderedProminent)
+                                                    .tint(Theme.accent)
+                                                } else {
+                                                    Button(chipLabel) {
+                                                        drafts[suggestion.photoID] = candidate
+                                                    }
+                                                    .buttonStyle(.bordered)
                                                 }
-                                                .buttonStyle(.bordered)
                                             }
                                         }
                                     }
@@ -2543,6 +2689,13 @@ private struct MotorsportCarNumberSuggestionsView: View {
                                 TextField("Confirm car number", text: numberBinding(for: suggestion, photo: photo))
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled()
+                                if let matchedEntry = library.rosterEntry(
+                                    forCarNumber: drafts[suggestion.photoID] ?? photo.metadata.carNumber
+                                ), !matchedEntry.displaySummary.isEmpty {
+                                    Text("Entry list match: \(matchedEntry.displaySummary)")
+                                        .font(.system(size: 11, design: .rounded))
+                                        .foregroundStyle(Theme.accent)
+                                }
                                 Button {
                                     apply(suggestion)
                                 } label: {
@@ -2582,9 +2735,12 @@ private struct MotorsportCarNumberSuggestionsView: View {
         suggestions = result
         for suggestion in result where drafts[suggestion.photoID] == nil {
             let existingNumber = photos.first(where: { $0.id == suggestion.photoID })?.metadata.carNumber
+            let rosterPreferred = suggestion.candidates.first {
+                library.rosterEntry(forCarNumber: $0) != nil
+            }
             drafts[suggestion.photoID] = existingNumber?.isEmpty == false
                 ? existingNumber
-                : suggestion.candidates.first ?? ""
+                : (rosterPreferred ?? suggestion.candidates.first ?? "")
         }
         isAnalyzing = false
     }
@@ -2592,11 +2748,21 @@ private struct MotorsportCarNumberSuggestionsView: View {
     private func apply(_ suggestion: MotorsportCarNumberSuggestion) {
         let number = (drafts[suggestion.photoID] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let matchedEntry = autoFillRosterDetails ? library.rosterEntry(forCarNumber: number) : nil
+        let tags = MotorsportPhotoMetadata(
+            driver: matchedEntry?.driver ?? "",
+            carNumber: number,
+            carClass: matchedEntry?.carClass ?? ""
+        )
         do {
-            try library.applyTags(MotorsportPhotoMetadata(carNumber: number),
+            try library.applyTags(tags,
                                   to: [suggestion.photoID],
                                   preservingEmptyFields: true)
-            library.statusMessage = "Saved car number \(number)."
+            if let matchedEntry, !matchedEntry.driver.isEmpty {
+                library.statusMessage = "Saved #\(number) · \(matchedEntry.driver)."
+            } else {
+                library.statusMessage = "Saved car number \(number)."
+            }
         } catch {
             library.errorMessage = error.localizedDescription
         }
@@ -2605,20 +2771,50 @@ private struct MotorsportCarNumberSuggestionsView: View {
 
 private struct MotorsportPreviewTile: View {
     let photo: MotorsportPhoto
+    var showHistogram: Bool = false
+    var showClipping: Bool = false
+    var showFocusPeaking: Bool = false
+
     @State private var image: UIImage?
     @State private var isLoading = true
+    @State private var analysis: PhotoAnalysisResult?
+    @State private var isAnalyzing = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(photo.url.lastPathComponent)
-                .font(.system(size: 12, weight: .semibold, design: .rounded))
-                .foregroundStyle(Theme.textPrimary)
-                .lineLimit(1)
+            HStack(spacing: 6) {
+                Text(photo.url.lastPathComponent)
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if isAnalyzing {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(Theme.accent)
+                }
+            }
             Group {
                 if let image {
                     Image(uiImage: image)
                         .resizable()
                         .scaledToFit()
+                        .overlay {
+                            if showClipping, let clipping = analysis?.clippingOverlay {
+                                Image(uiImage: clipping)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .overlay {
+                            if showFocusPeaking, let peaking = analysis?.focusPeakingOverlay {
+                                Image(uiImage: peaking)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .allowsHitTesting(false)
+                            }
+                        }
                 } else if isLoading {
                     ProgressView().tint(Theme.accent)
                         .frame(maxWidth: .infinity, minHeight: 180)
@@ -2631,6 +2827,9 @@ private struct MotorsportPreviewTile: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Theme.surface)
+            if showHistogram, let histogram = analysis?.histogram {
+                RGBHistogramView(histogram: histogram, compact: true)
+            }
             HStack {
                 Label("\(photo.metadata.rating)", systemImage: "star.fill")
                 if !photo.metadata.carNumber.isEmpty {
@@ -2645,10 +2844,32 @@ private struct MotorsportPreviewTile: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: photo.id) {
+            isLoading = true
+            analysis = nil
+            isAnalyzing = false
             image = await Task.detached(priority: .utility) {
                 Thumbnails.load(url: photo.url, maxPixel: 1600)
             }.value
             isLoading = false
+            isAnalyzing = false
+            ensureAnalysisIfNeeded()
+        }
+        .onChange(of: showHistogram) { _, _ in ensureAnalysisIfNeeded() }
+        .onChange(of: showClipping) { _, _ in ensureAnalysisIfNeeded() }
+        .onChange(of: showFocusPeaking) { _, _ in ensureAnalysisIfNeeded() }
+    }
+
+    @MainActor
+    private func ensureAnalysisIfNeeded() {
+        guard showHistogram || showClipping || showFocusPeaking else { return }
+        guard analysis == nil, !isAnalyzing, let currentImage = image else { return }
+        isAnalyzing = true
+        let expectedID = photo.id
+        Task {
+            let result = await PhotoImageAnalyzer.analyze(currentImage)
+            guard photo.id == expectedID else { return }
+            analysis = result
+            isAnalyzing = false
         }
     }
 }

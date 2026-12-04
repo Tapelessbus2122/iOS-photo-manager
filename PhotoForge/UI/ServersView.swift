@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct ServersView: View {
     @EnvironmentObject private var servers: ServerStore
@@ -40,7 +41,7 @@ struct ServersView: View {
                     }
                 }
             } footer: {
-                Text("Credentials are stored in the iOS keychain. FTP is unencrypted. SFTP encrypts transfers with SSH and asks you to verify the server's host key.")
+                Text("Credentials and SSH keys are stored in the iOS keychain. Plain FTP is unencrypted; use FTPS or SFTP (password or SSH key) for encrypted transfers.")
                     .font(.system(size: 11, design: .rounded))
             }
         }
@@ -84,6 +85,11 @@ struct ServerEditor: View {
 
     @State private var profile: ServerProfile
     @State private var password: String
+    @State private var sshPrivateKey: String
+    @State private var showKeyImporter = false
+    @State private var generatedPublicKey: String?
+    @State private var keyImportError: String?
+    @State private var copiedPublicKey = false
     @State private var testing = false
     @State private var testMessage: String?
     @State private var testSucceeded: Bool?
@@ -92,6 +98,7 @@ struct ServerEditor: View {
     init(profile: ServerProfile) {
         _profile = State(initialValue: profile)
         _password = State(initialValue: Keychain.secret(for: profile.id.uuidString))
+        _sshPrivateKey = State(initialValue: ServerStore.shared.sshPrivateKey(for: profile))
     }
 
     var body: some View {
@@ -105,8 +112,20 @@ struct ServerEditor: View {
                         }
                     }
                     .onChange(of: profile.kind) { _, newValue in
-                        profile.port = newValue.defaultPort
+                        profile.port = newValue == .ftp ? profile.ftpTLSMode.defaultPort : newValue.defaultPort
                         profile.useTLS = newValue == .webdav
+                    }
+                    if profile.kind == .ftp {
+                        Picker("Security", selection: $profile.ftpTLSMode) {
+                            ForEach(FTPTLSMode.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .onChange(of: profile.ftpTLSMode) { oldMode, newMode in
+                            if profile.port == oldMode.defaultPort {
+                                profile.port = newMode.defaultPort
+                            }
+                        }
                     }
                     TextField("Host", text: $profile.host)
                         .textInputAutocapitalization(.never)
@@ -125,7 +144,91 @@ struct ServerEditor: View {
                     TextField("Username", text: $profile.username)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    SecureField("Password", text: $password)
+                    if profile.kind == .sftp {
+                        Picker("Authentication", selection: $profile.sftpAuthMode) {
+                            ForEach(SFTPAuthMode.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                    if profile.kind != .sftp || profile.sftpAuthMode == .password {
+                        SecureField("Password", text: $password)
+                    } else {
+                        if let derivedPublic = generatedPublicKey ?? SSHKeyUtility.publicKeyOpenSSH(fromPrivateKeyPEM: sshPrivateKey) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Label("SSH key loaded", systemImage: "checkmark.seal.fill")
+                                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(Theme.success)
+                                Text(derivedPublic)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .lineLimit(2)
+                                    .textSelection(.enabled)
+                                Button {
+                                    UIPasteboard.general.string = derivedPublic
+                                    copiedPublicKey = true
+                                } label: {
+                                    Label(copiedPublicKey ? "Public Key Copied" : "Copy Public Key",
+                                          systemImage: copiedPublicKey ? "checkmark" : "doc.on.doc")
+                                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        } else if !sshPrivateKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text("Private key data present (format unrecognized)")
+                                .font(.system(size: 12, design: .rounded))
+                                .foregroundStyle(Theme.danger)
+                        } else {
+                            Text("No SSH private key loaded.")
+                                .font(.system(size: 12, design: .rounded))
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+
+                        Button {
+                            showKeyImporter = true
+                        } label: {
+                            Label("Import Private Key File", systemImage: "key.horizontal")
+                        }
+
+                        Button {
+                            if let text = UIPasteboard.general.string, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                sshPrivateKey = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                                generatedPublicKey = SSHKeyUtility.publicKeyOpenSSH(fromPrivateKeyPEM: sshPrivateKey)
+                                copiedPublicKey = false
+                                keyImportError = nil
+                            } else {
+                                keyImportError = "Clipboard is empty."
+                            }
+                        } label: {
+                            Label("Paste Key from Clipboard", systemImage: "doc.on.clipboard")
+                        }
+
+                        Button {
+                            let pair = SSHKeyUtility.generateEd25519KeyPair()
+                            sshPrivateKey = pair.privateKeyPEM
+                            generatedPublicKey = pair.publicKeyOpenSSH
+                            copiedPublicKey = false
+                            keyImportError = nil
+                        } label: {
+                            Label("Generate New Ed25519 Key", systemImage: "wand.and.stars")
+                        }
+
+                        if !sshPrivateKey.isEmpty {
+                            Button("Clear SSH Key", role: .destructive) {
+                                sshPrivateKey = ""
+                                generatedPublicKey = nil
+                                copiedPublicKey = false
+                                keyImportError = nil
+                            }
+                        }
+
+                        if let keyImportError {
+                            Text(keyImportError)
+                                .font(.system(size: 11, design: .rounded))
+                                .foregroundStyle(Theme.danger)
+                        }
+                    }
                 }
 
                 Section("Path") {
@@ -186,11 +289,29 @@ struct ServerEditor: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        servers.upsert(profile, password: password)
+                        servers.upsert(profile, password: password, sshPrivateKey: sshPrivateKey)
                         dismiss()
                     }
                     .disabled(profile.host.isEmpty)
                 }
+            }
+            .sheet(isPresented: $showKeyImporter) {
+                DocumentPicker(multiple: false, onPick: { urls in
+                    showKeyImporter = false
+                    guard let url = urls.first else { return }
+                    defer { try? FileManager.default.removeItem(at: url) }
+                    do {
+                        let contents = try String(contentsOf: url, encoding: .utf8)
+                        sshPrivateKey = contents.trimmingCharacters(in: .whitespacesAndNewlines)
+                        generatedPublicKey = SSHKeyUtility.publicKeyOpenSSH(fromPrivateKeyPEM: sshPrivateKey)
+                        copiedPublicKey = false
+                        keyImportError = nil
+                    } catch {
+                        keyImportError = "Could not read key file: \(error.localizedDescription)"
+                    }
+                }, onCancel: {
+                    showKeyImporter = false
+                })
             }
         }
     }
@@ -199,7 +320,9 @@ struct ServerEditor: View {
         testing = true
         sftpHostKeyChallenge = nil
         defer { testing = false }
-        let provider = RemoteProviderFactory.make(profile: profile, password: password)
+        let provider = RemoteProviderFactory.make(profile: profile,
+                                                  password: password,
+                                                  sshPrivateKey: sshPrivateKey)
         do {
             try await provider.connect()
             let items = try await provider.list(path: profile.basePath.isEmpty ? "/" : profile.basePath)

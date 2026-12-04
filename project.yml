@@ -9,7 +9,7 @@ options:
 packages:
   AMSMB2:
     url: https://github.com/amosavian/AMSMB2
-    from: "3.0.0"
+    from: "3.4.0"
   Citadel:
     url: https://github.com/orlandos-nl/Citadel
     from: "0.12.1"
@@ -51,8 +51,8 @@ targets:
       path: PhotoForge/Resources/Info.plist
       properties:
         CFBundleDisplayName: PhotoForge
-        CFBundleShortVersionString: "1.9.7"
-        CFBundleVersion: "57"
+        CFBundleShortVersionString: "1.10.0"
+        CFBundleVersion: "58"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -68,11 +68,34 @@ targets:
         UIRequiresFullScreen: false
         ITSAppUsesNonExemptEncryption: false
         LSApplicationCategoryType: public.app-category.photography
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: RAW Photo
+            LSHandlerRank: Alternate
+            CFBundleTypeRole: Viewer
+            LSItemContentTypes:
+              - public.camera-raw-image
+          - CFBundleTypeName: Image
+            LSHandlerRank: Alternate
+            CFBundleTypeRole: Viewer
+            LSItemContentTypes:
+              - public.image
+          - CFBundleTypeName: GPX Track
+            LSHandlerRank: Alternate
+            CFBundleTypeRole: Viewer
+            LSItemContentTypes:
+              - com.topografix.gpx
+              - public.xml
+          - CFBundleTypeName: Motorsport Entry List
+            LSHandlerRank: Alternate
+            CFBundleTypeRole: Viewer
+            LSItemContentTypes:
+              - public.comma-separated-values-text
+              - public.json
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tapelessbus.photoforge
-        MARKETING_VERSION: "1.9.7"
-        CURRENT_PROJECT_VERSION: "57"
+        MARKETING_VERSION: "1.10.0"
+        CURRENT_PROJECT_VERSION: "58"
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
@@ -80,3 +103,25 @@ targets:
         DEVELOPMENT_TEAM: ""
         ENABLE_BITCODE: NO
         SWIFT_OPTIMIZATION_LEVEL: "-O"
+      configs:
+        Debug:
+          ENABLE_TESTABILITY: YES
+    scheme:
+      testTargets:
+        - PhotoForgeTests
+
+  PhotoForgeTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: PhotoForgeTests
+    dependencies:
+      - target: PhotoForge
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tapelessbus.photoforge.tests
+        CODE_SIGN_STYLE: Manual
+        DEVELOPMENT_TEAM: ""
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"

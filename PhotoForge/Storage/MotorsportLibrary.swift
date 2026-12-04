@@ -12,6 +12,44 @@ struct MotorsportEvent: Codable, Identifiable, Equatable {
     var date: Date
     var endDate: Date? = nil
     var sessions: [MotorsportSession] = []
+    var roster: [MotorsportRosterEntry] = []
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case track
+        case date
+        case endDate
+        case sessions
+        case roster
+    }
+
+    init(id: UUID = UUID(),
+         name: String,
+         track: String,
+         date: Date,
+         endDate: Date? = nil,
+         sessions: [MotorsportSession] = [],
+         roster: [MotorsportRosterEntry] = []) {
+        self.id = id
+        self.name = name
+        self.track = track
+        self.date = date
+        self.endDate = endDate
+        self.sessions = sessions
+        self.roster = roster
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try container.decode(String.self, forKey: .name)
+        track = try container.decode(String.self, forKey: .track)
+        date = try container.decode(Date.self, forKey: .date)
+        endDate = try container.decodeIfPresent(Date.self, forKey: .endDate)
+        sessions = try container.decodeIfPresent([MotorsportSession].self, forKey: .sessions) ?? []
+        roster = try container.decodeIfPresent([MotorsportRosterEntry].self, forKey: .roster) ?? []
+    }
 
     var dateSummary: String {
         let start = date.formatted(date: .abbreviated, time: .omitted)
@@ -298,6 +336,8 @@ private enum MotorsportFileError: LocalizedError {
 
 @MainActor
 final class MotorsportLibrary: ObservableObject {
+    static let shared = MotorsportLibrary()
+
     @Published private(set) var events: [MotorsportEvent] = []
     @Published private(set) var photos: [MotorsportPhoto] = []
     @Published private(set) var selectedEventID: UUID?
@@ -444,6 +484,11 @@ final class MotorsportLibrary: ObservableObject {
                 }
                 var mergedEvent = importedEvent
                 mergedEvent.sessions = sessions
+                mergedEvent.roster = MotorsportEntryListParser.merge(
+                    existing: updatedEvents[index].roster,
+                    incoming: importedEvent.roster,
+                    replaceExisting: false
+                )
                 updatedEvents[index] = mergedEvent
                 mergedEvents += 1
             } else {
@@ -1151,6 +1196,119 @@ final class MotorsportLibrary: ObservableObject {
         try data.write(to: Self.presetsURL, options: .atomic)
     }
 
+    // MARK: - Entry List / Roster
+
+    var currentRoster: [MotorsportRosterEntry] {
+        selectedEvent?.roster ?? []
+    }
+
+    func rosterEntry(forCarNumber carNumber: String) -> MotorsportRosterEntry? {
+        MotorsportEntryListParser.lookup(carNumber: carNumber, in: currentRoster)
+    }
+
+    @discardableResult
+    func importEntryList(from url: URL, replaceExisting: Bool) throws -> (imported: Int, skipped: Int, total: Int) {
+        let parsed = try MotorsportEntryListParser.parse(url: url)
+        let total = try applyImportedEntryList(parsed, replaceExisting: replaceExisting)
+        return (parsed.entries.count, parsed.skippedRows, total)
+    }
+
+    @discardableResult
+    func applyImportedEntryList(_ result: MotorsportEntryListImportResult, replaceExisting: Bool) throws -> Int {
+        try ensureCatalogCanChange()
+        guard let eventIndex = events.firstIndex(where: { $0.id == selectedEventID }) else {
+            throw MotorsportFileError.noEventOrSession
+        }
+        let previousRoster = events[eventIndex].roster
+        events[eventIndex].roster = MotorsportEntryListParser.merge(
+            existing: previousRoster,
+            incoming: result.entries,
+            replaceExisting: replaceExisting
+        )
+        do {
+            try persist()
+        } catch {
+            events[eventIndex].roster = previousRoster
+            throw error
+        }
+        let total = events[eventIndex].roster.count
+        let skippedSuffix = result.skippedRows > 0
+            ? " (\(result.skippedRows) skipped)"
+            : ""
+        statusMessage = "Imported \(result.entries.count) \(result.formatLabel) entry list row\(result.entries.count == 1 ? "" : "s")\(skippedSuffix). \(total) total car\(total == 1 ? "" : "s")."
+        return total
+    }
+
+    func upsertRosterEntry(_ entry: MotorsportRosterEntry) throws {
+        try ensureCatalogCanChange()
+        guard let eventIndex = events.firstIndex(where: { $0.id == selectedEventID }) else {
+            throw MotorsportFileError.noEventOrSession
+        }
+        let cleanNumber = MotorsportRosterEntry.cleanDisplayCarNumber(entry.carNumber)
+        guard !cleanNumber.isEmpty else {
+            throw MotorsportFileError.invalidTemplate("Enter a car number for the entry list row.")
+        }
+
+        let cleaned = MotorsportRosterEntry(
+            id: entry.id,
+            carNumber: cleanNumber,
+            driver: entry.driver,
+            team: entry.team,
+            carClass: entry.carClass
+        )
+
+        let previousRoster = events[eventIndex].roster
+        var updated = previousRoster
+        if let index = updated.firstIndex(where: { $0.id == cleaned.id || $0.normalizedCarNumber == cleaned.normalizedCarNumber }) {
+            updated[index] = cleaned
+        } else {
+            updated.append(cleaned)
+        }
+        events[eventIndex].roster = updated.sorted {
+            $0.carNumber.localizedStandardCompare($1.carNumber) == .orderedAscending
+        }
+        do {
+            try persist()
+        } catch {
+            events[eventIndex].roster = previousRoster
+            throw error
+        }
+        statusMessage = "Saved #\(cleanNumber) to the entry list."
+    }
+
+    func deleteRosterEntry(id: UUID) throws {
+        try ensureCatalogCanChange()
+        guard let eventIndex = events.firstIndex(where: { $0.id == selectedEventID }) else {
+            throw MotorsportFileError.noEventOrSession
+        }
+        let previousRoster = events[eventIndex].roster
+        events[eventIndex].roster.removeAll { $0.id == id }
+        guard events[eventIndex].roster.count != previousRoster.count else { return }
+        do {
+            try persist()
+        } catch {
+            events[eventIndex].roster = previousRoster
+            throw error
+        }
+    }
+
+    func clearRoster() throws {
+        try ensureCatalogCanChange()
+        guard let eventIndex = events.firstIndex(where: { $0.id == selectedEventID }) else {
+            throw MotorsportFileError.noEventOrSession
+        }
+        let previousRoster = events[eventIndex].roster
+        guard !previousRoster.isEmpty else { return }
+        events[eventIndex].roster = []
+        do {
+            try persist()
+        } catch {
+            events[eventIndex].roster = previousRoster
+            throw error
+        }
+        statusMessage = "Cleared the entry list."
+    }
+
     private func updateMetadata(for photoIDs: Set<String>,
                                 _ update: (inout MotorsportPhotoMetadata) -> Void) throws {
         guard let eventIndex = events.firstIndex(where: { $0.id == selectedEventID }),
@@ -1326,34 +1484,42 @@ final class MotorsportLibrary: ObservableObject {
         }
     }
 
-    func writeXMP(photoIDs: Set<String>) throws {
+    func xmpData(for photo: MotorsportPhoto) -> Data? {
         guard let event = selectedEvent, let session = selectedSession else {
+            return nil
+        }
+        let metadata = photo.metadata
+        let keywords = [
+            event.name, event.track, session.name, metadata.driver,
+            metadata.carNumber, metadata.carClass, metadata.position
+        ].filter { !$0.isEmpty }
+        let subject = keywords.map { "<rdf:li>\(Self.xmlEscape($0))</rdf:li>" }.joined()
+        let xml = """
+        <?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+        <x:xmpmeta xmlns:x="adobe:ns:meta/">
+          <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+            <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/">
+              <dc:subject><rdf:Bag>\(subject)</rdf:Bag></dc:subject>
+              <photoshop:Instructions>\(Self.xmlEscape(metadata.position))</photoshop:Instructions>
+              <xmp:Rating xmlns:xmp="http://ns.adobe.com/xap/1.0/">\(metadata.rejected ? -1 : metadata.rating)</xmp:Rating>
+              <xmp:Label xmlns:xmp="http://ns.adobe.com/xap/1.0/">\(Self.xmlEscape(metadata.colorLabel?.title ?? ""))</xmp:Label>
+            </rdf:Description>
+          </rdf:RDF>
+        </x:xmpmeta>
+        <?xpacket end="w"?>
+        """
+        return Data(xml.utf8)
+    }
+
+    func writeXMP(photoIDs: Set<String>) throws {
+        guard selectedEvent != nil, selectedSession != nil else {
             throw MotorsportFileError.noEventOrSession
         }
         let selected = photos.filter { photoIDs.contains($0.id) }
         for photo in selected {
-            let metadata = photo.metadata
-            let keywords = [
-                event.name, event.track, session.name, metadata.driver,
-                metadata.carNumber, metadata.carClass, metadata.position
-            ].filter { !$0.isEmpty }
-            let subject = keywords.map { "<rdf:li>\(Self.xmlEscape($0))</rdf:li>" }.joined()
-            let xml = """
-            <?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
-            <x:xmpmeta xmlns:x="adobe:ns:meta/">
-              <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-                <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/">
-                  <dc:subject><rdf:Bag>\(subject)</rdf:Bag></dc:subject>
-                  <photoshop:Instructions>\(Self.xmlEscape(metadata.position))</photoshop:Instructions>
-                  <xmp:Rating xmlns:xmp="http://ns.adobe.com/xap/1.0/">\(metadata.rejected ? -1 : metadata.rating)</xmp:Rating>
-                  <xmp:Label xmlns:xmp="http://ns.adobe.com/xap/1.0/">\(Self.xmlEscape(metadata.colorLabel?.title ?? ""))</xmp:Label>
-                </rdf:Description>
-              </rdf:RDF>
-            </x:xmpmeta>
-            <?xpacket end="w"?>
-            """
+            guard let data = xmpData(for: photo) else { continue }
             let sidecar = photo.url.deletingPathExtension().appendingPathExtension("xmp")
-            try Data(xml.utf8).write(to: sidecar, options: .atomic)
+            try data.write(to: sidecar, options: .atomic)
         }
         statusMessage = "Wrote XMP sidecars for \(selected.count) photo\(selected.count == 1 ? "" : "s")."
     }
@@ -1506,24 +1672,32 @@ final class MotorsportLibrary: ObservableObject {
 
             let finalPath = RemotePath.join(folderPath, source.lastPathComponent)
             let partialPath = RemotePath.join(folderPath, ".\(source.lastPathComponent).photoforge-partial")
-            if entries.contains(where: { !$0.isDirectory && $0.name == ".\(source.lastPathComponent).photoforge-partial" }) {
+            if !server.supportsResumableUpload,
+               entries.contains(where: { !$0.isDirectory && $0.name == ".\(source.lastPathComponent).photoforge-partial" }) {
                 try await server.remove(path: partialPath, isDirectory: false)
             }
             let verificationURL = temporaryURL()
             defer { try? fileManager.removeItem(at: verificationURL) }
             do {
-                try await server.upload(localURL: source, to: partialPath) { _ in }
+                try await RemoteUploadResumer.uploadResumingIfPossible(
+                    localURL: source,
+                    to: partialPath,
+                    provider: server
+                ) { _ in }
                 try await server.download(path: partialPath, to: verificationURL) { _ in }
                 let copiedDigest = try await Task.detached(priority: .utility) {
                     try FileDigest.sha256(verificationURL)
                 }.value
                 guard copiedDigest == digest else {
+                    try? await server.remove(path: partialPath, isDirectory: false)
                     throw RemoteError.protocolError("Checksum verification failed for \(source.lastPathComponent).")
                 }
                 try await server.rename(from: partialPath, to: finalPath)
                 return false
             } catch {
-                try? await server.remove(path: partialPath, isDirectory: false)
+                if !server.supportsResumableUpload {
+                    try? await server.remove(path: partialPath, isDirectory: false)
+                }
                 throw error
             }
         }

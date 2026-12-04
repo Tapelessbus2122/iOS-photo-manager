@@ -669,7 +669,7 @@ final class BackupModel: ObservableObject {
         let folderPath = try await ensureRemoteFolder(file.folder, root: root, provider: destinationProvider)
         let partialPath = RemotePath.join(folderPath, partialName)
         let finalPath = RemotePath.join(folderPath, file.name)
-        if file.hasStalePartial {
+        if !destinationProvider.supportsResumableUpload && file.hasStalePartial {
             try? await destinationProvider.remove(path: partialPath, isDirectory: false)
         }
 
@@ -677,16 +677,24 @@ final class BackupModel: ObservableObject {
             switch source {
             case .local, .external:
                 let sourceURL = try LocalStore.localURL(path: file.sourcePath, in: source)
-                try await destinationProvider.upload(localURL: sourceURL, to: partialPath,
-                                                     progress: progressHandler(index: index))
+                try await RemoteUploadResumer.uploadResumingIfPossible(
+                    localURL: sourceURL,
+                    to: partialPath,
+                    provider: destinationProvider,
+                    progress: progressHandler(index: index)
+                )
             case .server(let sourceProfile):
                 let temporary = FileManager.default.temporaryDirectory
                     .appendingPathComponent("backup-\(UUID().uuidString)")
                 defer { try? FileManager.default.removeItem(at: temporary) }
                 try await provider(sourceProfile).download(path: file.sourcePath, to: temporary,
                                                            progress: progressHandler(index: index, offset: 0, scale: 0.5))
-                try await destinationProvider.upload(localURL: temporary, to: partialPath,
-                                                     progress: progressHandler(index: index, offset: 0.5, scale: 0.5))
+                try await RemoteUploadResumer.uploadResumingIfPossible(
+                    localURL: temporary,
+                    to: partialPath,
+                    provider: destinationProvider,
+                    progress: progressHandler(index: index, offset: 0.5, scale: 0.5)
+                )
             }
             try await destinationProvider.rename(from: partialPath, to: finalPath)
             if verifyCopies {
@@ -704,7 +712,9 @@ final class BackupModel: ObservableObject {
                 }
             }
         } catch {
-            try? await destinationProvider.remove(path: partialPath, isDirectory: false)
+            if !destinationProvider.supportsResumableUpload {
+                try? await destinationProvider.remove(path: partialPath, isDirectory: false)
+            }
             throw error
         }
     }

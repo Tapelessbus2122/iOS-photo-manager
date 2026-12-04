@@ -1,23 +1,29 @@
 import Foundation
-import Network
 
-/// A deliberately small FTP client: one control connection, passive data
-/// connections, binary transfers. Enough for browsing a NAS and moving
-/// pictures around without a third party dependency.
+/// A deliberately small FTP / FTPS client: one control connection, passive data
+/// connections, binary transfers. Supports plain FTP, Explicit FTPS (`AUTH TLS`),
+/// and Implicit FTPS using `URLSessionStreamTask`.
 final class FTPClient {
     private let host: String
     private let port: UInt16
     private let username: String
     private let password: String
+    private let tlsMode: FTPTLSMode
     private let operationLock = FTPAsyncLock()
+    private var session: URLSession?
     private var control: FTPSocket?
     private var serverHost: String
 
-    init(host: String, port: UInt16, username: String, password: String) {
+    init(host: String,
+         port: UInt16,
+         username: String,
+         password: String,
+         tlsMode: FTPTLSMode = .none) {
         self.host = host
         self.port = port
         self.username = username
         self.password = password
+        self.tlsMode = tlsMode
         self.serverHost = host
     }
 
@@ -27,17 +33,47 @@ final class FTPClient {
         }
     }
 
+    private func ensureSession() -> URLSession {
+        if let session { return session }
+        let configuration = URLSessionConfiguration.default
+        configuration.timeoutIntervalForRequest = 30
+        configuration.timeoutIntervalForResource = 600
+        let created = URLSession(configuration: configuration)
+        session = created
+        return created
+    }
+
     private func connectUnlocked() async throws {
         guard control == nil else { return }
-        let socket = FTPSocket(host: host, port: port)
+        let activeSession = ensureSession()
+        let socket = FTPSocket(
+            session: activeSession,
+            host: host,
+            port: port,
+            startWithTLS: tlsMode == .implicitTLS
+        )
         try await socket.start()
         control = socket
-        _ = try await readReply()
-        let user = try await command("USER \(username)", expecting: 230...331)
-        if user.0 == 331 {
-            _ = try await command("PASS \(password)", expecting: 230...332)
+        do {
+            _ = try await readReply()
+            if tlsMode == .explicitTLS {
+                _ = try await command("AUTH TLS", expecting: 234...234)
+                socket.upgradeToTLS()
+            }
+            let user = try await command("USER \(username)", expecting: 230...331)
+            if user.0 == 331 {
+                _ = try await command("PASS \(password)", expecting: 230...332)
+            }
+            if tlsMode != .none {
+                _ = try await command("PBSZ 0")
+                _ = try await command("PROT P")
+            }
+            _ = try await command("TYPE I")
+        } catch {
+            socket.close()
+            control = nil
+            throw error
         }
-        _ = try await command("TYPE I")
     }
 
     func disconnect() async {
@@ -47,6 +83,8 @@ final class FTPClient {
             }
             control?.close()
             control = nil
+            session?.invalidateAndCancel()
+            session = nil
         }
     }
 
@@ -112,7 +150,13 @@ final class FTPClient {
         let dataHost = "\(numbers[0]).\(numbers[1]).\(numbers[2]).\(numbers[3])"
         let dataPort = UInt16(numbers[4] * 256 + numbers[5])
         serverHost = dataHost == "0.0.0.0" ? host : dataHost
-        let socket = FTPSocket(host: serverHost, port: dataPort)
+        let activeSession = ensureSession()
+        let socket = FTPSocket(
+            session: activeSession,
+            host: serverHost,
+            port: dataPort,
+            startWithTLS: tlsMode != .none
+        )
         try await socket.start()
         return socket
     }
@@ -263,8 +307,9 @@ final class FTPClient {
                 if total > 0 { progress(min(1, sent / total)) }
             }
             try handle.close()
-            data.close()
+            data.closeWrite()
             _ = try await readReply()
+            data.close()
             progress(1)
         }
     }
@@ -315,67 +360,51 @@ private actor FTPAsyncLock {
 // MARK: - Socket
 
 final class FTPSocket {
-    private let connection: NWConnection
-    private let queue = DispatchQueue(label: "photoforge.ftp.socket")
+    private let task: URLSessionStreamTask
     private var buffer = Data()
     private var started = false
 
-    init(host: String, port: UInt16) {
-        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host),
-                                           port: NWEndpoint.Port(rawValue: port) ?? 21)
-        connection = NWConnection(to: endpoint, using: .tcp)
+    init(session: URLSession, host: String, port: UInt16, startWithTLS: Bool) {
+        task = session.streamTask(withHostName: host, port: Int(port))
+        if startWithTLS {
+            task.startSecureConnection()
+        }
     }
 
     func start(timeout: TimeInterval = 25) async throws {
         guard !started else { return }
         started = true
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let finished = LockedFlag()
-            connection.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    if finished.take() { continuation.resume() }
-                case .failed(let error):
-                    if finished.take() { continuation.resume(throwing: error) }
-                case .cancelled:
-                    if finished.take() { continuation.resume(throwing: RemoteError.connection("connection cancelled")) }
-                default:
-                    break
-                }
-            }
-            connection.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + timeout) {
-                if finished.take() {
-                    continuation.resume(throwing: RemoteError.connection("timed out"))
-                }
-            }
-        }
+        task.resume()
+    }
+
+    func upgradeToTLS() {
+        task.startSecureConnection()
     }
 
     func send(_ data: Data) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            connection.send(content: data, completion: .contentProcessed { error in
+            task.write(data, timeout: 30) { error in
                 if let error {
                     continuation.resume(throwing: error)
                 } else {
                     continuation.resume()
                 }
-            })
+            }
         }
     }
 
     private func receive() async throws -> Data? {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data?, Error>) in
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 16) { data, _, isComplete, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                    return
-                }
+            task.readData(ofMinLength: 1, maxLength: 1 << 16, timeout: 30) { data, eof, error in
                 if let data, !data.isEmpty {
                     continuation.resume(returning: data)
-                    return
+                } else if let error {
+                    continuation.resume(throwing: error)
+                } else if eof {
+                    continuation.resume(returning: nil)
+                } else {
+                    continuation.resume(returning: Data())
                 }
-                continuation.resume(returning: isComplete ? nil : Data())
             }
         }
     }
@@ -418,21 +447,11 @@ final class FTPSocket {
         return result
     }
 
-    func close() {
-        connection.cancel()
+    func closeWrite() {
+        task.closeWrite()
     }
-}
 
-/// Small thread safe boolean used to resume a continuation exactly once.
-final class LockedFlag {
-    private var value = true
-    private let lock = NSLock()
-
-    func take() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard value else { return false }
-        value = false
-        return true
+    func close() {
+        task.cancel()
     }
 }

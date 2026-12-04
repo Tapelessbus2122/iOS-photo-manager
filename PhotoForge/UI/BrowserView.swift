@@ -302,6 +302,15 @@ struct BrowserView: View {
                 }
                 .accessibilityLabel("Photo view")
             }
+        } else if let profile = model.location.profile {
+            ToolbarItem(placement: .topBarTrailing) {
+                NavigationLink {
+                    ServerPhotoView(profile: profile, path: model.path)
+                } label: {
+                    Image(systemName: "square.grid.3x3")
+                }
+                .accessibilityLabel("Photo view")
+            }
         }
         ToolbarItem(placement: .topBarTrailing) {
             Menu {

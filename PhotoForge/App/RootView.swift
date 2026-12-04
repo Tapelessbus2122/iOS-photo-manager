@@ -1,11 +1,12 @@
 import SwiftUI
 
 struct RootView: View {
-    @State private var selection: Tab = .files
     @EnvironmentObject private var transfers: TransferManager
     @EnvironmentObject private var backup: BackupModel
     @EnvironmentObject private var motorsport: MotorsportLibrary
+    @EnvironmentObject private var denoiseQueue: DenoiseQueue
     @EnvironmentObject private var appearance: AppearanceSettings
+    @EnvironmentObject private var navigation: AppNavigationState
 
     enum Tab: Hashable {
         case files
@@ -21,10 +22,15 @@ struct RootView: View {
         return motorsport.bannerText
     }
 
+    private static let supportedImageExtensions: Set<String> = [
+        "DNG", "CR2", "CR3", "NEF", "ARW", "RAF", "ORF", "RW2",
+        "TIF", "TIFF", "JPG", "JPEG", "HEIC", "PNG"
+    ]
+
     var body: some View {
         ZStack {
             AppAppearanceBackground(appearance: appearance)
-            TabView(selection: $selection) {
+            TabView(selection: $navigation.selectedTab) {
                 NavigationStack {
                     FilesView()
                 }
@@ -70,6 +76,109 @@ struct RootView: View {
                 .padding(.vertical, 8)
                 .background(Theme.surface)
             }
+        }
+        .confirmationDialog(
+            "Open “\(navigation.incomingFileURL?.lastPathComponent ?? "file")” in PhotoForge",
+            isPresented: Binding(
+                get: { navigation.incomingFileURL != nil },
+                set: { if !$0 { navigation.incomingFileURL = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let url = navigation.incomingFileURL {
+                let ext = url.pathExtension.uppercased()
+                if ImportedFileStore.denoisableExtensions.contains(ext) {
+                    Button("Add to Denoise Queue") {
+                        denoiseQueue.add(urls: [url])
+                        navigation.incomingFileURL = nil
+                        navigation.selectedTab = .denoise
+                    }
+                }
+                if Self.supportedImageExtensions.contains(ext) && motorsport.selectedSession != nil {
+                    Button("Import to Motorsport Session") {
+                        importIncomingToMotorsport(url)
+                    }
+                }
+                if ext == "GPX" && motorsport.selectedEvent != nil {
+                    Button("Import GPX Track to Event") {
+                        importIncomingGPX(url)
+                    }
+                }
+                if (ext == "CSV" || ext == "JSON") && motorsport.selectedEvent != nil {
+                    Button("Import Entry List to Event") {
+                        importIncomingEntryList(url)
+                    }
+                }
+                Button("Keep in Files → Inbox") {
+                    keepIncomingInInbox(url)
+                }
+                Button("Cancel", role: .cancel) {
+                    cleanupIncomingIfTemporary(url)
+                    navigation.incomingFileURL = nil
+                }
+            }
+        }
+        .alert("PhotoForge", isPresented: Binding(
+            get: { navigation.incomingBannerMessage != nil },
+            set: { if !$0 { navigation.incomingBannerMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { navigation.incomingBannerMessage = nil }
+        } message: {
+            Text(navigation.incomingBannerMessage ?? "")
+        }
+    }
+
+    private func importIncomingToMotorsport(_ url: URL) {
+        navigation.incomingFileURL = nil
+        Task {
+            do {
+                let plan = try await motorsport.prepareImport([url])
+                try await motorsport.importFiles(plan, includingDuplicates: false)
+                navigation.selectedTab = .motorsport
+            } catch {
+                navigation.incomingBannerMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func importIncomingGPX(_ url: URL) {
+        navigation.incomingFileURL = nil
+        defer { cleanupIncomingIfTemporary(url) }
+        do {
+            try motorsport.importTrack(from: url)
+            navigation.selectedTab = .motorsport
+        } catch {
+            navigation.incomingBannerMessage = error.localizedDescription
+        }
+    }
+
+    private func importIncomingEntryList(_ url: URL) {
+        navigation.incomingFileURL = nil
+        defer { cleanupIncomingIfTemporary(url) }
+        do {
+            _ = try motorsport.importEntryList(from: url, replaceExisting: false)
+            navigation.selectedTab = .motorsport
+        } catch {
+            navigation.incomingBannerMessage = error.localizedDescription
+        }
+    }
+
+    private func keepIncomingInInbox(_ url: URL) {
+        navigation.incomingFileURL = nil
+        let inboxPath = ImportedFileStore.inbox.standardizedFileURL.path
+        if !url.standardizedFileURL.path.hasPrefix(inboxPath) {
+            let destination = LocalStore.unique(ImportedFileStore.inbox.appendingPathComponent(url.lastPathComponent))
+            try? FileManager.default.moveItem(at: url, to: destination)
+        }
+        navigation.selectedTab = .files
+    }
+
+    private func cleanupIncomingIfTemporary(_ url: URL) {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PhotoForge-Incoming", isDirectory: true)
+            .standardizedFileURL.path
+        if url.standardizedFileURL.path.hasPrefix(tempRoot) {
+            try? FileManager.default.removeItem(at: url)
         }
     }
 }

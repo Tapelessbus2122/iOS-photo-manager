@@ -6,15 +6,18 @@ import NIOSSH
 
 final class SFTPProvider: RemoteProvider, @unchecked Sendable {
     let kind: ServerKind = .sftp
+    var supportsResumableUpload: Bool { true }
 
     private let profile: ServerProfile
     private let password: String
+    private let sshPrivateKey: String
     private let operationLock = SFTPAsyncLock()
     private var sshClient: SSHClient?
 
-    init(profile: ServerProfile, password: String) {
+    init(profile: ServerProfile, password: String, sshPrivateKey: String = "") {
         self.profile = profile
         self.password = password
+        self.sshPrivateKey = sshPrivateKey
     }
 
     func connect() async throws {
@@ -26,16 +29,23 @@ final class SFTPProvider: RemoteProvider, @unchecked Sendable {
     private func connectUnlocked() async throws {
         guard sshClient == nil else { return }
         let username = profile.username
-        let password = self.password
+        let authMethod: SSHAuthenticationMethod
+        switch profile.sftpAuthMode {
+        case .password:
+            authMethod = .passwordBased(username: username, password: password)
+        case .privateKey:
+            authMethod = try SSHKeyUtility.authenticationMethod(
+                username: username,
+                privateKeyPEM: sshPrivateKey
+            )
+        }
         let hostKeyValidator = SSHHostKeyValidator.custom(
             SFTPHostKeyValidator(pinnedKey: profile.sftpHostKey)
         )
         let settings = SSHClientSettings(
             host: profile.host,
             port: profile.port,
-            authenticationMethod: {
-                .passwordBased(username: username, password: password)
-            },
+            authenticationMethod: { authMethod },
             hostKeyValidator: hostKeyValidator
         )
         sshClient = try await SSHClient.connect(to: settings)
@@ -151,27 +161,71 @@ final class SFTPProvider: RemoteProvider, @unchecked Sendable {
         }
     }
 
+    func fileSize(at path: String) async throws -> Int64? {
+        try await withSFTP { sftp in
+            guard let attributes = try? await sftp.getAttributes(at: path),
+                  let size = attributes.size else {
+                return nil
+            }
+            return Int64(clamping: size)
+        }
+    }
+
+    func downloadRange(path: String, offset: Int64, length: Int) async throws -> Data {
+        guard length > 0, offset >= 0 else { return Data() }
+        return try await withSFTP { sftp in
+            let remoteFile = try await sftp.openFile(filePath: path, flags: .read)
+            do {
+                var result = Data()
+                result.reserveCapacity(length)
+                var currentOffset = UInt64(offset)
+                var remaining = length
+                while remaining > 0 {
+                    let requestLength = UInt32(min(remaining, 1 << 16))
+                    let buffer = try await remoteFile.read(from: currentOffset, length: requestLength)
+                    let chunk = Data(buffer.readableBytesView)
+                    guard !chunk.isEmpty else { break }
+                    result.append(chunk)
+                    currentOffset += UInt64(chunk.count)
+                    remaining -= chunk.count
+                }
+                try await remoteFile.close()
+                return result
+            } catch {
+                try? await remoteFile.close()
+                throw error
+            }
+        }
+    }
+
     func upload(localURL: URL, to path: String, progress: @escaping @Sendable (Double) -> Void) async throws {
+        try await uploadResuming(localURL: localURL, to: path, offset: 0, progress: progress)
+    }
+
+    func uploadResuming(localURL: URL, to path: String, offset: Int64, progress: @escaping @Sendable (Double) -> Void) async throws {
         try await withSFTP { sftp in
             let attributes = try FileManager.default.attributesOfItem(atPath: localURL.path)
             let total = max(0, (attributes[.size] as? NSNumber)?.int64Value ?? 0)
+            let startOffset = max(0, offset)
             let localFile = try FileHandle(forReadingFrom: localURL)
             do {
+                try localFile.seek(toOffset: UInt64(startOffset))
+                let flags: SFTPFileFlags = startOffset > 0 ? [.write, .create] : [.write, .create, .truncate]
                 let remoteFile = try await sftp.openFile(
                     filePath: path,
-                    flags: [.write, .create, .truncate]
+                    flags: flags
                 )
                 do {
-                    var offset: UInt64 = 0
+                    var currentOffset = UInt64(startOffset)
                     while true {
                         let chunk = try localFile.read(upToCount: 1 << 16) ?? Data()
                         guard !chunk.isEmpty else { break }
                         var buffer = ByteBufferAllocator().buffer(capacity: chunk.count)
                         buffer.writeBytes(chunk)
-                        try await remoteFile.write(buffer, at: offset)
-                        offset += UInt64(chunk.count)
+                        try await remoteFile.write(buffer, at: currentOffset)
+                        currentOffset += UInt64(chunk.count)
                         if total > 0 {
-                            progress(min(1, Double(offset) / Double(total)))
+                            progress(min(1, Double(currentOffset) / Double(total)))
                         }
                     }
                     try await remoteFile.close()
@@ -285,5 +339,249 @@ private actor SFTPAsyncLock {
         } else {
             waiters.removeFirst().resume()
         }
+    }
+}
+
+enum SSHKeyUtility {
+    static func generateEd25519KeyPair(comment: String = "photoforge") -> (privateKeyPEM: String, publicKeyOpenSSH: String) {
+        let key = Curve25519.Signing.PrivateKey()
+        let privateKeyPEM = key.makeSSHRepresentation(comment: comment)
+        var blob = Data()
+        appendSSHString("ssh-ed25519", to: &blob)
+        appendSSHData(key.publicKey.rawRepresentation, to: &blob)
+        let suffix = comment.trimmingCharacters(in: .whitespacesAndNewlines)
+        let publicKey = suffix.isEmpty
+            ? "ssh-ed25519 \(blob.base64EncodedString())"
+            : "ssh-ed25519 \(blob.base64EncodedString()) \(suffix)"
+        return (privateKeyPEM, publicKey)
+    }
+
+    static func publicKeyOpenSSH(fromPrivateKeyPEM pem: String) -> String? {
+        let trimmed = pem.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if trimmed.contains("BEGIN OPENSSH PRIVATE KEY") {
+            guard let parsed = try? parseOpenSSHContainer(trimmed) else { return nil }
+            var reader = SSHWireReader(data: parsed.publicKeyBlob)
+            guard let keyType = try? reader.readString() else { return nil }
+            let base64 = parsed.publicKeyBlob.base64EncodedString()
+            return parsed.comment.isEmpty ? "\(keyType) \(base64)" : "\(keyType) \(base64) \(parsed.comment)"
+        }
+
+        if let p256 = try? P256.Signing.PrivateKey(pemRepresentation: trimmed) {
+            return ecdsaPublicKeyString(keyType: "ecdsa-sha2-nistp256", curveName: "nistp256", x963: p256.publicKey.x963Representation)
+        }
+        if let p384 = try? P384.Signing.PrivateKey(pemRepresentation: trimmed) {
+            return ecdsaPublicKeyString(keyType: "ecdsa-sha2-nistp384", curveName: "nistp384", x963: p384.publicKey.x963Representation)
+        }
+        if let p521 = try? P521.Signing.PrivateKey(pemRepresentation: trimmed) {
+            return ecdsaPublicKeyString(keyType: "ecdsa-sha2-nistp521", curveName: "nistp521", x963: p521.publicKey.x963Representation)
+        }
+        return nil
+    }
+
+    static func authenticationMethod(username: String, privateKeyPEM: String) throws -> SSHAuthenticationMethod {
+        let trimmed = privateKeyPEM.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw RemoteError.connection("Import or generate an SSH private key before connecting.")
+        }
+
+        if trimmed.contains("BEGIN OPENSSH PRIVATE KEY") {
+            let parsed = try parseOpenSSHContainer(trimmed)
+            switch parsed.keyType {
+            case "ssh-ed25519":
+                var reader = parsed.privateReader
+                _ = try reader.readData() // public key
+                let privatePayload = try reader.readData()
+                guard privatePayload.count >= 32 else {
+                    throw RemoteError.connection("The OpenSSH Ed25519 private key is malformed.")
+                }
+                let key = try Curve25519.Signing.PrivateKey(rawRepresentation: privatePayload.prefix(32))
+                return .ed25519(username: username, privateKey: key)
+
+            case "ecdsa-sha2-nistp256":
+                var reader = parsed.privateReader
+                _ = try reader.readString() // curve name
+                _ = try reader.readData()   // public point
+                let scalar = try fixedWidthScalar(from: try reader.readData(), byteCount: 32)
+                let key = try P256.Signing.PrivateKey(rawRepresentation: scalar)
+                return .p256(username: username, privateKey: key)
+
+            case "ecdsa-sha2-nistp384":
+                var reader = parsed.privateReader
+                _ = try reader.readString()
+                _ = try reader.readData()
+                let scalar = try fixedWidthScalar(from: try reader.readData(), byteCount: 48)
+                let key = try P384.Signing.PrivateKey(rawRepresentation: scalar)
+                return .p384(username: username, privateKey: key)
+
+            case "ecdsa-sha2-nistp521":
+                var reader = parsed.privateReader
+                _ = try reader.readString()
+                _ = try reader.readData()
+                let scalar = try fixedWidthScalar(from: try reader.readData(), byteCount: 66)
+                let key = try P521.Signing.PrivateKey(rawRepresentation: scalar)
+                return .p521(username: username, privateKey: key)
+
+            default:
+                throw RemoteError.connection("Unsupported SSH key type “\(parsed.keyType)”. Use an Ed25519 or ECDSA (P-256/P-384/P-521) key.")
+            }
+        }
+
+        if let p256 = try? P256.Signing.PrivateKey(pemRepresentation: trimmed) {
+            return .p256(username: username, privateKey: p256)
+        }
+        if let p384 = try? P384.Signing.PrivateKey(pemRepresentation: trimmed) {
+            return .p384(username: username, privateKey: p384)
+        }
+        if let p521 = try? P521.Signing.PrivateKey(pemRepresentation: trimmed) {
+            return .p521(username: username, privateKey: p521)
+        }
+
+        throw RemoteError.connection("Could not read SSH private key. Use an unencrypted OpenSSH Ed25519 or ECDSA key, or generate one in PhotoForge.")
+    }
+
+    private struct ParsedOpenSSHKey {
+        let publicKeyBlob: Data
+        let keyType: String
+        let privateReader: SSHWireReader
+        let comment: String
+    }
+
+    private static func parseOpenSSHContainer(_ pem: String) throws -> ParsedOpenSSHKey {
+        let beginMarker = "-----BEGIN OPENSSH PRIVATE KEY-----"
+        let endMarker = "-----END OPENSSH PRIVATE KEY-----"
+        guard let startRange = pem.range(of: beginMarker),
+              let endRange = pem.range(of: endMarker),
+              startRange.upperBound <= endRange.lowerBound else {
+            throw RemoteError.connection("Invalid OpenSSH private key header.")
+        }
+        let body = pem[startRange.upperBound..<endRange.lowerBound]
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        guard let rawData = Data(base64Encoded: body) else {
+            throw RemoteError.connection("Invalid base64 payload in SSH private key.")
+        }
+
+        let magic = Data("openssh-key-v1\0".utf8)
+        guard rawData.starts(with: magic) else {
+            throw RemoteError.connection("Unrecognized OpenSSH private key header.")
+        }
+
+        var container = SSHWireReader(data: rawData.dropFirst(magic.count))
+        let cipherName = try container.readString()
+        _ = try container.readString() // kdfName
+        _ = try container.readData()   // kdfOptions
+        guard cipherName == "none" else {
+            throw RemoteError.connection("Encrypted SSH keys with a passphrase are not supported yet. Import an unencrypted OpenSSH Ed25519 or ECDSA key, or generate a new key in PhotoForge.")
+        }
+        let keyCount = try container.readUInt32()
+        guard keyCount == 1 else {
+            throw RemoteError.connection("Only single-key OpenSSH private key files are supported.")
+        }
+
+        let publicKeyBlob = try container.readData()
+        let privateBlob = try container.readData()
+        var privateReader = SSHWireReader(data: privateBlob)
+        let check1 = try privateReader.readUInt32()
+        let check2 = try privateReader.readUInt32()
+        guard check1 == check2 else {
+            throw RemoteError.connection("OpenSSH private key checksum mismatch.")
+        }
+        let keyType = try privateReader.readString()
+
+        var comment = ""
+        if keyType == "ssh-ed25519" {
+            var copy = privateReader
+            _ = try? copy.readData()
+            _ = try? copy.readData()
+            comment = (try? copy.readString()) ?? ""
+        } else if keyType.hasPrefix("ecdsa-sha2-") {
+            var copy = privateReader
+            _ = try? copy.readString()
+            _ = try? copy.readData()
+            _ = try? copy.readData()
+            comment = (try? copy.readString()) ?? ""
+        }
+
+        return ParsedOpenSSHKey(
+            publicKeyBlob: publicKeyBlob,
+            keyType: keyType,
+            privateReader: privateReader,
+            comment: comment
+        )
+    }
+
+    private static func ecdsaPublicKeyString(keyType: String, curveName: String, x963: Data) -> String {
+        var blob = Data()
+        appendSSHString(keyType, to: &blob)
+        appendSSHString(curveName, to: &blob)
+        appendSSHData(x963, to: &blob)
+        return "\(keyType) \(blob.base64EncodedString())"
+    }
+
+    private static func fixedWidthScalar(from mpint: Data, byteCount: Int) throws -> Data {
+        var trimmed = mpint
+        while trimmed.first == 0 && trimmed.count > byteCount {
+            trimmed.removeFirst()
+        }
+        guard trimmed.count <= byteCount else {
+            throw RemoteError.connection("ECDSA private key scalar length is invalid.")
+        }
+        if trimmed.count == byteCount {
+            return trimmed
+        }
+        return Data(repeating: 0, count: byteCount - trimmed.count) + trimmed
+    }
+
+    private static func appendSSHString(_ value: String, to buffer: inout Data) {
+        appendSSHData(Data(value.utf8), to: &buffer)
+    }
+
+    private static func appendSSHData(_ data: Data, to buffer: inout Data) {
+        var length = UInt32(data.count).bigEndian
+        withUnsafeBytes(of: &length) { buffer.append(contentsOf: $0) }
+        buffer.append(data)
+    }
+}
+
+private struct SSHWireReader {
+    private let data: Data
+    private var offset: Int
+
+    init(data: Data) {
+        self.data = Data(data)
+        self.offset = 0
+    }
+
+    mutating func readUInt32() throws -> UInt32 {
+        guard offset + 4 <= data.count else {
+            throw RemoteError.connection("Unexpected end of SSH key data.")
+        }
+        let b0 = UInt32(data[offset]) << 24
+        let b1 = UInt32(data[offset + 1]) << 16
+        let b2 = UInt32(data[offset + 2]) << 8
+        let b3 = UInt32(data[offset + 3])
+        offset += 4
+        return b0 | b1 | b2 | b3
+    }
+
+    mutating func readData() throws -> Data {
+        let length = Int(try readUInt32())
+        guard length >= 0, offset + length <= data.count else {
+            throw RemoteError.connection("Truncated SSH key field.")
+        }
+        let slice = data.subdata(in: offset..<(offset + length))
+        offset += length
+        return slice
+    }
+
+    mutating func readString() throws -> String {
+        let bytes = try readData()
+        guard let string = String(data: bytes, encoding: .utf8) else {
+            throw RemoteError.connection("Invalid UTF-8 string in SSH key.")
+        }
+        return string
     }
 }

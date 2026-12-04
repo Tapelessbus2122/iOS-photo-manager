@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 env:
-  VERSION: "1.9.7"
+  VERSION: "1.10.0"
 
 jobs:
   build:
@@ -42,6 +42,33 @@ jobs:
 
       - name: Verify models are in the project
         run: grep -c "mlpackage" PhotoForge.xcodeproj/project.pbxproj
+
+      - name: Run unit tests
+        run: |
+          set -o pipefail
+          SIM_ID=$(python -c '
+          import json, subprocess
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          for runtime, devices in sorted(data.get("devices", {}).items(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for d in devices:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      raise SystemExit(0)
+          ')
+          echo "Using simulator: $SIM_ID"
+          xcodebuild \
+            -project PhotoForge.xcodeproj \
+            -scheme PhotoForge \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "id=$SIM_ID" \
+            -derivedDataPath build-tests \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            test 2>&1 | tee test.log
 
       - name: Build
         run: |
@@ -152,3 +179,10 @@ jobs:
             - Clear App Cache from Settings, without removing photos, exports, events, sessions, servers or credentials
             - Improved Cull & Review filter alignment and balanced view-toggle / Burst Assist controls
             - GPX imports now support coordinate-only tracks without timestamps; route display works while time-based photo matching remains limited to timestamped points
+            - Before/after denoise comparison with interactive split wipe, press-and-hold preview, synchronized zoom/pan, and 1:1 toggle
+            - 16-bit linear DNG exports preserve full EXIF, lens info, GPS coordinates, and embedded/sidecar XMP metadata
+            - Custom denoise export destinations (local folders, external drives, or configured NAS servers) and batch Motorsport keeper/selected RAW denoising
+            - Synchronized zoom/pan and 1:1 full-resolution comparison in Photo Compare and Motorsport Frame Compare, plus live RGB histogram, highlight/shadow clipping, and focus-peaking overlays
+            - Motorsport Entry List CSV/JSON import with merge/replace, roster browser, metadata editor auto-fill, and roster-aware Car Number Suggestions
+            - SFTP SSH private-key authentication (OpenSSH Ed25519/ECDSA & on-device Ed25519 key generation), Explicit/Implicit FTPS, resumable SFTP/SMB uploads, and a cached thumbnail grid for NAS folders
+            - iOS Shortcuts (App Intents) and Open-In file handoff, plus automated unit tests for DNGWriter, Entry List parsing, network resume/SSH keys, and image analysis

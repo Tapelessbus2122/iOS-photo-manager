@@ -8,7 +8,18 @@ struct DNGMetadata {
     var iso: Double
     var orientation: UInt32
     var captureDate: Date?
-    var software: String = "PhotoForge 1.0"
+    var exposureTime: Double? = nil
+    var fNumber: Double? = nil
+    var focalLength: Double? = nil
+    var focalLengthIn35mm: UInt16? = nil
+    var exposureBias: Double? = nil
+    var lensMake: String? = nil
+    var lensModel: String? = nil
+    var gpsLatitude: Double? = nil
+    var gpsLongitude: Double? = nil
+    var gpsAltitude: Double? = nil
+    var xmpData: Data? = nil
+    var software: String = "PhotoForge"
 }
 
 /// Writes an uncompressed 16-bit linear (LinearRaw) DNG.
@@ -87,67 +98,58 @@ enum DNGWriter {
             rational(50728, [(1, 1), (1, 1), (1, 1)]),                // AsShotNeutral
             srational(50764, rec2020ToXYZD50.map { (Int32(($0 * 1_000_000).rounded()), 1_000_000) }),
             shortTag(50778, [21]),                                    // D65
-            ascii(36867, timestamp(metadata.captureDate ?? Date())),   // DateTimeOriginal
         ]
 
-        if metadata.iso > 0, metadata.iso < 65_535 {
-            entries.append(shortTag(34855, [UInt16(metadata.iso)]))
+        if let xmpData = metadata.xmpData, !xmpData.isEmpty {
+            entries.append(byteTag(700, Array(xmpData)))
         }
 
-        entries.sort { $0.tag < $1.tag }
-
-        let ifdOffset = 8
-        let ifdSize = 2 + entries.count * 12 + 4
-        let extraBase = ifdOffset + ifdSize
-
-        // Lay out out-of-line values after the IFD.
-        var extras = Data()
-        var offsets: [Int: Int] = [:]
-        for item in entries where item.data.count > 4 {
-            while (extras.count % 2) != 0 { extras.append(0) }
-            offsets[Int(item.tag)] = extraBase + extras.count
-            extras.append(contentsOf: item.data)
-        }
-        var dataStart = extraBase + extras.count
-        while dataStart % 4 != 0 {
-            extras.append(0)
-            dataStart += 1
+        let exifEntries = buildExifEntries(from: metadata)
+        if !exifEntries.isEmpty {
+            entries.append(longTag(34665, [0]))                       // ExifIFDPointer, patched below
         }
 
-        // Patch the strip offset now that the layout is known.
+        let gpsEntries = buildGPSEntries(from: metadata)
+        if !gpsEntries.isEmpty {
+            entries.append(longTag(34853, [0]))                       // GPSInfoIFDPointer, patched below
+        }
+
+        let ifd0Offset = 8
+        let initialIFD0 = serializeIFD(entries: entries, baseOffset: ifd0Offset)
+
+        let exifOffset = ifd0Offset + initialIFD0.count
+        let exifBlock = exifEntries.isEmpty ? Data() : serializeIFD(entries: exifEntries, baseOffset: exifOffset)
+
+        let gpsOffset = exifOffset + exifBlock.count
+        let gpsBlock = gpsEntries.isEmpty ? Data() : serializeIFD(entries: gpsEntries, baseOffset: gpsOffset)
+
+        let dataStart = gpsOffset + gpsBlock.count
+
+        // Patch inline 4-byte offset tags now that the layout is known.
         if let index = entries.firstIndex(where: { $0.tag == 273 }) {
-            let replacement = Entry(tag: 273, type: .long, count: 1, data: littleEndian32([UInt32(dataStart)]))
-            entries[index] = replacement
+            entries[index] = longTag(273, [UInt32(dataStart)])
         }
+        if !exifEntries.isEmpty, let index = entries.firstIndex(where: { $0.tag == 34665 }) {
+            entries[index] = longTag(34665, [UInt32(exifOffset)])
+        }
+        if !gpsEntries.isEmpty, let index = entries.firstIndex(where: { $0.tag == 34853 }) {
+            entries[index] = longTag(34853, [UInt32(gpsOffset)])
+        }
+
+        let ifd0Block = serializeIFD(entries: entries, baseOffset: ifd0Offset)
+        assert(ifd0Offset + ifd0Block.count + exifBlock.count + gpsBlock.count == dataStart)
 
         var header = Data()
-        header.append(contentsOf: [0x49, 0x49])                 // little endian
+        header.append(contentsOf: [0x49, 0x49])                       // little endian
         header.append(contentsOf: littleEndian16([42]))
-        header.append(contentsOf: littleEndian32([UInt32(ifdOffset)]))
-        header.append(contentsOf: littleEndian16([UInt16(entries.count)]))
-
-        var directory = Data()
-        for item in entries {
-            directory.append(contentsOf: littleEndian16([item.tag]))
-            directory.append(contentsOf: littleEndian16([item.type.rawValue]))
-            directory.append(contentsOf: littleEndian32([item.count]))
-            if item.data.count > 4 {
-                directory.append(contentsOf: littleEndian32([UInt32(offsets[Int(item.tag)] ?? 0)]))
-            } else {
-                var inline = item.data
-                while inline.count < 4 { inline.append(0) }
-                directory.append(contentsOf: inline)
-            }
-        }
-        directory.append(contentsOf: littleEndian32([0]))
-
-        assert(header.count + directory.count == extraBase)
+        header.append(contentsOf: littleEndian32([UInt32(ifd0Offset)]))
 
         FileManager.default.createFile(atPath: url.path, contents: nil)
         let handle = try FileHandle(forWritingTo: url)
         try handle.write(contentsOf: header)
-        try handle.write(contentsOf: directory)
-        try handle.write(contentsOf: extras)
+        try handle.write(contentsOf: ifd0Block)
+        if !exifBlock.isEmpty { try handle.write(contentsOf: exifBlock) }
+        if !gpsBlock.isEmpty { try handle.write(contentsOf: gpsBlock) }
 
         var row = [UInt16](repeating: 0, count: width * 3)
         for y in 0..<height {
@@ -158,6 +160,131 @@ enum DNGWriter {
             try handle.write(contentsOf: chunk)
         }
         try handle.close()
+    }
+
+    // MARK: - Sub-IFDs and metadata builders
+
+    private static func buildExifEntries(from metadata: DNGMetadata) -> [Entry] {
+        var entries: [Entry] = [
+            ascii(36867, timestamp(metadata.captureDate ?? Date())),  // DateTimeOriginal
+            ascii(36868, timestamp(metadata.captureDate ?? Date())),  // DateTimeDigitized
+        ]
+        if let exposureTime = metadata.exposureTime, exposureTime > 0, exposureTime.isFinite {
+            entries.append(rational(33434, [exposureRational(for: exposureTime)]))
+        }
+        if let fNumber = metadata.fNumber, fNumber > 0, fNumber.isFinite {
+            let scaled = max(1, min(Int64(Int32.max), Int64((fNumber * 1000).rounded())))
+            entries.append(rational(33437, [(scaled, 1000)]))
+        }
+        if metadata.iso > 0, metadata.iso < 65_535 {
+            entries.append(shortTag(34855, [UInt16(metadata.iso.rounded())]))
+        }
+        if let bias = metadata.exposureBias, bias.isFinite {
+            let scaled = max(Int64(Int32.min), min(Int64(Int32.max), Int64((bias * 1000).rounded())))
+            entries.append(srational(37380, [(Int32(scaled), 1000)]))
+        }
+        if let focalLength = metadata.focalLength, focalLength > 0, focalLength.isFinite {
+            let scaled = max(1, min(Int64(Int32.max), Int64((focalLength * 1000).rounded())))
+            entries.append(rational(37386, [(scaled, 1000)]))
+        }
+        if let focalLengthIn35mm = metadata.focalLengthIn35mm, focalLengthIn35mm > 0 {
+            entries.append(shortTag(41989, [focalLengthIn35mm]))
+        }
+        if let lensMake = metadata.lensMake, !lensMake.isEmpty {
+            entries.append(ascii(42035, lensMake))
+        }
+        if let lensModel = metadata.lensModel, !lensModel.isEmpty {
+            entries.append(ascii(42036, lensModel))
+        }
+        return entries
+    }
+
+    private static func buildGPSEntries(from metadata: DNGMetadata) -> [Entry] {
+        guard let latitude = metadata.gpsLatitude, latitude.isFinite,
+              let longitude = metadata.gpsLongitude, longitude.isFinite else {
+            return []
+        }
+        var entries: [Entry] = [
+            byteTag(0, [2, 3, 0, 0]),                                 // GPSVersionID
+            ascii(1, latitude >= 0 ? "N" : "S"),
+            rational(2, dmsRational(abs(latitude))),
+            ascii(3, longitude >= 0 ? "E" : "W"),
+            rational(4, dmsRational(abs(longitude))),
+        ]
+        if let altitude = metadata.gpsAltitude, altitude.isFinite {
+            entries.append(byteTag(5, [altitude < 0 ? 1 : 0]))
+            let scaled = max(0, min(Int64(Int32.max), Int64((abs(altitude) * 1000).rounded())))
+            entries.append(rational(6, [(scaled, 1000)]))
+        }
+        return entries
+    }
+
+    private static func serializeIFD(entries: [Entry], baseOffset: Int) -> Data {
+        let sorted = entries.sorted { $0.tag < $1.tag }
+        let dirSize = 2 + sorted.count * 12 + 4
+        let extraBase = baseOffset + dirSize
+
+        var extras = Data()
+        var offsets: [UInt16: Int] = [:]
+        for item in sorted where item.data.count > 4 {
+            if extras.count % 2 != 0 { extras.append(0) }
+            offsets[item.tag] = extraBase + extras.count
+            extras.append(contentsOf: item.data)
+        }
+        while (baseOffset + dirSize + extras.count) % 4 != 0 {
+            extras.append(0)
+        }
+
+        var directory = Data()
+        directory.append(contentsOf: littleEndian16([UInt16(sorted.count)]))
+        for item in sorted {
+            directory.append(contentsOf: littleEndian16([item.tag]))
+            directory.append(contentsOf: littleEndian16([item.type.rawValue]))
+            directory.append(contentsOf: littleEndian32([item.count]))
+            if item.data.count > 4 {
+                directory.append(contentsOf: littleEndian32([UInt32(offsets[item.tag] ?? 0)]))
+            } else {
+                var inline = item.data
+                while inline.count < 4 { inline.append(0) }
+                directory.append(contentsOf: inline)
+            }
+        }
+        directory.append(contentsOf: littleEndian32([0]))
+
+        var block = Data()
+        block.reserveCapacity(directory.count + extras.count)
+        block.append(directory)
+        block.append(extras)
+        return block
+    }
+
+    private static func exposureRational(for seconds: Double) -> (Int64, Int64) {
+        if seconds > 0 && seconds < 1 {
+            let denom = max(1, min(Int64(Int32.max), Int64((1.0 / seconds).rounded())))
+            if abs(1.0 / Double(denom) - seconds) / seconds < 0.01 {
+                return (1, denom)
+            }
+        }
+        let numerator = max(1, min(Int64(Int32.max), Int64((seconds * 1_000_000).rounded())))
+        return (numerator, 1_000_000)
+    }
+
+    private static func dmsRational(_ degrees: Double) -> [(Int64, Int64)] {
+        let totalSeconds = max(0, degrees * 3600.0)
+        var wholeDegrees = Int64(totalSeconds / 3600.0)
+        let remainderAfterDegrees = totalSeconds - Double(wholeDegrees) * 3600.0
+        var wholeMinutes = Int64(remainderAfterDegrees / 60.0)
+        let remainingSeconds = max(0, remainderAfterDegrees - Double(wholeMinutes) * 60.0)
+        var scaledSeconds = Int64((remainingSeconds * 10_000.0).rounded())
+        if scaledSeconds >= 600_000 {
+            scaledSeconds -= 600_000
+            wholeMinutes += 1
+        }
+        if wholeMinutes >= 60 {
+            wholeMinutes -= 60
+            wholeDegrees += 1
+        }
+        return [(wholeDegrees, 1), (wholeMinutes, 1), (scaledSeconds, 10_000)]
     }
 
     // MARK: - Tag helpers

@@ -17,7 +17,8 @@ final class FTPProvider: RemoteProvider, @unchecked Sendable {
         let client = FTPClient(host: profile.host,
                                port: UInt16(profile.port),
                                username: profile.username.isEmpty ? "anonymous" : profile.username,
-                               password: password)
+                               password: password,
+                               tlsMode: profile.ftpTLSMode)
         self.client = client
         return client
     }

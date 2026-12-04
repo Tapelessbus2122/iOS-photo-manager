@@ -157,6 +157,7 @@ struct AppSettingsView: View {
     private func clearCache() {
         alertTitle = "App Cache"
         Thumbnails.clearCache()
+        Task { await RemoteThumbnailCache.shared.clearCache() }
         ModelCache.shared.clear()
         URLCache.shared.removeAllCachedResponses()
 

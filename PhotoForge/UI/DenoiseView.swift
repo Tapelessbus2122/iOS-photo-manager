@@ -40,6 +40,8 @@ struct DenoiseView: View {
     @EnvironmentObject private var queue: DenoiseQueue
     @EnvironmentObject private var appearance: AppearanceSettings
     @State private var showImporter = false
+    @State private var showDestinationPicker = false
+    @State private var compareJob: DenoiseJob?
     @State private var shareURL: URL?
     @State private var showShare = false
     @State private var exportURL: URL?
@@ -50,6 +52,7 @@ struct DenoiseView: View {
             VStack(alignment: .leading, spacing: 20) {
                 header
                 modelPicker
+                destinationPicker
                 actions
                 jobs
             }
@@ -90,6 +93,28 @@ struct DenoiseView: View {
                 DocumentExporter(documentURL: exportURL) {
                     showExporter = false
                     self.exportURL = nil
+                }
+            }
+        }
+        .sheet(isPresented: $showDestinationPicker) {
+            DestinationPicker(
+                initial: queue.exportDestination.location,
+                initialPath: queue.exportDestination.isDefaultLocal ? "/" : queue.exportDestination.path,
+                isMove: false,
+                title: "Export destination"
+            ) { location, path in
+                queue.exportDestination = DenoiseExportDestination(location: location, path: path)
+            }
+        }
+        .fullScreenCover(item: $compareJob) { job in
+            if let outputURL = job.outputURL {
+                NavigationStack {
+                    DenoiseCompareView(
+                        originalURL: job.url,
+                        denoisedURL: outputURL,
+                        title: job.title,
+                        modelTitle: job.model.title
+                    )
                 }
             }
         }
@@ -165,6 +190,55 @@ struct DenoiseView: View {
         }
     }
 
+    private var destinationPicker: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                SectionLabel(text: "Export destination")
+                Spacer()
+                if !queue.exportDestination.isDefaultLocal {
+                    Button("Reset") {
+                        queue.exportDestination = .defaultLocal
+                    }
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Theme.textSecondary)
+                    .disabled(queue.isRunning)
+                }
+            }
+
+            Card(padding: 12) {
+                HStack(spacing: 12) {
+                    Image(systemName: queue.exportDestination.location.symbol)
+                        .font(.system(size: 18))
+                        .foregroundStyle(Theme.accent)
+                        .frame(width: 34, height: 34)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(Theme.surfaceRaised))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(queue.exportDestination.displayTitle)
+                            .font(.system(size: 13, weight: .semibold, design: .rounded))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(1)
+                        Text(queue.exportDestination.isDefaultLocal
+                             ? "Default local folder · preserves EXIF, GPS, and XMP"
+                             : "Uploads denoised DNG and XMP sidecar after processing")
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(2)
+                    }
+
+                    Spacer(minLength: 6)
+
+                    Button("Change") {
+                        showDestinationPicker = true
+                    }
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Theme.accent)
+                    .disabled(queue.isRunning)
+                }
+            }
+        }
+    }
+
     private var actions: some View {
         VStack(spacing: 10) {
             Button {
@@ -231,6 +305,9 @@ struct DenoiseView: View {
 
             ForEach(queue.jobs) { job in
                 JobRow(job: job,
+                       onCompare: {
+                           compareJob = job
+                       },
                        onShare: {
                            shareURL = job.outputURL
                            showShare = true
@@ -247,6 +324,7 @@ struct DenoiseView: View {
 
 private struct JobRow: View {
     let job: DenoiseJob
+    let onCompare: () -> Void
     let onShare: () -> Void
     let onExportToFiles: () -> Void
     let onRemove: () -> Void
@@ -296,22 +374,32 @@ private struct JobRow: View {
                 }
 
                 if job.status == .finished {
-                    HStack(spacing: 14) {
-                        Button {
-                            queue.exportToPhotoLibrary(job)
-                        } label: {
-                            Label("Save to Photos", systemImage: "photo.badge.plus")
-                        }
-                        Button(action: onShare) {
-                            Label("Share", systemImage: "square.and.arrow.up")
-                        }
-                        Button(action: onExportToFiles) {
-                            Label("Save to Files", systemImage: "square.and.arrow.up")
-                        }
-                        Spacer()
+                    if let summary = job.exportedDestinationSummary {
+                        Text(summary)
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(Theme.success)
+                            .lineLimit(2)
                     }
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .foregroundStyle(Theme.accent)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 14) {
+                            Button(action: onCompare) {
+                                Label("Compare", systemImage: "slider.horizontal.below.rectangle")
+                            }
+                            Button {
+                                queue.exportToPhotoLibrary(job)
+                            } label: {
+                                Label("Save to Photos", systemImage: "photo.badge.plus")
+                            }
+                            Button(action: onShare) {
+                                Label("Share", systemImage: "square.and.arrow.up")
+                            }
+                            Button(action: onExportToFiles) {
+                                Label("Save to Files", systemImage: "folder.badge.plus")
+                            }
+                        }
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Theme.accent)
+                    }
                 }
 
                 if !job.message.isEmpty {
@@ -323,6 +411,7 @@ private struct JobRow: View {
         }
         .contextMenu {
             if job.status == .finished {
+                Button("Before / After Compare") { onCompare() }
                 Button("Save to Photos") { queue.exportToPhotoLibrary(job) }
                 Button("Share") { onShare() }
                 Button("Save to Files") { onExportToFiles() }

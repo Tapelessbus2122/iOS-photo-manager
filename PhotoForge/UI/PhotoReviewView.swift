@@ -357,6 +357,11 @@ struct PhotoReviewView: View {
     @State private var isAddingToDenoise = false
     @State private var isLoadingZoomImage = false
     @State private var hasDisappeared = false
+    @State private var showHistogram = false
+    @State private var showClipping = false
+    @State private var showFocusPeaking = false
+    @State private var analysis: PhotoAnalysisResult?
+    @State private var isAnalyzing = false
 
     init(item: RemoteItem,
          location: StorageLocation,
@@ -385,6 +390,22 @@ struct PhotoReviewView: View {
                             Image(uiImage: image)
                                 .resizable()
                                 .scaledToFit()
+                                .overlay {
+                                    if showClipping, let clipping = analysis?.clippingOverlay {
+                                        Image(uiImage: clipping)
+                                            .resizable()
+                                            .scaledToFit()
+                                            .allowsHitTesting(false)
+                                    }
+                                }
+                                .overlay {
+                                    if showFocusPeaking, let peaking = analysis?.focusPeakingOverlay {
+                                        Image(uiImage: peaking)
+                                            .resizable()
+                                            .scaledToFit()
+                                            .allowsHitTesting(false)
+                                    }
+                                }
                                 .frame(maxWidth: .infinity)
                                 .overlay(alignment: .bottomTrailing) {
                                     Label("Zoom", systemImage: "magnifyingglass")
@@ -406,6 +427,18 @@ struct PhotoReviewView: View {
                 }
                 .background(Theme.surface)
                 .clipShape(RoundedRectangle(cornerRadius: 14))
+
+                if image != nil {
+                    PhotoOverlayControlsBar(
+                        showHistogram: $showHistogram,
+                        showClipping: $showClipping,
+                        showFocusPeaking: $showFocusPeaking,
+                        isAnalyzing: isAnalyzing
+                    )
+                    if showHistogram, let histogram = analysis?.histogram {
+                        RGBHistogramView(histogram: histogram)
+                    }
+                }
 
                 cullingCard
                 motorsportCard
@@ -478,7 +511,13 @@ struct PhotoReviewView: View {
             zoomLoadError = nil
         }) {
             if let zoomImage {
-                ZoomablePhotoView(image: zoomImage)
+                ZoomablePhotoView(
+                    image: zoomImage,
+                    showHistogram: $showHistogram,
+                    showClipping: $showClipping,
+                    showFocusPeaking: $showFocusPeaking,
+                    initialAnalysis: analysis
+                )
             } else {
                 ZStack(alignment: .topTrailing) {
                     Color.black.ignoresSafeArea()
@@ -528,6 +567,9 @@ struct PhotoReviewView: View {
         .onAppear {
             hasDisappeared = false
         }
+        .onChange(of: showHistogram) { _, _ in ensureAnalysisIfNeeded() }
+        .onChange(of: showClipping) { _, _ in ensureAnalysisIfNeeded() }
+        .onChange(of: showFocusPeaking) { _, _ in ensureAnalysisIfNeeded() }
         .sheet(isPresented: $showGPXPicker) {
             DocumentPicker(multiple: false, onPick: { urls in
                 showGPXPicker = false
@@ -692,8 +734,22 @@ struct PhotoReviewView: View {
     }
 
     @MainActor
+    private func ensureAnalysisIfNeeded() {
+        guard showHistogram || showClipping || showFocusPeaking else { return }
+        guard analysis == nil, !isAnalyzing, let previewImage = image else { return }
+        isAnalyzing = true
+        Task {
+            let result = await PhotoImageAnalyzer.analyze(previewImage)
+            guard !hasDisappeared else { return }
+            analysis = result
+            isAnalyzing = false
+        }
+    }
+
+    @MainActor
     private func loadPreview() async {
         isLoading = true
+        analysis = nil
         defer { isLoading = false }
         do {
             let url: URL
@@ -706,6 +762,7 @@ struct PhotoReviewView: View {
                 url = try LocalStore.localURL(path: item.path, in: location)
                 (image, metadata, captureDate, exifCoordinate) = try makePreview(url: url)
                 updateGPXMatch()
+                ensureAnalysisIfNeeded()
                 return
             case .server(let profile):
                 let downloaded = FileManager.default.temporaryDirectory
@@ -719,6 +776,7 @@ struct PhotoReviewView: View {
             }
             (image, metadata, captureDate, exifCoordinate) = try makePreview(url: url)
             updateGPXMatch()
+            ensureAnalysisIfNeeded()
         } catch {
             errorText = error.localizedDescription
         }
@@ -933,12 +991,31 @@ struct PhotoReviewView: View {
 
 private struct ZoomablePhotoView: View {
     let image: UIImage
+    @Binding var showHistogram: Bool
+    @Binding var showClipping: Bool
+    @Binding var showFocusPeaking: Bool
+    let initialAnalysis: PhotoAnalysisResult?
 
     @Environment(\.dismiss) private var dismiss
     @State private var scale: CGFloat = 1
     @State private var savedScale: CGFloat = 1
     @State private var offset: CGSize = .zero
     @State private var savedOffset: CGSize = .zero
+    @State private var analysis: PhotoAnalysisResult?
+    @State private var isAnalyzing = false
+
+    init(image: UIImage,
+         showHistogram: Binding<Bool> = .constant(false),
+         showClipping: Binding<Bool> = .constant(false),
+         showFocusPeaking: Binding<Bool> = .constant(false),
+         initialAnalysis: PhotoAnalysisResult? = nil) {
+        self.image = image
+        _showHistogram = showHistogram
+        _showClipping = showClipping
+        _showFocusPeaking = showFocusPeaking
+        self.initialAnalysis = initialAnalysis
+        _analysis = State(initialValue: initialAnalysis)
+    }
 
     var body: some View {
         GeometryReader { geometry in
@@ -947,6 +1024,22 @@ private struct ZoomablePhotoView: View {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFit()
+                    .overlay {
+                        if showClipping, let clipping = analysis?.clippingOverlay {
+                            Image(uiImage: clipping)
+                                .resizable()
+                                .scaledToFit()
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .overlay {
+                        if showFocusPeaking, let peaking = analysis?.focusPeakingOverlay {
+                            Image(uiImage: peaking)
+                                .resizable()
+                                .scaledToFit()
+                                .allowsHitTesting(false)
+                        }
+                    }
                     .frame(width: geometry.size.width, height: geometry.size.height)
                     .scaleEffect(scale)
                     .offset(offset)
@@ -994,27 +1087,59 @@ private struct ZoomablePhotoView: View {
                             }
                         }
                     }
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(12)
-                        .background(.white.opacity(0.18), in: Circle())
+
+                HStack(spacing: 10) {
+                    PhotoOverlayControlsBar(
+                        showHistogram: $showHistogram,
+                        showClipping: $showClipping,
+                        showFocusPeaking: $showFocusPeaking,
+                        isAnalyzing: isAnalyzing
+                    )
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(12)
+                            .background(.white.opacity(0.18), in: Circle())
+                    }
+                    .accessibilityLabel("Close zoomed photo")
                 }
                 .padding(.top, 12)
-                .padding(.trailing, 16)
-                .accessibilityLabel("Close zoomed photo")
+                .padding(.horizontal, 16)
             }
             .overlay(alignment: .bottom) {
-                Text("Swipe down to close · Pinch to zoom · Double-tap to reset")
-                    .font(.system(size: 12, weight: .medium, design: .rounded))
-                    .foregroundStyle(.white.opacity(0.8))
-                    .padding(.bottom, 24)
-                    .allowsHitTesting(false)
+                VStack(spacing: 10) {
+                    if showHistogram, let histogram = analysis?.histogram {
+                        RGBHistogramView(histogram: histogram)
+                            .padding(.horizontal, 16)
+                    }
+                    Text("Swipe down to close · Pinch to zoom · Double-tap to reset")
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.8))
+                        .allowsHitTesting(false)
+                }
+                .padding(.bottom, 24)
             }
         }
         .statusBarHidden()
+        .task { ensureAnalysisIfNeeded() }
+        .onChange(of: showHistogram) { _, _ in ensureAnalysisIfNeeded() }
+        .onChange(of: showClipping) { _, _ in ensureAnalysisIfNeeded() }
+        .onChange(of: showFocusPeaking) { _, _ in ensureAnalysisIfNeeded() }
+    }
+
+    @MainActor
+    private func ensureAnalysisIfNeeded() {
+        guard showHistogram || showClipping || showFocusPeaking else { return }
+        guard analysis == nil, !isAnalyzing else { return }
+        isAnalyzing = true
+        let sourceImage = image
+        Task {
+            let result = await PhotoImageAnalyzer.analyze(sourceImage)
+            analysis = result
+            isAnalyzing = false
+        }
     }
 }

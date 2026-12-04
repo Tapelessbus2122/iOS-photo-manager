@@ -16,6 +16,16 @@ struct DecodedRaw {
     let model: String
     let orientation: UInt32
     let captureDate: Date?
+    let exposureTime: Double?
+    let fNumber: Double?
+    let focalLength: Double?
+    let focalLengthIn35mm: UInt16?
+    let exposureBias: Double?
+    let lensMake: String?
+    let lensModel: String?
+    let gpsLatitude: Double?
+    let gpsLongitude: Double?
+    let gpsAltitude: Double?
 
     var megapixels: Double { Double(width * height) / 1_000_000 }
 }
@@ -69,6 +79,7 @@ enum RawDecoder {
 
         let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
         let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
+        let gps = props[kCGImagePropertyGPSDictionary] as? [CFString: Any] ?? [:]
 
         var iso = (exif[kCGImagePropertyExifISOSpeedRatings] as? [NSNumber])?.first?.doubleValue ?? 0
         if iso <= 0 { iso = 400 }
@@ -81,6 +92,30 @@ enum RawDecoder {
         formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
         let captureDate = date.flatMap { formatter.date(from: $0) }
 
+        let exposureTime = (exif[kCGImagePropertyExifExposureTime] as? NSNumber)?.doubleValue
+        let fNumber = (exif[kCGImagePropertyExifFNumber] as? NSNumber)?.doubleValue
+        let focalLength = (exif[kCGImagePropertyExifFocalLength] as? NSNumber)?.doubleValue
+        let focalLengthIn35mm = (exif[kCGImagePropertyExifFocalLenIn35mmFilm] as? NSNumber).flatMap {
+            $0.intValue > 0 && $0.intValue <= Int(UInt16.max) ? UInt16($0.intValue) : nil
+        }
+        let exposureBias = (exif[kCGImagePropertyExifExposureBiasValue] as? NSNumber)?.doubleValue
+        let rawLensMake = (exif[kCGImagePropertyExifLensMake] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lensMake = rawLensMake?.isEmpty == false ? rawLensMake : nil
+        let rawLensModel = (exif[kCGImagePropertyExifLensModel] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lensModel = rawLensModel?.isEmpty == false ? rawLensModel : nil
+
+        let rawLatitude = (gps[kCGImagePropertyGPSLatitude] as? NSNumber)?.doubleValue
+        let latRef = (gps[kCGImagePropertyGPSLatitudeRef] as? String)?.uppercased()
+        let gpsLatitude = rawLatitude.map { latRef == "S" ? -abs($0) : abs($0) }
+
+        let rawLongitude = (gps[kCGImagePropertyGPSLongitude] as? NSNumber)?.doubleValue
+        let lonRef = (gps[kCGImagePropertyGPSLongitudeRef] as? String)?.uppercased()
+        let gpsLongitude = rawLongitude.map { lonRef == "W" ? -abs($0) : abs($0) }
+
+        let rawAltitude = (gps[kCGImagePropertyGPSAltitude] as? NSNumber)?.doubleValue
+        let altRef = (gps[kCGImagePropertyGPSAltitudeRef] as? NSNumber)?.intValue
+        let gpsAltitude = rawAltitude.map { altRef == 1 ? -abs($0) : abs($0) }
+
         return DecodedRaw(
             url: url,
             filter: filter,
@@ -91,7 +126,17 @@ enum RawDecoder {
             make: make,
             model: model,
             orientation: orientation,
-            captureDate: captureDate
+            captureDate: captureDate,
+            exposureTime: exposureTime,
+            fNumber: fNumber,
+            focalLength: focalLength,
+            focalLengthIn35mm: focalLengthIn35mm,
+            exposureBias: exposureBias,
+            lensMake: lensMake,
+            lensModel: lensModel,
+            gpsLatitude: gpsLatitude,
+            gpsLongitude: gpsLongitude,
+            gpsAltitude: gpsAltitude
         )
     }
 
