@@ -262,26 +262,6 @@ struct MotorsportView: View {
                 selectionBar
             }
         }
-        .sheet(isPresented: $showImporter) {
-            DocumentPicker(multiple: true, onPick: { urls in
-                showImporter = false
-                Task {
-                    do {
-                        let plan = try await library.prepareImport(urls)
-                        if plan.duplicateCandidates.isEmpty {
-                            defer { cleanupPickedFileCopies(plan.pickedFileCopies) }
-                            try await library.importFiles(plan, includingDuplicates: false)
-                        } else {
-                            pendingImport = plan
-                            showDuplicateImportDialog = true
-                        }
-                    } catch {
-                        library.errorMessage = error.localizedDescription
-                        cleanupPickedFileCopies(urls)
-                    }
-                }
-            }, onCancel: { showImporter = false })
-        }
         .sheet(isPresented: $showEventEditor) {
             MotorsportEventEditor { name, track, startDate, endDate in
                 do {
@@ -644,6 +624,31 @@ struct MotorsportView: View {
                     .foregroundStyle(Theme.accent)
             }
             .disabled(library.selectedSession == nil || library.isBackingUp || library.isImporting)
+            .sheet(isPresented: $showImporter) {
+                DocumentPicker(multiple: true, onPick: { urls in
+                    showImporter = false
+                    Task {
+                        do {
+                            let plan = try await library.prepareImport(urls)
+                            if plan.duplicateCandidates.isEmpty {
+                                defer { cleanupPickedFileCopies(plan.pickedFileCopies) }
+                                try await library.importFiles(plan, includingDuplicates: false)
+                            } else {
+                                pendingImport = plan
+                                showDuplicateImportDialog = true
+                            }
+                        } catch {
+                            library.errorMessage = error.localizedDescription
+                            cleanupPickedFileCopies(urls)
+                        }
+                    }
+                }, onCancel: { showImporter = false })
+            }
+            if library.selectedSession == nil {
+                Text("Select or create an event session before importing photos.")
+                    .font(.system(size: 11, design: .rounded))
+                    .foregroundStyle(Theme.textSecondary)
+            }
 
             HStack(spacing: 10) {
                 destinationButton(.first, target: firstDestination)
