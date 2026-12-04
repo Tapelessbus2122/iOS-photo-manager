@@ -2,7 +2,7 @@ import Foundation
 import UIKit
 import CryptoKit
 
-/// A file that is in the backup source but not at the destination.
+/// A file that is in the backup source and should be copied (missing or updated) to the destination.
 struct BackupFile: Identifiable, Sendable {
     let id = UUID()
     /// The file's path in the source location's own path format.
@@ -13,13 +13,29 @@ struct BackupFile: Identifiable, Sendable {
     let folder: [String]
     /// The destination folder still holds a partial copy from an interrupted run.
     let hasStalePartial: Bool
+    /// True when replacing an older or size-mismatched file at the destination.
+    let isUpdate: Bool
+
+    init(sourcePath: String,
+         name: String,
+         size: Int64,
+         folder: [String],
+         hasStalePartial: Bool,
+         isUpdate: Bool = false) {
+        self.sourcePath = sourcePath
+        self.name = name
+        self.size = size
+        self.folder = folder
+        self.hasStalePartial = hasStalePartial
+        self.isUpdate = isUpdate
+    }
 
     var relativePath: String { (folder + [name]).joined(separator: "/") }
 }
 
 /// The result of comparing the source selection with the destination.
 struct BackupPlan {
-    /// Files missing at the destination, in source order.
+    /// Files missing or needing update at the destination, in source order.
     var files: [BackupFile]
     /// How many source files were compared.
     var checkedCount: Int
@@ -29,7 +45,9 @@ struct BackupPlan {
     var sourceFolders: [BackupSourceFolder]
 
     var totalBytes: Int64 { files.reduce(0) { $0 + $1.size } }
-    /// Source files that are already at the destination.
+    var newCount: Int { files.filter { !$0.isUpdate }.count }
+    var updatedCount: Int { files.filter(\.isUpdate).count }
+    /// Source files that are already up to date at the destination.
     var presentCount: Int { checkedCount - files.count }
 }
 
@@ -48,6 +66,8 @@ struct BackupProgress {
     var currentName = ""
     var currentSize: Int64 = 0
     var currentFraction = 0.0
+    var startedAt: Date? = nil
+    var bytesPerSecond: Double = 0
 
     var fraction: Double {
         guard totalBytes > 0 else {
@@ -55,6 +75,58 @@ struct BackupProgress {
         }
         let done = Double(completedBytes) + Double(currentSize) * currentFraction
         return min(1, done / Double(totalBytes))
+    }
+
+    var transferredBytesSoFar: Int64 {
+        completedBytes + Int64((Double(currentSize) * currentFraction).rounded())
+    }
+
+    var estimatedSecondsRemaining: TimeInterval? {
+        guard bytesPerSecond > 1024, totalBytes > transferredBytesSoFar else { return nil }
+        return Double(totalBytes - transferredBytesSoFar) / bytesPerSecond
+    }
+
+    var speedString: String? {
+        guard bytesPerSecond >= 1024 else { return nil }
+        return "\(Int64(bytesPerSecond.rounded()).byteString)/s"
+    }
+
+    var etaString: String? {
+        guard let seconds = estimatedSecondsRemaining else { return nil }
+        let totalSeconds = max(1, Int(seconds.rounded()))
+        if totalSeconds < 60 {
+            return "~\(totalSeconds)s left"
+        }
+        let minutes = totalSeconds / 60
+        let remSeconds = totalSeconds % 60
+        if minutes < 60 {
+            return remSeconds > 0 ? "~\(minutes)m \(remSeconds)s left" : "~\(minutes)m left"
+        }
+        let hours = minutes / 60
+        let remMinutes = minutes % 60
+        return remMinutes > 0 ? "~\(hours)h \(remMinutes)m left" : "~\(hours)h left"
+    }
+
+    mutating func recordThroughputSample(at now: Date,
+                                         lastSampleDate: inout Date?,
+                                         lastSampleBytes: inout Int64) {
+        let currentBytes = transferredBytesSoFar
+        guard let prevDate = lastSampleDate else {
+            lastSampleDate = now
+            lastSampleBytes = currentBytes
+            return
+        }
+        let dt = now.timeIntervalSince(prevDate)
+        guard dt >= 0.4 else { return }
+        let deltaBytes = max(0, currentBytes - lastSampleBytes)
+        let instantRate = Double(deltaBytes) / dt
+        if instantRate > 0 {
+            bytesPerSecond = bytesPerSecond > 0
+                ? (bytesPerSecond * 0.65 + instantRate * 0.35)
+                : instantRate
+        }
+        lastSampleDate = now
+        lastSampleBytes = currentBytes
     }
 }
 
@@ -76,10 +148,18 @@ struct BackupResult {
 }
 
 /// One directory entry, listed from any storage location.
-private struct BackupEntry: Sendable {
+struct BackupEntry: Sendable {
     let name: String
     let isDirectory: Bool
     let size: Int64
+    let modified: Date?
+
+    init(name: String, isDirectory: Bool, size: Int64, modified: Date? = nil) {
+        self.name = name
+        self.isDirectory = isDirectory
+        self.size = size
+        self.modified = modified
+    }
 }
 
 /// A moved file reached the destination but its original stayed behind.
@@ -112,7 +192,7 @@ private final class BackupScanAccumulator {
 /// source files that were already at the destination in place.
 @MainActor
 final class BackupModel: ObservableObject {
-    enum Mode: String, CaseIterable, Identifiable {
+    enum Mode: String, CaseIterable, Identifiable, Codable, Sendable {
         case backup
         case move
 
@@ -141,19 +221,24 @@ final class BackupModel: ObservableObject {
                 mode = oldValue
                 return
             }
+            if !isApplyingPreset { activePresetID = nil }
             resetResults()
         }
     }
     @Published var source: StorageLocation = .local {
         didSet {
             guard source != oldValue else { return }
-            selection.removeAll()
+            if !isApplyingPreset {
+                activePresetID = nil
+                selection.removeAll()
+            }
             resetResults()
         }
     }
     @Published private(set) var selection: [RemoteItem] = []
     @Published private(set) var destination: StorageLocation?
     @Published private(set) var destinationPath = "/"
+    @Published var activePresetID: UUID?
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var scanStatus = ""
@@ -166,12 +251,28 @@ final class BackupModel: ObservableObject {
     @Published var verifyCopies = UserDefaults.standard.bool(forKey: "backup.verifyCopies") {
         didSet { UserDefaults.standard.set(verifyCopies, forKey: "backup.verifyCopies") }
     }
+    @Published var syncMode: BackupSyncMode = BackupSyncMode(
+        rawValue: UserDefaults.standard.string(forKey: "backup.syncMode") ?? ""
+    ) ?? .missingOnly {
+        didSet {
+            guard syncMode != oldValue else { return }
+            if isBusy {
+                syncMode = oldValue
+                return
+            }
+            UserDefaults.standard.set(syncMode.rawValue, forKey: "backup.syncMode")
+            resetResults()
+        }
+    }
     @Published private(set) var verifiedFiles = 0
 
     private var scanTask: Task<Void, Never>?
     private var runTask: Task<Void, Never>?
     private var knownFolders: Set<String> = []
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private var isApplyingPreset = false
+    private var lastThroughputSampleDate: Date?
+    private var lastThroughputSampleBytes: Int64 = 0
 
     var isBusy: Bool { phase == .scanning || phase == .running }
 
@@ -249,15 +350,81 @@ final class BackupModel: ObservableObject {
 
     func setDestination(_ location: StorageLocation, path: String) {
         guard !isBusy else { return }
+        if !isApplyingPreset { activePresetID = nil }
         destination = location
         destinationPath = path
         resetResults()
+    }
+
+    func applyPreset(_ preset: BackupPreset,
+                     drives: [ExternalDrive],
+                     servers: [ServerProfile]) throws {
+        guard !isBusy else { return }
+        guard let resolvedSource = preset.source.resolve(drives: drives, servers: servers) else {
+            throw RemoteError.connection("The preset's source “\(preset.source.fallbackTitle)” is not available. Reconnect or edit it first.")
+        }
+        guard let resolvedDestination = preset.destination.resolve(drives: drives, servers: servers) else {
+            throw RemoteError.connection("The preset's destination “\(preset.destination.fallbackTitle)” is not available. Reconnect or edit it first.")
+        }
+        isApplyingPreset = true
+        defer { isApplyingPreset = false }
+
+        mode = preset.mode
+        source = resolvedSource
+        selection = preset.selection.map(\.remoteItem)
+        destination = resolvedDestination
+        destinationPath = preset.destinationPath
+        verifyCopies = preset.verifyCopies
+        syncMode = preset.syncMode
+        activePresetID = preset.id
+        resetResults()
+    }
+
+    func makePreset(named name: String, existingID: UUID? = nil) -> BackupPreset? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let destination, !selection.isEmpty else { return nil }
+        return BackupPreset(
+            id: existingID ?? UUID(),
+            name: trimmed,
+            mode: mode,
+            source: StorageLocationRef(source),
+            selection: selection.map { BackupPresetItem(name: $0.name, path: $0.path, isDirectory: $0.isDirectory) },
+            destination: StorageLocationRef(destination),
+            destinationPath: destinationPath,
+            verifyCopies: verifyCopies,
+            syncMode: syncMode
+        )
     }
 
     /// Where a selected item sits, for display.
     func displayParent(of item: RemoteItem) -> String {
         let parent = RemotePath.parent(of: Self.displayPath(item.path, in: source))
         return parent == "/" ? source.title : source.title + parent
+    }
+
+    nonisolated static func shouldTransfer(source: BackupEntry,
+                                           destination: BackupEntry?,
+                                           syncMode: BackupSyncMode) -> (transfer: Bool, isUpdate: Bool) {
+        guard let destination else { return (true, false) }
+        switch syncMode {
+        case .missingOnly:
+            return (false, false)
+        case .updateSidecars:
+            guard BackupSyncMode.isSidecar(filename: source.name) else {
+                return (false, false)
+            }
+        case .updateModified:
+            break
+        }
+        if source.size != destination.size {
+            return (true, true)
+        }
+        if let sourceModified = source.modified,
+           let destinationModified = destination.modified,
+           sourceModified.timeIntervalSince(destinationModified) > 2.0 {
+            return (true, true)
+        }
+        return (false, false)
     }
 
     // MARK: Scan
@@ -272,13 +439,14 @@ final class BackupModel: ObservableObject {
         result = nil
         phase = .scanning
         scanStatus = "Starting…"
-        AppDiagnostics.record("backup.scan_started mode=\(mode.rawValue) source=\(Self.kind(source)) destination=\(Self.kind(destination)) items=\(selection.count)")
+        AppDiagnostics.record("backup.scan_started mode=\(mode.rawValue) sync=\(syncMode.rawValue) source=\(Self.kind(source)) destination=\(Self.kind(destination)) items=\(selection.count)")
         scanTask = Task { await runScan(destination: destination) }
     }
 
     private func runScan(destination: StorageLocation) async {
         let source = self.source
         let items = self.selection
+        let currentSyncMode = self.syncMode
         let root = Self.normalizedPath(destinationPath, in: destination)
         let sourceHeld = acquire(source)
         let destinationHeld = acquire(destination)
@@ -293,9 +461,19 @@ final class BackupModel: ObservableObject {
 
             let accumulator = BackupScanAccumulator()
             let rootEntries = try await listEntries(destination, path: root)
-            let rootFiles = Set(rootEntries.filter { !$0.isDirectory }.map(\.name))
-            let rootFolders = Set(rootEntries.filter(\.isDirectory).map(\.name))
-            let rootNames = Set(rootEntries.map(\.name))
+            var rootFiles: [String: BackupEntry] = [:]
+            var rootFolders = Set<String>()
+            var rootNames = Set<String>()
+            for entry in rootEntries {
+                rootNames.insert(entry.name)
+                if entry.isDirectory {
+                    rootFolders.insert(entry.name)
+                } else {
+                    rootFiles[entry.name] = entry
+                }
+            }
+
+            var cachedSourceParents: [String: [String: BackupEntry]] = [:]
 
             for item in items {
                 try Task.checkCancellation()
@@ -306,15 +484,38 @@ final class BackupModel: ObservableObject {
                                          folder: [item.name],
                                          source: source,
                                          destination: destination,
+                                         syncMode: currentSyncMode,
                                          into: accumulator)
                 } else {
                     accumulator.checked += 1
-                    if !rootFiles.contains(item.name) {
+                    let parentPath = RemotePath.parent(of: item.path)
+                    if cachedSourceParents[parentPath] == nil {
+                        let parentEntries = (try? await listEntries(source, path: parentPath)) ?? []
+                        var map: [String: BackupEntry] = [:]
+                        for entry in parentEntries where !entry.isDirectory {
+                            map[entry.name] = entry
+                        }
+                        cachedSourceParents[parentPath] = map
+                    }
+                    let liveEntry = cachedSourceParents[parentPath]?[item.name]
+                    let sourceEntry = liveEntry ?? BackupEntry(
+                        name: item.name,
+                        isDirectory: false,
+                        size: item.size,
+                        modified: item.modified
+                    )
+                    let decision = Self.shouldTransfer(
+                        source: sourceEntry,
+                        destination: rootFiles[item.name],
+                        syncMode: currentSyncMode
+                    )
+                    if decision.transfer {
                         accumulator.files.append(BackupFile(sourcePath: item.path,
                                                             name: item.name,
-                                                            size: item.size,
+                                                            size: sourceEntry.size,
                                                             folder: [],
-                                                            hasStalePartial: rootNames.contains(Self.partialName(for: item.name))))
+                                                            hasStalePartial: rootNames.contains(Self.partialName(for: item.name)),
+                                                            isUpdate: decision.isUpdate))
                     }
                 }
             }
@@ -344,11 +545,12 @@ final class BackupModel: ObservableObject {
                             folder: [String],
                             source: StorageLocation,
                             destination: StorageLocation,
+                            syncMode: BackupSyncMode,
                             into accumulator: BackupScanAccumulator) async throws {
         try Task.checkCancellation()
         accumulator.sourceFolders.append(BackupSourceFolder(sourcePath: sourcePath, folder: folder))
         let sourceEntries = try await listEntries(source, path: sourcePath)
-        var destinationFiles = Set<String>()
+        var destinationFiles: [String: BackupEntry] = [:]
         var destinationFolders = Set<String>()
         var destinationNames = Set<String>()
         if let destinationPath {
@@ -358,7 +560,7 @@ final class BackupModel: ObservableObject {
                 if entry.isDirectory {
                     destinationFolders.insert(entry.name)
                 } else {
-                    destinationFiles.insert(entry.name)
+                    destinationFiles[entry.name] = entry
                 }
             }
         }
@@ -375,15 +577,22 @@ final class BackupModel: ObservableObject {
                                      folder: folder + [entry.name],
                                      source: source,
                                      destination: destination,
+                                     syncMode: syncMode,
                                      into: accumulator)
             } else {
                 accumulator.checked += 1
-                if !destinationFiles.contains(entry.name) {
+                let decision = Self.shouldTransfer(
+                    source: entry,
+                    destination: destinationFiles[entry.name],
+                    syncMode: syncMode
+                )
+                if decision.transfer {
                     accumulator.files.append(BackupFile(sourcePath: childPath,
                                                         name: entry.name,
                                                         size: entry.size,
                                                         folder: folder,
-                                                        hasStalePartial: destinationNames.contains(Self.partialName(for: entry.name))))
+                                                        hasStalePartial: destinationNames.contains(Self.partialName(for: entry.name)),
+                                                        isUpdate: decision.isUpdate))
                 }
             }
         }
@@ -398,7 +607,9 @@ final class BackupModel: ObservableObject {
         runningMode = mode
         result = BackupResult()
         verifiedFiles = 0
-        progress = BackupProgress(totalFiles: plan.files.count, totalBytes: plan.totalBytes)
+        lastThroughputSampleDate = nil
+        lastThroughputSampleBytes = 0
+        progress = BackupProgress(totalFiles: plan.files.count, totalBytes: plan.totalBytes, startedAt: Date())
         knownFolders = plan.existingFolders
         beginBackgroundWork()
         AppDiagnostics.record("backup.started mode=\(mode.rawValue) files=\(plan.files.count) bytes=\(plan.totalBytes)")
@@ -467,6 +678,11 @@ final class BackupModel: ObservableObject {
                 progress.completedFiles = index + 1
                 progress.completedBytes += file.size
                 progress.currentFraction = 0
+                progress.recordThroughputSample(
+                    at: Date(),
+                    lastSampleDate: &lastThroughputSampleDate,
+                    lastSampleBytes: &lastThroughputSampleBytes
+                )
                 result = outcome
             }
 
@@ -491,6 +707,11 @@ final class BackupModel: ObservableObject {
         plan = nil
         phase = .finished
         runTask = nil
+        if let activePresetID, !outcome.cancelled {
+            let verb = mode == .move ? "Moved" : "Copied"
+            let summary = "\(verb) \(outcome.copied) file\(outcome.copied == 1 ? "" : "s") (\(outcome.copiedBytes.byteString))"
+            BackupPresetStore.shared.recordRun(presetID: activePresetID, summary: summary)
+        }
         AppDiagnostics.record("backup.finished mode=\(mode.rawValue) copied=\(outcome.copied) failed=\(outcome.failures.count) cancelled=\(outcome.cancelled) removed_folders=\(outcome.removedFolders)")
     }
 
@@ -628,18 +849,23 @@ final class BackupModel: ObservableObject {
                 try Self.prepareFilesystemTarget(folder: folderURL, partial: partialURL)
             }.value
 
+            let replaceExisting = file.isUpdate
             switch source {
             case .local, .external:
                 let sourceURL = try LocalStore.localURL(path: file.sourcePath, in: source)
                 try await Task.detached(priority: .userInitiated) {
-                    try Self.copyFilesystem(from: sourceURL, to: finalURL, via: partialURL)
+                    try Self.copyFilesystem(from: sourceURL, to: finalURL, via: partialURL, replaceExisting: replaceExisting)
                 }.value
             case .server(let profile):
                 do {
                     try await provider(profile).download(path: file.sourcePath, to: partialURL,
                                                          progress: progressHandler(index: index))
                     try await Task.detached(priority: .userInitiated) {
-                        try FileManager.default.moveItem(at: partialURL, to: finalURL)
+                        if replaceExisting && FileManager.default.fileExists(atPath: finalURL.path) {
+                            _ = try FileManager.default.replaceItemAt(finalURL, withItemAt: partialURL)
+                        } else {
+                            try FileManager.default.moveItem(at: partialURL, to: finalURL)
+                        }
                     }.value
                 } catch {
                     try? FileManager.default.removeItem(at: partialURL)
@@ -696,7 +922,16 @@ final class BackupModel: ObservableObject {
                     progress: progressHandler(index: index, offset: 0.5, scale: 0.5)
                 )
             }
-            try await destinationProvider.rename(from: partialPath, to: finalPath)
+            do {
+                try await destinationProvider.rename(from: partialPath, to: finalPath)
+            } catch {
+                if file.isUpdate {
+                    try? await destinationProvider.remove(path: finalPath, isDirectory: false)
+                    try await destinationProvider.rename(from: partialPath, to: finalPath)
+                } else {
+                    throw error
+                }
+            }
             if verifyCopies {
                 do {
                     try await verifyCopy(sourcePath: file.sourcePath, source: source,
@@ -786,6 +1021,11 @@ final class BackupModel: ObservableObject {
             Task { @MainActor in
                 guard let self, self.phase == .running, self.progress.currentIndex == index else { return }
                 self.progress.currentFraction = min(1, offset + value * scale)
+                self.progress.recordThroughputSample(
+                    at: Date(),
+                    lastSampleDate: &self.lastThroughputSampleDate,
+                    lastSampleBytes: &self.lastThroughputSampleBytes
+                )
             }
         }
     }
@@ -841,7 +1081,7 @@ final class BackupModel: ObservableObject {
             }.value
         case .server(let profile):
             return try await provider(profile).list(path: path).map {
-                BackupEntry(name: $0.name, isDirectory: $0.isDirectory, size: $0.size)
+                BackupEntry(name: $0.name, isDirectory: $0.isDirectory, size: $0.size, modified: $0.modified)
             }
         }
     }
@@ -929,7 +1169,7 @@ final class BackupModel: ObservableObject {
     }
 
     nonisolated private static func listFilesystem(_ directory: URL) throws -> [BackupEntry] {
-        let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey]
+        let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
         let contents = try FileManager.default.contentsOfDirectory(at: directory,
                                                                    includingPropertiesForKeys: keys,
                                                                    options: [.skipsHiddenFiles])
@@ -937,7 +1177,8 @@ final class BackupModel: ObservableObject {
             let values = try? url.resourceValues(forKeys: Set(keys))
             return BackupEntry(name: url.lastPathComponent,
                                isDirectory: values?.isDirectory ?? false,
-                               size: Int64(values?.fileSize ?? 0))
+                               size: Int64(values?.fileSize ?? 0),
+                               modified: values?.contentModificationDate)
         }
     }
 
@@ -952,10 +1193,17 @@ final class BackupModel: ObservableObject {
         return true
     }
 
-    nonisolated private static func copyFilesystem(from source: URL, to final: URL, via partial: URL) throws {
+    nonisolated private static func copyFilesystem(from source: URL,
+                                                   to final: URL,
+                                                   via partial: URL,
+                                                   replaceExisting: Bool = false) throws {
         do {
             try FileManager.default.copyItem(at: source, to: partial)
-            try FileManager.default.moveItem(at: partial, to: final)
+            if replaceExisting && FileManager.default.fileExists(atPath: final.path) {
+                _ = try FileManager.default.replaceItemAt(final, withItemAt: partial)
+            } else {
+                try FileManager.default.moveItem(at: partial, to: final)
+            }
         } catch {
             try? FileManager.default.removeItem(at: partial)
             throw error

@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
@@ -42,16 +43,23 @@ struct DenoiseView: View {
     @State private var showImporter = false
     @State private var showDestinationPicker = false
     @State private var compareJob: DenoiseJob?
+    @State private var previewJob: DenoiseJob?
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
+    @State private var isImportingPhotos = false
+    @State private var photosImportAlert: String?
     @State private var shareURL: URL?
     @State private var showShare = false
     @State private var exportURL: URL?
     @State private var showExporter = false
+
+    private let isoPresets: [Double] = [400, 800, 1600, 3200, 6400, 12800]
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 header
                 modelPicker
+                tuningSection
                 destinationPicker
                 actions
                 jobs
@@ -106,6 +114,9 @@ struct DenoiseView: View {
                 queue.exportDestination = DenoiseExportDestination(location: location, path: path)
             }
         }
+        .sheet(item: $previewJob) { job in
+            DenoiseTilePreviewView(job: job)
+        }
         .fullScreenCover(item: $compareJob) { job in
             if let outputURL = job.outputURL {
                 NavigationStack {
@@ -117,6 +128,18 @@ struct DenoiseView: View {
                     )
                 }
             }
+        }
+        .onChange(of: selectedPhotoItems) { _, items in
+            guard !items.isEmpty else { return }
+            selectedPhotoItems = []
+            Task { await importFromPhotos(items) }
+        }
+        .alert("Photos Import",
+               isPresented: Binding(get: { photosImportAlert != nil },
+                                    set: { if !$0 { photosImportAlert = nil } })) {
+            Button("OK", role: .cancel) { photosImportAlert = nil }
+        } message: {
+            Text(photosImportAlert ?? "")
         }
     }
 
@@ -190,6 +213,89 @@ struct DenoiseView: View {
         }
     }
 
+    private var tuningSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                SectionLabel(text: "Tuning")
+                Spacer()
+                if !queue.settings.isDefault {
+                    Button("Reset") {
+                        queue.settings = DenoiseSettings()
+                    }
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Theme.textSecondary)
+                    .disabled(queue.isRunning)
+                }
+            }
+
+            Card(padding: 12) {
+                VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Denoise strength")
+                                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                                .foregroundStyle(Theme.textPrimary)
+                            Spacer()
+                            Text("\(Int((queue.settings.clampedStrength * 100).rounded()))%")
+                                .font(.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit())
+                                .foregroundStyle(Theme.accent)
+                        }
+                        Slider(value: $queue.settings.strength, in: 0...1, step: 0.05)
+                            .tint(Theme.accent)
+                            .disabled(queue.isRunning)
+                        Text("Lower strength blends back original detail and natural sensor grain.")
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+
+                    Divider().background(Theme.divider)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("ISO conditioning")
+                                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                                .foregroundStyle(Theme.textPrimary)
+                            Spacer()
+                            Menu {
+                                Button("Auto (from EXIF)") {
+                                    queue.settings.isoOverride = nil
+                                }
+                                Divider()
+                                ForEach(isoPresets, id: \.self) { iso in
+                                    Button("ISO \(Int(iso))") {
+                                        queue.settings.isoOverride = iso
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(queue.settings.isoOverride.map { "ISO \(Int($0.rounded()))" } ?? "Auto (EXIF)")
+                                    Image(systemName: "chevron.up.chevron.down")
+                                        .font(.system(size: 10))
+                                }
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .foregroundStyle(Theme.accent)
+                            }
+                            .disabled(queue.isRunning)
+                        }
+
+                        if let override = queue.settings.isoOverride {
+                            Slider(
+                                value: Binding(
+                                    get: { override },
+                                    set: { queue.settings.isoOverride = $0 }
+                                ),
+                                in: 100...25600,
+                                step: 100
+                            )
+                            .tint(Theme.accent)
+                            .disabled(queue.isRunning)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private var destinationPicker: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -241,13 +347,26 @@ struct DenoiseView: View {
 
     private var actions: some View {
         VStack(spacing: 10) {
-            Button {
-                showImporter = true
-            } label: {
-                Label("Add RAW files", systemImage: "plus")
+            HStack(spacing: 10) {
+                Button {
+                    showImporter = true
+                } label: {
+                    Label("Add from Files", systemImage: "folder.badge.plus")
+                }
+                .buttonStyle(SecondaryButtonStyle())
+                .frame(maxWidth: .infinity)
+
+                PhotosPicker(
+                    selection: $selectedPhotoItems,
+                    matching: .images,
+                    photoLibrary: .shared()
+                ) {
+                    Label(isImportingPhotos ? "Importing…" : "Add from Photos", systemImage: "photo.on.rectangle")
+                }
+                .buttonStyle(SecondaryButtonStyle())
+                .frame(maxWidth: .infinity)
+                .disabled(isImportingPhotos)
             }
-            .buttonStyle(SecondaryButtonStyle())
-            .frame(maxWidth: .infinity)
 
             HStack(spacing: 10) {
                 Button {
@@ -296,7 +415,7 @@ struct DenoiseView: View {
                         Text("Nothing queued")
                             .font(.system(size: 14, weight: .semibold, design: .rounded))
                             .foregroundStyle(Theme.textPrimary)
-                        Text("Add RAW files, choose a model, then start the batch. Exports land in Files → Exports; use Save to Files to copy a DNG to another location.")
+                        Text("Add RAW files from Files, Photos, External Drives, or NAS servers, tune strength/ISO or inspect a 1:1 tile preview, then start the batch.")
                             .font(.system(size: 12, design: .rounded))
                             .foregroundStyle(Theme.textSecondary)
                     }
@@ -305,6 +424,9 @@ struct DenoiseView: View {
 
             ForEach(queue.jobs) { job in
                 JobRow(job: job,
+                       onPreview: {
+                           previewJob = job
+                       },
                        onCompare: {
                            compareJob = job
                        },
@@ -320,10 +442,67 @@ struct DenoiseView: View {
             }
         }
     }
+
+    @MainActor
+    private func importFromPhotos(_ items: [PhotosPickerItem]) async {
+        isImportingPhotos = true
+        defer { isImportingPhotos = false }
+
+        let identifiers = items.compactMap(\.itemIdentifier)
+        var added = 0
+        var skippedNonRAW = 0
+        var failures: [String] = []
+
+        if !identifiers.isEmpty {
+            let result = await queue.importFromPhotos(identifiers: identifiers)
+            added += result.added
+            skippedNonRAW += result.skippedNonRAW
+            failures.append(contentsOf: result.failures)
+        }
+
+        let itemsWithoutID = items.filter { $0.itemIdentifier == nil }
+        for item in itemsWithoutID {
+            let rawType = item.supportedContentTypes.first { $0.conforms(to: .rawImage) }
+            guard let rawType else {
+                skippedNonRAW += 1
+                continue
+            }
+            do {
+                guard let data = try await item.loadTransferable(type: Data.self) else {
+                    skippedNonRAW += 1
+                    continue
+                }
+                let ext = rawType.preferredFilenameExtension ?? "dng"
+                let destination = LocalStore.unique(
+                    ImportedFileStore.inbox.appendingPathComponent("photos-\(UUID().uuidString.prefix(6)).\(ext)")
+                )
+                try data.write(to: destination, options: .atomic)
+                queue.add(urls: [destination])
+                added += 1
+            } catch {
+                failures.append(error.localizedDescription)
+            }
+        }
+
+        if skippedNonRAW > 0 || !failures.isEmpty {
+            var parts: [String] = []
+            if added > 0 {
+                parts.append("Queued \(added) RAW photo\(added == 1 ? "" : "s").")
+            }
+            if skippedNonRAW > 0 {
+                parts.append("Skipped \(skippedNonRAW) non-RAW item\(skippedNonRAW == 1 ? "" : "s") (Denoise requires DNG/RAW files).")
+            }
+            if !failures.isEmpty {
+                parts.append(failures.prefix(3).joined(separator: "\n"))
+            }
+            photosImportAlert = parts.joined(separator: "\n")
+        }
+    }
 }
 
 private struct JobRow: View {
     let job: DenoiseJob
+    let onPreview: () -> Void
     let onCompare: () -> Void
     let onShare: () -> Void
     let onExportToFiles: () -> Void
@@ -360,12 +539,30 @@ private struct JobRow: View {
                             Text(job.fileExtension)
                             Text("·")
                             Text(job.model.title.replacingOccurrences(of: "TreeNet Denoise", with: "TreeNet"))
+                            if job.settings.clampedStrength < 0.999 {
+                                Text("·")
+                                Text("\(Int((job.settings.clampedStrength * 100).rounded()))%")
+                            }
+                            if let iso = job.settings.isoOverride {
+                                Text("·")
+                                Text("ISO \(Int(iso.rounded()))")
+                            }
                         }
                         .font(.system(size: 10, design: .rounded))
                         .foregroundStyle(Theme.textSecondary)
                     }
                     Spacer()
                     statusBadge
+                }
+
+                if job.status == .queued {
+                    Button(action: onPreview) {
+                        Label("Preview 1:1 & Tune", systemImage: "slider.horizontal.below.rectangle")
+                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+                            .foregroundStyle(Theme.accent)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(queue.isRunning)
                 }
 
                 if job.status == .running {
@@ -410,6 +607,9 @@ private struct JobRow: View {
             }
         }
         .contextMenu {
+            if job.status == .queued && !queue.isRunning {
+                Button("Preview 1:1 & Tune") { onPreview() }
+            }
             if job.status == .finished {
                 Button("Before / After Compare") { onCompare() }
                 Button("Save to Photos") { queue.exportToPhotoLibrary(job) }

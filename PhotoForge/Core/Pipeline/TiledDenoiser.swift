@@ -2,6 +2,7 @@ import Accelerate
 import CoreImage
 import CoreML
 import Foundation
+import UIKit
 
 enum DenoiseError: LocalizedError {
     case modelMissing(String)
@@ -19,11 +20,47 @@ enum DenoiseError: LocalizedError {
     }
 }
 
+struct DenoiseSettings: Codable, Equatable, Hashable, Sendable {
+    var strength: Double = 1.0
+    var isoOverride: Double? = nil
+
+    var clampedStrength: Double {
+        min(max(strength, 0), 1)
+    }
+
+    var isDefault: Bool {
+        clampedStrength >= 0.999 && isoOverride == nil
+    }
+
+    func effectiveISO(exifISO: Double) -> Double {
+        min(max(isoOverride ?? exifISO, 50), 65_535)
+    }
+
+    static func blend(original: [Float], denoised: [Float], strength: Double) -> [Float] {
+        let count = min(original.count, denoised.count)
+        let alpha = Float(min(max(strength, 0), 1))
+        let invAlpha = 1 - alpha
+        var output = [Float](repeating: 0, count: count)
+        for index in 0..<count {
+            output[index] = alpha * denoised[index] + invAlpha * original[index]
+        }
+        return output
+    }
+}
+
+struct DenoiseTilePreviewResult: Sendable {
+    let original: UIImage
+    let denoised: UIImage
+    let exifISO: Double
+    let effectiveISO: Double
+}
+
 struct DenoiseConfiguration {
     var model: DenoiseModel = .treeNetLight
     var tileSize: Int = 256
     var overlap: Int = 64
     var computeUnits: MLComputeUnits = .cpuAndNeuralEngine
+    var settings: DenoiseSettings = DenoiseSettings()
 }
 
 /// Runs a RawForge TreeNet model over an image using 256 px tiles with a
@@ -80,9 +117,13 @@ final class TiledDenoiser {
         let window = Self.raisedCosine(size: tile)
         let clampImage = image.clampedToExtent()
 
+        let effectiveISO = configuration.settings.effectiveISO(exifISO: iso)
+        let strength = Float(configuration.settings.clampedStrength)
+        let invStrength = 1 - strength
+
         let input = try MLMultiArray(shape: [NSNumber(value: 1), NSNumber(value: 3), NSNumber(value: tile), NSNumber(value: tile)], dataType: .float16)
         let conditioning = try MLMultiArray(shape: [NSNumber(value: 1), NSNumber(value: 1)], dataType: .float16)
-        conditioning[0] = NSNumber(value: Double(Float16(min(max(iso, 0), 65_535) / 6_400)))
+        conditioning[0] = NSNumber(value: Double(Float16(effectiveISO / 6_400)))
         let inputPointer = input.dataPointer.bindMemory(to: Float16.self, capacity: 3 * tile * tile)
 
         var rgba = [UInt16](repeating: 0, count: tile * tile * 4)
@@ -142,6 +183,10 @@ final class TiledDenoiser {
                     for index in 0..<(3 * tile * tile) {
                         tilePlane[index] = Float(inputPointer[index])
                     }
+                } else if strength < 0.999 {
+                    for index in 0..<(3 * tile * tile) {
+                        tilePlane[index] = strength * tilePlane[index] + invStrength * Float(inputPointer[index])
+                    }
                 }
 
                 let validWidth = min(tile, width - left)
@@ -165,6 +210,160 @@ final class TiledDenoiser {
             }
         }
         return output
+    }
+
+    /// Runs a single tile near `normalizedCenter` (in display coordinates) for fast
+    /// interactive previewing of model, strength, and ISO conditioning.
+    func previewTile(image: CIImage,
+                     width: Int,
+                     height: Int,
+                     iso: Double,
+                     exifOrientation: UInt32 = 1,
+                     normalizedCenter: CGPoint = CGPoint(x: 0.5, y: 0.5)) throws -> DenoiseTilePreviewResult {
+        guard width > 1, height > 1 else { throw DenoiseError.emptyImage }
+
+        let context = RawDecoder.makeContext()
+        let tile = configuration.tileSize
+        let sensorCenter = Self.sensorNormalizedPoint(fromDisplay: normalizedCenter, exifOrientation: exifOrientation)
+        let centerX = Int((sensorCenter.x * Double(width)).rounded())
+        let centerY = Int((sensorCenter.y * Double(height)).rounded())
+        let maxLeft = max(0, width - tile)
+        let maxTop = max(0, height - tile)
+        let left = min(max(0, centerX - tile / 2), maxLeft)
+        let top = min(max(0, centerY - tile / 2), maxTop)
+        let ciY = height - top - tile
+
+        let rect = CGRect(x: left, y: ciY, width: tile, height: tile)
+        let patch = image.clampedToExtent().cropped(to: rect)
+
+        var rgba = [UInt16](repeating: 0, count: tile * tile * 4)
+        rgba.withUnsafeMutableBytes { raw in
+            context.render(patch,
+                           toBitmap: raw.baseAddress!,
+                           rowBytes: tile * 8,
+                           bounds: rect,
+                           format: .RGBAh,
+                           colorSpace: RawDecoder.linearSpace)
+        }
+
+        let input = try MLMultiArray(shape: [NSNumber(value: 1), NSNumber(value: 3), NSNumber(value: tile), NSNumber(value: tile)], dataType: .float16)
+        let conditioning = try MLMultiArray(shape: [NSNumber(value: 1), NSNumber(value: 1)], dataType: .float16)
+        let effectiveISO = configuration.settings.effectiveISO(exifISO: iso)
+        conditioning[0] = NSNumber(value: Double(Float16(effectiveISO / 6_400)))
+        let inputPointer = input.dataPointer.bindMemory(to: Float16.self, capacity: 3 * tile * tile)
+
+        var originalPlane = [Float](repeating: 0, count: 3 * tile * tile)
+        rgba.withUnsafeBufferPointer { source in
+            for index in 0..<(tile * tile) {
+                let base = index * 4
+                let r = Self.sanitise(Float16(bitPattern: source[base]))
+                let g = Self.sanitise(Float16(bitPattern: source[base + 1]))
+                let b = Self.sanitise(Float16(bitPattern: source[base + 2]))
+                inputPointer[index] = r
+                inputPointer[tile * tile + index] = g
+                inputPointer[2 * tile * tile + index] = b
+                originalPlane[index] = Float(r)
+                originalPlane[tile * tile + index] = Float(g)
+                originalPlane[2 * tile * tile + index] = Float(b)
+            }
+        }
+
+        var denoisedPlane = [Float](repeating: 0, count: 3 * tile * tile)
+        var usable = try predict(model, input: input, conditioning: conditioning,
+                                 tile: tile, inputPointer: inputPointer, into: &denoisedPlane)
+        if !usable {
+            if cpuModel == nil {
+                cpuModel = try? Self.loadModel(configuration.model, computeUnits: .cpuOnly)
+            }
+            if let cpuModel {
+                usable = try predict(cpuModel, input: input, conditioning: conditioning,
+                                     tile: tile, inputPointer: inputPointer, into: &denoisedPlane)
+            }
+        }
+        if !usable {
+            denoisedPlane = originalPlane
+        } else if configuration.settings.clampedStrength < 0.999 {
+            denoisedPlane = DenoiseSettings.blend(
+                original: originalPlane,
+                denoised: denoisedPlane,
+                strength: configuration.settings.clampedStrength
+            )
+        }
+
+        let uiOrientation = Self.uiImageOrientation(from: exifOrientation)
+        guard let originalImage = Self.renderLinearTileToUIImage(plane: originalPlane, tile: tile, orientation: uiOrientation),
+              let denoisedImage = Self.renderLinearTileToUIImage(plane: denoisedPlane, tile: tile, orientation: uiOrientation) else {
+            throw DenoiseError.modelFailed("Could not render tile preview.")
+        }
+
+        return DenoiseTilePreviewResult(
+            original: originalImage,
+            denoised: denoisedImage,
+            exifISO: iso,
+            effectiveISO: effectiveISO
+        )
+    }
+
+    private static func renderLinearTileToUIImage(plane: [Float],
+                                                  tile: Int,
+                                                  orientation: UIImage.Orientation) -> UIImage? {
+        let count = tile * tile
+        guard plane.count >= 3 * count else { return nil }
+        var floatRGBA = [Float](repeating: 1, count: count * 4)
+        for row in 0..<tile {
+            // CIImage(bitmapData:) expects bottom-up rows; flip row index.
+            let dstRow = tile - 1 - row
+            for col in 0..<tile {
+                let srcIndex = row * tile + col
+                let dstBase = (dstRow * tile + col) * 4
+                floatRGBA[dstBase] = plane[srcIndex]
+                floatRGBA[dstBase + 1] = plane[count + srcIndex]
+                floatRGBA[dstBase + 2] = plane[2 * count + srcIndex]
+                floatRGBA[dstBase + 3] = 1
+            }
+        }
+        let data = floatRGBA.withUnsafeBytes { Data($0) }
+        let ciImage = CIImage(
+            bitmapData: data,
+            bytesPerRow: tile * 16,
+            size: CGSize(width: tile, height: tile),
+            format: .RGBAf,
+            colorSpace: RawDecoder.linearSpace
+        )
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let displayContext = CIContext(options: [.workingColorSpace: RawDecoder.linearSpace, .outputColorSpace: srgb])
+        guard let cgImage = displayContext.createCGImage(ciImage, from: ciImage.extent, format: .RGBA8, colorSpace: srgb) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage, scale: 1, orientation: orientation)
+    }
+
+    private static func sensorNormalizedPoint(fromDisplay point: CGPoint, exifOrientation: UInt32) -> CGPoint {
+        let x = min(max(Double(point.x), 0), 1)
+        let y = min(max(Double(point.y), 0), 1)
+        switch exifOrientation {
+        case 2: return CGPoint(x: 1 - x, y: y)
+        case 3: return CGPoint(x: 1 - x, y: 1 - y)
+        case 4: return CGPoint(x: x, y: 1 - y)
+        case 5: return CGPoint(x: y, y: x)
+        case 6: return CGPoint(x: y, y: 1 - x)
+        case 7: return CGPoint(x: 1 - y, y: 1 - x)
+        case 8: return CGPoint(x: 1 - y, y: x)
+        default: return CGPoint(x: x, y: y)
+        }
+    }
+
+    private static func uiImageOrientation(from exifOrientation: UInt32) -> UIImage.Orientation {
+        switch exifOrientation {
+        case 2: return .upMirrored
+        case 3: return .down
+        case 4: return .downMirrored
+        case 5: return .leftMirrored
+        case 6: return .right
+        case 7: return .rightMirrored
+        case 8: return .left
+        default: return .up
+        }
     }
 
     private static func sanitise(_ value: Float16) -> Float16 {

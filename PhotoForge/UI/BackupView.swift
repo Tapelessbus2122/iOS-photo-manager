@@ -7,8 +7,12 @@ struct BackupView: View {
     @EnvironmentObject private var servers: ServerStore
     @EnvironmentObject private var drives: ExternalDriveStore
     @EnvironmentObject private var appearance: AppearanceSettings
+    @ObservedObject private var presetStore = BackupPresetStore.shared
+
     @State private var showDestinationPicker = false
     @State private var confirmMove = false
+    @State private var showSavePresetPrompt = false
+    @State private var newPresetName = ""
 
     private let missingListLimit = 200
 
@@ -16,6 +20,7 @@ struct BackupView: View {
 
     var body: some View {
         List {
+            presetsSection
             modeSection
             sourceSection
             destinationSection
@@ -37,6 +42,19 @@ struct BackupView: View {
                 backup.setDestination(location, path: path)
             }
         }
+        .alert("Save Backup Preset", isPresented: $showSavePresetPrompt) {
+            TextField("Preset name (e.g. Card → Studio NAS)", text: $newPresetName)
+            Button("Save") {
+                if let preset = backup.makePreset(named: newPresetName) {
+                    presetStore.save(preset)
+                    backup.activePresetID = preset.id
+                }
+                newPresetName = ""
+            }
+            Button("Cancel", role: .cancel) { newPresetName = "" }
+        } message: {
+            Text("Saves the current mode, source, selected folders, destination, and verification settings for one-tap reuse.")
+        }
         .alert(backup.mode.title,
                isPresented: Binding(get: { backup.errorText != nil },
                                     set: { if !$0 { backup.errorText = nil } })) {
@@ -57,6 +75,97 @@ struct BackupView: View {
         return "Move \(count) File\(count == 1 ? "" : "s")?"
     }
 
+    // MARK: Presets
+
+    @ViewBuilder
+    private var presetsSection: some View {
+        if !presetStore.presets.isEmpty || backup.canScan {
+            Section {
+                ForEach(presetStore.presets) { preset in
+                    HStack(spacing: 10) {
+                        Button {
+                            loadPreset(preset, autoScan: false)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(preset.name)
+                                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                                        .foregroundStyle(Theme.textPrimary)
+                                    Pill(text: preset.mode.title, tone: preset.mode == .move ? Theme.danger : Theme.accent)
+                                    if backup.activePresetID == preset.id {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(Theme.success)
+                                    }
+                                }
+                                Text("\(preset.source.fallbackTitle) → \(preset.destination.fallbackTitle)")
+                                    .font(.system(size: 11, design: .rounded))
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .lineLimit(1)
+                                if let summary = preset.lastSummary, let lastRun = preset.lastRunAt {
+                                    Text("\(summary) · \(lastRun.shortString)")
+                                        .font(.system(size: 10, design: .rounded))
+                                        .foregroundStyle(Theme.textSecondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(backup.isBusy)
+
+                        Spacer(minLength: 6)
+
+                        Button("Scan") {
+                            loadPreset(preset, autoScan: true)
+                        }
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(Theme.accentSoft))
+                        .foregroundStyle(Theme.accent)
+                        .buttonStyle(.plain)
+                        .disabled(backup.isBusy)
+                    }
+                    .padding(.vertical, 2)
+                }
+                .onDelete { offsets in
+                    for idx in offsets where presetStore.presets.indices.contains(idx) {
+                        let id = presetStore.presets[idx].id
+                        presetStore.delete(id)
+                        if backup.activePresetID == id {
+                            backup.activePresetID = nil
+                        }
+                    }
+                }
+                .deleteDisabled(backup.isBusy)
+
+                if backup.canScan {
+                    Button {
+                        newPresetName = "\(backup.source.title) → \(backup.destination?.title ?? "Backup")"
+                        showSavePresetPrompt = true
+                    } label: {
+                        Label("Save Current Setup as Preset", systemImage: "bookmark.badge.plus")
+                            .foregroundStyle(Theme.accent)
+                    }
+                    .disabled(backup.isBusy)
+                }
+            } header: {
+                SectionLabel(text: "Saved presets")
+            }
+        }
+    }
+
+    private func loadPreset(_ preset: BackupPreset, autoScan: Bool) {
+        do {
+            try backup.applyPreset(preset, drives: drives.drives, servers: servers.profiles)
+            if autoScan {
+                backup.scan()
+            }
+        } catch {
+            backup.errorText = error.localizedDescription
+        }
+    }
+
     // MARK: Mode
 
     private var modeSection: some View {
@@ -69,13 +178,21 @@ struct BackupView: View {
             .pickerStyle(.segmented)
             .disabled(backup.isBusy)
 
+            Picker("Sync rule", selection: $backup.syncMode) {
+                ForEach(BackupSyncMode.allCases) { syncMode in
+                    Text(syncMode.title).tag(syncMode)
+                }
+            }
+            .font(.system(size: 13, design: .rounded))
+            .disabled(backup.isBusy)
+
             Toggle("Verify transferred files (SHA-256)", isOn: $backup.verifyCopies)
                 .font(.system(size: 13, design: .rounded))
                 .disabled(backup.isBusy)
         } footer: {
             Text(isMove
-                 ? "Moves the files the destination doesn't have yet. Each file is removed from the source once its copy is complete; files already at the destination stay in the source."
-                 : "Copies the files the destination doesn't have yet. Nothing is removed from the source.")
+                 ? "Moves files matching the sync rule. \(backup.syncMode.summary) Files already up to date stay in the source."
+                 : "Copies files matching the sync rule without removing anything from the source. \(backup.syncMode.summary)")
         }
     }
 
@@ -252,6 +369,21 @@ struct BackupView: View {
             Text("\(progress.completedFiles) of \(progress.totalFiles) files · \(progress.completedBytes.byteString) of \(progress.totalBytes.byteString)")
                 .font(.system(size: 11, design: .rounded).monospacedDigit())
                 .foregroundStyle(Theme.textSecondary)
+            if progress.speedString != nil || progress.etaString != nil {
+                HStack(spacing: 8) {
+                    if let speed = progress.speedString {
+                        Text(speed)
+                    }
+                    if progress.speedString != nil && progress.etaString != nil {
+                        Text("·")
+                    }
+                    if let eta = progress.etaString {
+                        Text(eta)
+                    }
+                }
+                .font(.system(size: 11, weight: .medium, design: .rounded).monospacedDigit())
+                .foregroundStyle(Theme.accent)
+            }
         }
         .padding(.vertical, 4)
     }
@@ -261,7 +393,7 @@ struct BackupView: View {
         let destinationTitle = backup.destination?.title ?? "the destination"
         if plan.files.isEmpty {
             VStack(alignment: .leading, spacing: 4) {
-                Label(isMove ? "Nothing to move" : "Everything is already backed up",
+                Label(isMove ? "Nothing to move" : "Everything is up to date",
                       systemImage: "checkmark.circle.fill")
                     .font(.system(size: 14, weight: .semibold, design: .rounded))
                     .foregroundStyle(Theme.success)
@@ -272,11 +404,19 @@ struct BackupView: View {
             .padding(.vertical, 4)
         } else {
             VStack(alignment: .leading, spacing: 4) {
-                Text(isMove
-                     ? "\(plan.files.count) of \(plan.checkedCount) files will be moved"
-                     : "\(plan.files.count) of \(plan.checkedCount) files are missing")
-                    .font(.system(size: 14, weight: .semibold, design: .rounded))
-                    .foregroundStyle(Theme.textPrimary)
+                if plan.updatedCount > 0 {
+                    Text(isMove
+                         ? "\(plan.files.count) of \(plan.checkedCount) files will be moved (\(plan.newCount) new, \(plan.updatedCount) updated)"
+                         : "\(plan.newCount) missing, \(plan.updatedCount) updated (of \(plan.checkedCount) checked)")
+                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Theme.textPrimary)
+                } else {
+                    Text(isMove
+                         ? "\(plan.files.count) of \(plan.checkedCount) files will be moved"
+                         : "\(plan.files.count) of \(plan.checkedCount) files are missing")
+                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Theme.textPrimary)
+                }
                 Text("\(plan.totalBytes.byteString) to \(isMove ? "move" : "copy") to \(destinationTitle)")
                     .font(.system(size: 12, design: .rounded))
                     .foregroundStyle(Theme.textSecondary)
@@ -337,12 +477,15 @@ struct BackupView: View {
         if backup.phase == .scanned, let plan = backup.plan, !plan.files.isEmpty {
             Section {
                 ForEach(plan.files.prefix(missingListLimit)) { file in
-                    HStack(spacing: 10) {
+                    HStack(spacing: 8) {
                         Text(file.relativePath)
                             .font(.system(size: 12, design: .rounded))
                             .foregroundStyle(Theme.textPrimary)
                             .lineLimit(1)
                             .truncationMode(.middle)
+                        if file.isUpdate {
+                            Pill(text: "Update", tone: Theme.accent)
+                        }
                         Spacer(minLength: 8)
                         Text(file.size.byteString)
                             .font(.system(size: 11, design: .rounded).monospacedDigit())
@@ -355,7 +498,7 @@ struct BackupView: View {
                         .foregroundStyle(Theme.textSecondary)
                 }
             } header: {
-                SectionLabel(text: isMove ? "To move" : "Missing at destination")
+                SectionLabel(text: isMove ? "To move" : (plan.updatedCount > 0 ? "To transfer" : "Missing at destination"))
             }
         }
     }

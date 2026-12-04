@@ -1,9 +1,10 @@
+import MapKit
+import Photos
 import SwiftUI
 import ImageIO
 import UIKit
-import MapKit
 
-struct PhotoAnnotation: Codable {
+struct PhotoAnnotation: Codable, Equatable {
     var rating = 0
     var rejected = false
     var event = ""
@@ -13,11 +14,71 @@ struct PhotoAnnotation: Codable {
     var driver = ""
     var corner = ""
     var captureDetails = ""
+    var adjustments: PhotoAdjustments? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case rating
+        case rejected
+        case event
+        case track
+        case session
+        case carNumber
+        case driver
+        case corner
+        case captureDetails
+        case adjustments
+    }
+
+    init(rating: Int = 0,
+         rejected: Bool = false,
+         event: String = "",
+         track: String = "",
+         session: String = "",
+         carNumber: String = "",
+         driver: String = "",
+         corner: String = "",
+         captureDetails: String = "",
+         adjustments: PhotoAdjustments? = nil) {
+        self.rating = rating
+        self.rejected = rejected
+        self.event = event
+        self.track = track
+        self.session = session
+        self.carNumber = carNumber
+        self.driver = driver
+        self.corner = corner
+        self.captureDetails = captureDetails
+        self.adjustments = adjustments
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        rating = try container.decodeIfPresent(Int.self, forKey: .rating) ?? 0
+        rejected = try container.decodeIfPresent(Bool.self, forKey: .rejected) ?? false
+        event = try container.decodeIfPresent(String.self, forKey: .event) ?? ""
+        track = try container.decodeIfPresent(String.self, forKey: .track) ?? ""
+        session = try container.decodeIfPresent(String.self, forKey: .session) ?? ""
+        carNumber = try container.decodeIfPresent(String.self, forKey: .carNumber) ?? ""
+        driver = try container.decodeIfPresent(String.self, forKey: .driver) ?? ""
+        corner = try container.decodeIfPresent(String.self, forKey: .corner) ?? ""
+        captureDetails = try container.decodeIfPresent(String.self, forKey: .captureDetails) ?? ""
+        adjustments = try container.decodeIfPresent(PhotoAdjustments.self, forKey: .adjustments)
+    }
 
     var searchableText: String {
         [event, track, session, carNumber, driver, corner, captureDetails]
             .filter { !$0.isEmpty }
             .joined(separator: " ")
+    }
+}
+
+@MainActor
+final class PhotoAnnotationObserver: ObservableObject {
+    static let shared = PhotoAnnotationObserver()
+    @Published private(set) var revision: Int = 0
+
+    func notifyChanged() {
+        revision += 1
     }
 }
 
@@ -66,6 +127,7 @@ enum PhotoAnnotationStore {
         }
         try persist(updated)
         annotations = updated
+        PhotoAnnotationObserver.shared.notifyChanged()
     }
 
     static func removeAnnotations(for items: [RemoteItem], in location: StorageLocation) throws {
@@ -77,6 +139,7 @@ enum PhotoAnnotationStore {
         guard updated.count != annotations.count else { return }
         try persist(updated)
         annotations = updated
+        PhotoAnnotationObserver.shared.notifyChanged()
     }
 
     static func renameAnnotations(_ paths: [(from: String, to: String)],
@@ -99,6 +162,7 @@ enum PhotoAnnotationStore {
         guard !moved.isEmpty else { return }
         try persist(updated)
         annotations = updated
+        PhotoAnnotationObserver.shared.notifyChanged()
     }
 
     static func renameAnnotation(for item: RemoteItem, to newPath: String, in location: StorageLocation) throws {
@@ -114,6 +178,7 @@ enum PhotoAnnotationStore {
         updated[key(for: newItem, in: location)] = annotation
         try persist(updated)
         annotations = updated
+        PhotoAnnotationObserver.shared.notifyChanged()
     }
 
     private static func persist(_ annotations: [String: PhotoAnnotation]) throws {
@@ -289,6 +354,7 @@ struct PhotoReviewPager: View {
     let gpxEventID: UUID?
     let gpxClockOffset: TimeInterval
 
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var selectedItemID: String
 
     init(items: [RemoteItem],
@@ -303,6 +369,10 @@ struct PhotoReviewPager: View {
         _selectedItemID = State(initialValue: selectedItemID)
     }
 
+    private var currentIndex: Int {
+        items.firstIndex(where: { $0.id == selectedItemID }) ?? 0
+    }
+
     var body: some View {
         Group {
             if items.isEmpty {
@@ -313,6 +383,35 @@ struct PhotoReviewPager: View {
                                 gpxEventID: gpxEventID,
                                 gpxClockOffset: gpxClockOffset,
                                 showsToolbar: true)
+            } else if horizontalSizeClass == .regular {
+                let activeItem = items.indices.contains(currentIndex) ? items[currentIndex] : items[0]
+                VStack(spacing: 0) {
+                    PhotoReviewView(item: activeItem,
+                                    location: location,
+                                    gpxEventID: gpxEventID,
+                                    gpxClockOffset: gpxClockOffset,
+                                    showsToolbar: true)
+                        .id(activeItem.id)
+
+                    Divider().background(Theme.divider)
+
+                    FilmstripBar(
+                        items: items,
+                        location: location,
+                        selectedItemID: $selectedItemID
+                    )
+                }
+                .background {
+                    HStack {
+                        Button("Previous") { moveSelection(by: -1) }
+                            .keyboardShortcut(.leftArrow, modifiers: [])
+                        Button("Next") { moveSelection(by: 1) }
+                            .keyboardShortcut(.rightArrow, modifiers: [])
+                    }
+                    .frame(width: 0, height: 0)
+                    .opacity(0.001)
+                    .accessibilityHidden(true)
+                }
             } else {
                 TabView(selection: $selectedItemID) {
                     ForEach(items) { item in
@@ -328,6 +427,148 @@ struct PhotoReviewPager: View {
             }
         }
     }
+
+    private func moveSelection(by offset: Int) {
+        let next = currentIndex + offset
+        guard items.indices.contains(next) else { return }
+        selectedItemID = items[next].id
+    }
+}
+
+private struct FilmstripBar: View {
+    let items: [RemoteItem]
+    let location: StorageLocation
+    @Binding var selectedItemID: String
+
+    @ObservedObject private var observer = PhotoAnnotationObserver.shared
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 8) {
+                    ForEach(items) { item in
+                        FilmstripThumbnailCell(
+                            item: item,
+                            location: location,
+                            isSelected: item.id == selectedItemID,
+                            revision: observer.revision
+                        )
+                        .id(item.id)
+                        .onTapGesture {
+                            selectedItemID = item.id
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+            }
+            .frame(height: 84)
+            .background(Theme.surface)
+            .onAppear {
+                proxy.scrollTo(selectedItemID, anchor: .center)
+            }
+            .onChange(of: selectedItemID) { _, newValue in
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    proxy.scrollTo(newValue, anchor: .center)
+                }
+            }
+        }
+    }
+}
+
+private struct FilmstripThumbnailCell: View {
+    let item: RemoteItem
+    let location: StorageLocation
+    let isSelected: Bool
+    let revision: Int
+
+    @State private var thumbnail: UIImage?
+
+    private var annotation: PhotoAnnotation {
+        _ = revision
+        return PhotoAnnotationStore.annotation(for: item, in: location)
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottomLeading) {
+            Group {
+                if let thumbnail {
+                    Image(uiImage: thumbnail)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    Color.black.opacity(0.4)
+                        .overlay {
+                            Image(systemName: "photo")
+                                .font(.system(size: 14))
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                }
+            }
+            .frame(width: 72, height: 64)
+            .clipped()
+
+            HStack(spacing: 3) {
+                if annotation.rating > 0 {
+                    HStack(spacing: 1) {
+                        Image(systemName: "star.fill")
+                            .font(.system(size: 8))
+                        Text("\(annotation.rating)")
+                            .font(.system(size: 9, weight: .bold, design: .rounded))
+                    }
+                    .foregroundStyle(Theme.accent)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 2)
+                    .background(.black.opacity(0.72), in: Capsule())
+                }
+                Spacer(minLength: 0)
+                if annotation.rejected {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.danger)
+                        .background(Circle().fill(.black.opacity(0.7)))
+                }
+            }
+            .padding(4)
+        }
+        .frame(width: 72, height: 64)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(isSelected ? Theme.accent : Color.white.opacity(0.12), lineWidth: isSelected ? 2.5 : 1)
+        )
+        .task(id: item.id) {
+            await loadThumbnail()
+        }
+    }
+
+    @MainActor
+    private func loadThumbnail() async {
+        switch location {
+        case .local:
+            guard let url = try? LocalStore.localURL(path: item.path, in: .local) else { return }
+            thumbnail = await Task.detached(priority: .utility) {
+                Thumbnails.load(url: url, maxPixel: 160)
+            }.value
+        case .external(let drive):
+            guard (try? ExternalDriveStore.shared.beginAccess(drive)) != nil else { return }
+            defer { ExternalDriveStore.shared.endAccess(drive) }
+            guard let url = try? LocalStore.localURL(path: item.path, in: .external(drive)) else { return }
+            thumbnail = await Task.detached(priority: .utility) {
+                Thumbnails.load(url: url, maxPixel: 160)
+            }.value
+        case .server(let profile):
+            thumbnail = await RemoteThumbnailCache.shared.thumbnail(for: item, on: profile, maxPixel: 160)
+        }
+    }
+}
+
+private enum ReviewInspectorTab: String, CaseIterable, Identifiable {
+    case cull = "Cull & Tags"
+    case adjust = "Adjust"
+    case details = "EXIF & Map"
+
+    var id: String { rawValue }
 }
 
 struct PhotoReviewView: View {
@@ -337,10 +578,21 @@ struct PhotoReviewView: View {
     let gpxClockOffset: TimeInterval
     let showsToolbar: Bool
 
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var queue: DenoiseQueue
-    @State private var image: UIImage?
+
+    @State private var baseImage: UIImage?
+    @State private var displayedImage: UIImage?
     @State private var metadata: [(String, String)] = []
     @State private var annotation = PhotoAnnotation()
+    @State private var adjustments = PhotoAdjustments()
+    @State private var isHoldingOriginal = false
+    @State private var renderAdjustTask: Task<Void, Never>?
+
+    @State private var inspectorTab: ReviewInspectorTab = .cull
+    @State private var showInspector = true
+    @State private var showCompactAdjust = false
+
     @State private var isLoading = true
     @State private var errorText: String?
     @State private var saveMessage: String?
@@ -356,12 +608,15 @@ struct PhotoReviewView: View {
     @State private var zoomLoadError: String?
     @State private var isAddingToDenoise = false
     @State private var isLoadingZoomImage = false
+    @State private var isExportingAdjusted = false
+    @State private var exportedShareURL: URL?
     @State private var hasDisappeared = false
     @State private var showHistogram = false
     @State private var showClipping = false
     @State private var showFocusPeaking = false
     @State private var analysis: PhotoAnalysisResult?
     @State private var isAnalyzing = false
+    @FocusState private var isEditingTextField: Bool
 
     init(item: RemoteItem,
          location: StorageLocation,
@@ -379,112 +634,43 @@ struct PhotoReviewView: View {
         ImportedFileStore.denoisableExtensions.contains(item.extensionLabel)
     }
 
+    private var activeCanvasImage: UIImage? {
+        if isHoldingOriginal {
+            return baseImage
+        }
+        return displayedImage ?? baseImage
+    }
+
+    private var imageAspectRatio: Double? {
+        guard let baseImage, baseImage.size.height > 0 else { return nil }
+        return Double(baseImage.size.width / baseImage.size.height)
+    }
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                Group {
-                    if let image {
-                        Button {
-                            openZoomViewer()
-                        } label: {
-                            Image(uiImage: image)
-                                .resizable()
-                                .scaledToFit()
-                                .overlay {
-                                    if showClipping, let clipping = analysis?.clippingOverlay {
-                                        Image(uiImage: clipping)
-                                            .resizable()
-                                            .scaledToFit()
-                                            .allowsHitTesting(false)
-                                    }
-                                }
-                                .overlay {
-                                    if showFocusPeaking, let peaking = analysis?.focusPeakingOverlay {
-                                        Image(uiImage: peaking)
-                                            .resizable()
-                                            .scaledToFit()
-                                            .allowsHitTesting(false)
-                                    }
-                                }
-                                .frame(maxWidth: .infinity)
-                                .overlay(alignment: .bottomTrailing) {
-                                    Label("Zoom", systemImage: "magnifyingglass")
-                                        .font(.system(size: 11, weight: .semibold, design: .rounded))
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 7)
-                                        .background(.black.opacity(0.65), in: Capsule())
-                                        .foregroundStyle(.white)
-                                        .padding(10)
-                                }
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Zoom photo")
-                    } else if isLoading {
-                        ProgressView().frame(maxWidth: .infinity, minHeight: 220)
-                    } else {
-                        ContentUnavailableView("Preview unavailable", systemImage: "photo")
-                    }
-                }
-                .background(Theme.surface)
-                .clipShape(RoundedRectangle(cornerRadius: 14))
-
-                if image != nil {
-                    PhotoOverlayControlsBar(
-                        showHistogram: $showHistogram,
-                        showClipping: $showClipping,
-                        showFocusPeaking: $showFocusPeaking,
-                        isAnalyzing: isAnalyzing
-                    )
-                    if showHistogram, let histogram = analysis?.histogram {
-                        RGBHistogramView(histogram: histogram)
-                    }
-                }
-
-                cullingCard
-                motorsportCard
-
-                gpsCard
-
-                if !metadata.isEmpty {
-                    Card {
-                        VStack(alignment: .leading, spacing: 9) {
-                            SectionLabel(text: "Capture details")
-                            ForEach(metadata.indices, id: \.self) { index in
-                                let (key, value) = metadata[index]
-                                HStack(alignment: .firstTextBaseline) {
-                                    Text(key).foregroundStyle(Theme.textSecondary)
-                                    Spacer()
-                                    Text(value)
-                                        .foregroundStyle(Theme.textPrimary)
-                                        .multilineTextAlignment(.trailing)
-                                }
-                                .font(.system(size: 12, design: .rounded))
-                            }
-                        }
-                    }
-                }
-
-                if let errorText {
-                    Text(errorText)
-                        .font(.system(size: 12, design: .rounded))
-                        .foregroundStyle(Theme.danger)
-                }
-                if let saveMessage {
-                    Text(saveMessage)
-                        .font(.system(size: 12, design: .rounded))
-                        .foregroundStyle(Theme.textSecondary)
-                }
-                Text("Ratings and tags are stored in PhotoForge on this device; photo files are not changed.")
-                    .font(.system(size: 11, design: .rounded))
-                    .foregroundStyle(Theme.textSecondary)
+        Group {
+            if horizontalSizeClass == .regular {
+                regularWorkspace
+            } else {
+                compactLayout
             }
-            .padding(16)
         }
         .background { AppAppearanceBackground(appearance: .shared) }
         .navigationTitle(item.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if showsToolbar {
+                if horizontalSizeClass == .regular {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                showInspector.toggle()
+                            }
+                        } label: {
+                            Image(systemName: "sidebar.right")
+                        }
+                        .accessibilityLabel(showInspector ? "Hide Inspector" : "Show Inspector")
+                    }
+                }
                 if isRawPhoto {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button {
@@ -503,7 +689,13 @@ struct PhotoReviewView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Save") { saveAnnotation() }
                         .disabled(isLoading)
+                        .keyboardShortcut("s", modifiers: .command)
                 }
+            }
+        }
+        .background {
+            if showsToolbar && !isEditingTextField {
+                keyboardShortcutsOverlay
             }
         }
         .fullScreenCover(isPresented: $showZoomViewer, onDismiss: {
@@ -555,8 +747,23 @@ struct PhotoReviewView: View {
                 .statusBarHidden()
             }
         }
+        .sheet(isPresented: Binding(
+            get: { exportedShareURL != nil },
+            set: { if !$0 {
+                if let url = exportedShareURL {
+                    try? FileManager.default.removeItem(at: url)
+                }
+                exportedShareURL = nil
+            } }
+        )) {
+            if let exportedShareURL {
+                ShareSheet(items: [exportedShareURL])
+            }
+        }
         .task {
-            annotation = PhotoAnnotationStore.annotation(for: item, in: location)
+            let loadedAnnotation = PhotoAnnotationStore.annotation(for: item, in: location)
+            annotation = loadedAnnotation
+            adjustments = loadedAnnotation.adjustments ?? PhotoAdjustments()
             do {
                 trackPoints = try GPXTrackStore.load(forEventID: gpxEventID)
             } catch {
@@ -566,6 +773,9 @@ struct PhotoReviewView: View {
         }
         .onAppear {
             hasDisappeared = false
+        }
+        .onChange(of: adjustments) { _, _ in
+            scheduleAdjustedPreviewRender(delayNanoseconds: 100_000_000)
         }
         .onChange(of: showHistogram) { _, _ in ensureAnalysisIfNeeded() }
         .onChange(of: showClipping) { _, _ in ensureAnalysisIfNeeded() }
@@ -586,8 +796,279 @@ struct PhotoReviewView: View {
         }
         .onDisappear {
             hasDisappeared = true
+            renderAdjustTask?.cancel()
             cleanupTemporaryURLIfNeeded()
         }
+    }
+
+    // MARK: - Adaptive Layouts
+
+    private var compactLayout: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                photoCanvas(minHeight: 220, expandToFill: false)
+                    .background(Theme.surface)
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+
+                if activeCanvasImage != nil {
+                    PhotoOverlayControlsBar(
+                        showHistogram: $showHistogram,
+                        showClipping: $showClipping,
+                        showFocusPeaking: $showFocusPeaking,
+                        isAnalyzing: isAnalyzing
+                    )
+                    if showHistogram, let histogram = analysis?.histogram {
+                        RGBHistogramView(histogram: histogram)
+                    }
+                }
+
+                cullingCard
+
+                VStack(alignment: .leading, spacing: 10) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            showCompactAdjust.toggle()
+                        }
+                    } label: {
+                        Card(padding: 12) {
+                            HStack {
+                                Label("Quick Adjust & Export JPEG", systemImage: "slider.horizontal.3")
+                                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(Theme.textPrimary)
+                                if !adjustments.isIdentity {
+                                    Pill(text: "Edited", tone: Theme.accent)
+                                }
+                                Spacer()
+                                Image(systemName: showCompactAdjust ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(Theme.textSecondary)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+
+                    if showCompactAdjust {
+                        PhotoAdjustmentsPanel(
+                            adjustments: $adjustments,
+                            imageAspectRatio: imageAspectRatio,
+                            isExporting: isExportingAdjusted,
+                            onExportJPEG: { destination in
+                                exportAdjustedJPEG(to: destination)
+                            }
+                        )
+                    }
+                }
+
+                motorsportCard
+                gpsCard
+                captureDetailsCard
+                statusMessagesSection
+            }
+            .padding(16)
+        }
+    }
+
+    private var regularWorkspace: some View {
+        HStack(spacing: 0) {
+            ZStack {
+                Color.black.opacity(0.35)
+                VStack(spacing: 10) {
+                    photoCanvas(minHeight: 320, expandToFill: true)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 12)
+
+                    if activeCanvasImage != nil {
+                        VStack(spacing: 8) {
+                            if showHistogram, let histogram = analysis?.histogram {
+                                RGBHistogramView(histogram: histogram, compact: true)
+                            }
+
+                            HStack(spacing: 12) {
+                                // Quick star & reject bar
+                                HStack(spacing: 6) {
+                                    ForEach(1...5, id: \.self) { rating in
+                                        Button {
+                                            setQuickRating(rating)
+                                        } label: {
+                                            Image(systemName: rating <= annotation.rating ? "star.fill" : "star")
+                                                .foregroundStyle(Theme.accent)
+                                                .font(.system(size: 16))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    Divider().frame(height: 16)
+                                    Button {
+                                        toggleQuickReject()
+                                    } label: {
+                                        Image(systemName: annotation.rejected ? "xmark.circle.fill" : "xmark.circle")
+                                            .foregroundStyle(annotation.rejected ? Theme.danger : Theme.textSecondary)
+                                            .font(.system(size: 17))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(Theme.surface.opacity(0.92), in: Capsule())
+
+                                PhotoOverlayControlsBar(
+                                    showHistogram: $showHistogram,
+                                    showClipping: $showClipping,
+                                    showFocusPeaking: $showFocusPeaking,
+                                    isAnalyzing: isAnalyzing
+                                )
+
+                                Spacer(minLength: 0)
+
+                                if let saveMessage {
+                                    Pill(text: saveMessage, tone: Theme.success)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 10)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if showInspector {
+                Divider().background(Theme.divider)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Picker("Inspector", selection: $inspectorTab) {
+                            ForEach(ReviewInspectorTab.allCases) { tab in
+                                Text(tab.rawValue).tag(tab)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+
+                        switch inspectorTab {
+                        case .cull:
+                            cullingCard
+                            motorsportCard
+                            keyboardHintsCard
+                        case .adjust:
+                            PhotoAdjustmentsPanel(
+                                adjustments: $adjustments,
+                                imageAspectRatio: imageAspectRatio,
+                                isExporting: isExportingAdjusted,
+                                onExportJPEG: { destination in
+                                    exportAdjustedJPEG(to: destination)
+                                }
+                            )
+                        case .details:
+                            gpsCard
+                            captureDetailsCard
+                        }
+
+                        statusMessagesSection
+                    }
+                    .padding(14)
+                }
+                .frame(width: 340)
+                .background(Theme.background)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func photoCanvas(minHeight: CGFloat, expandToFill: Bool) -> some View {
+        if let canvasImage = activeCanvasImage {
+            ZStack {
+                Button {
+                    openZoomViewer()
+                } label: {
+                    Image(uiImage: canvasImage)
+                        .resizable()
+                        .scaledToFit()
+                        .overlay {
+                            if !isHoldingOriginal && showClipping, let clipping = analysis?.clippingOverlay {
+                                Image(uiImage: clipping)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .overlay {
+                            if !isHoldingOriginal && showFocusPeaking, let peaking = analysis?.focusPeakingOverlay {
+                                Image(uiImage: peaking)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: expandToFill ? .infinity : nil)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Zoom photo")
+            }
+            .overlay(alignment: .bottomTrailing) {
+                HStack(spacing: 8) {
+                    if !adjustments.isIdentity {
+                        Text(isHoldingOriginal ? "Original" : "Hold Before")
+                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(.black.opacity(0.68), in: Capsule())
+                            .foregroundStyle(isHoldingOriginal ? Theme.accent : .white)
+                            .gesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { _ in isHoldingOriginal = true }
+                                    .onEnded { _ in isHoldingOriginal = false }
+                            )
+                    }
+                    Button {
+                        openZoomViewer()
+                    } label: {
+                        Label("Zoom", systemImage: "magnifyingglass")
+                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(.black.opacity(0.65), in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(10)
+            }
+        } else if isLoading {
+            ProgressView()
+                .frame(maxWidth: .infinity, minHeight: minHeight, maxHeight: expandToFill ? .infinity : nil)
+        } else {
+            ContentUnavailableView("Preview unavailable", systemImage: "photo")
+                .frame(maxWidth: .infinity, minHeight: minHeight, maxHeight: expandToFill ? .infinity : nil)
+        }
+    }
+
+    private var keyboardShortcutsOverlay: some View {
+        Group {
+            Button("Rate 1") { setQuickRating(1) }.keyboardShortcut("1", modifiers: [])
+            Button("Rate 2") { setQuickRating(2) }.keyboardShortcut("2", modifiers: [])
+            Button("Rate 3") { setQuickRating(3) }.keyboardShortcut("3", modifiers: [])
+            Button("Rate 4") { setQuickRating(4) }.keyboardShortcut("4", modifiers: [])
+            Button("Rate 5") { setQuickRating(5) }.keyboardShortcut("5", modifiers: [])
+            Button("Clear Rating") { clearRating() }.keyboardShortcut("0", modifiers: [])
+            Button("Toggle Reject") { toggleQuickReject() }.keyboardShortcut("x", modifiers: [])
+            Button("Histogram") { showHistogram.toggle() }.keyboardShortcut("h", modifiers: [])
+            Button("Clipping") { showClipping.toggle() }.keyboardShortcut("c", modifiers: [])
+            Button("Focus Peaking") { showFocusPeaking.toggle() }.keyboardShortcut("f", modifiers: [])
+            Button("Adjust") {
+                if horizontalSizeClass == .regular {
+                    showInspector = true
+                    inspectorTab = .adjust
+                } else {
+                    showCompactAdjust.toggle()
+                }
+            }.keyboardShortcut("a", modifiers: [])
+            Button("Zoom") { openZoomViewer() }.keyboardShortcut("z", modifiers: [])
+            Button("Zoom Space") { openZoomViewer() }.keyboardShortcut(.space, modifiers: [])
+            if isRawPhoto {
+                Button("Denoise") { addToDenoise() }.keyboardShortcut("d", modifiers: [])
+            }
+        }
+        .frame(width: 0, height: 0)
+        .opacity(0.001)
+        .accessibilityHidden(true)
     }
 
     private var cullingCard: some View {
@@ -597,7 +1078,7 @@ struct PhotoReviewView: View {
                 HStack(spacing: 8) {
                     ForEach(1...5, id: \.self) { rating in
                         Button {
-                            annotation.rating = annotation.rating == rating ? 0 : rating
+                            setQuickRating(rating)
                         } label: {
                             Image(systemName: rating <= annotation.rating ? "star.fill" : "star")
                                 .foregroundStyle(Theme.accent)
@@ -607,7 +1088,7 @@ struct PhotoReviewView: View {
                     }
                     Spacer()
                     Button {
-                        annotation.rejected.toggle()
+                        toggleQuickReject()
                     } label: {
                         Label(annotation.rejected ? "Rejected" : "Reject",
                               systemImage: annotation.rejected ? "xmark.circle.fill" : "xmark.circle")
@@ -634,6 +1115,56 @@ struct PhotoReviewView: View {
                 catalogField("Corner", text: $annotation.corner)
             }
         }
+    }
+
+    private var keyboardHintsCard: some View {
+        Card(padding: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                SectionLabel(text: "Keyboard shortcuts")
+                Text("←/→ Prev/Next · 1–5 Rate · 0 Clear · X Reject\nH Histogram · C Clipping · F Focus · A Adjust\nZ / Space Zoom · D Denoise · ⌘S Save")
+                    .font(.system(size: 11, design: .rounded))
+                    .foregroundStyle(Theme.textSecondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var captureDetailsCard: some View {
+        if !metadata.isEmpty {
+            Card {
+                VStack(alignment: .leading, spacing: 9) {
+                    SectionLabel(text: "Capture details")
+                    ForEach(metadata.indices, id: \.self) { index in
+                        let (key, value) = metadata[index]
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(key).foregroundStyle(Theme.textSecondary)
+                            Spacer()
+                            Text(value)
+                                .foregroundStyle(Theme.textPrimary)
+                                .multilineTextAlignment(.trailing)
+                        }
+                        .font(.system(size: 12, design: .rounded))
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var statusMessagesSection: some View {
+        if let errorText {
+            Text(errorText)
+                .font(.system(size: 12, design: .rounded))
+                .foregroundStyle(Theme.danger)
+        }
+        if let saveMessage {
+            Text(saveMessage)
+                .font(.system(size: 12, design: .rounded))
+                .foregroundStyle(Theme.textSecondary)
+        }
+        Text("Ratings, tags, and adjustments are stored in PhotoForge on this device; source files are never changed.")
+            .font(.system(size: 11, design: .rounded))
+            .foregroundStyle(Theme.textSecondary)
     }
 
     @ViewBuilder
@@ -727,16 +1258,60 @@ struct PhotoReviewView: View {
 
     private func catalogField(_ title: String, text: Binding<String>) -> some View {
         TextField(title, text: text)
+            .focused($isEditingTextField)
             .font(.system(size: 13, design: .rounded))
             .textInputAutocapitalization(.words)
             .padding(10)
             .background(Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: 10))
     }
 
+    private func setQuickRating(_ rating: Int) {
+        annotation.rating = annotation.rating == rating ? 0 : rating
+        saveAnnotation(silentMessage: true)
+    }
+
+    private func clearRating() {
+        annotation.rating = 0
+        saveAnnotation(silentMessage: true)
+    }
+
+    private func toggleQuickReject() {
+        annotation.rejected.toggle()
+        saveAnnotation(silentMessage: true)
+    }
+
+    @MainActor
+    private func scheduleAdjustedPreviewRender(delayNanoseconds: UInt64 = 100_000_000) {
+        guard let baseImage else { return }
+        let snapshot = adjustments
+        renderAdjustTask?.cancel()
+        if snapshot.isIdentity {
+            displayedImage = baseImage
+            analysis = nil
+            ensureAnalysisIfNeeded()
+            return
+        }
+        renderAdjustTask = Task {
+            if delayNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: delayNanoseconds)
+            }
+            guard !Task.isCancelled else { return }
+            let rendered = await Task.detached(priority: .userInitiated) {
+                PhotoAdjustmentRenderer.renderPreview(snapshot, baseImage: baseImage)
+            }.value
+            guard !Task.isCancelled, !hasDisappeared else { return }
+            if let rendered {
+                displayedImage = rendered
+                analysis = nil
+                ensureAnalysisIfNeeded()
+            }
+        }
+    }
+
     @MainActor
     private func ensureAnalysisIfNeeded() {
         guard showHistogram || showClipping || showFocusPeaking else { return }
-        guard analysis == nil, !isAnalyzing, let previewImage = image else { return }
+        guard analysis == nil, !isAnalyzing, let previewImage = activeCanvasImage else { return }
         isAnalyzing = true
         Task {
             let result = await PhotoImageAnalyzer.analyze(previewImage)
@@ -760,9 +1335,18 @@ struct PhotoReviewView: View {
                 _ = try ExternalDriveStore.shared.beginAccess(drive)
                 defer { ExternalDriveStore.shared.endAccess(drive) }
                 url = try LocalStore.localURL(path: item.path, in: location)
-                (image, metadata, captureDate, exifCoordinate) = try makePreview(url: url)
+                let loaded = try makePreview(url: url)
+                baseImage = loaded.0
+                displayedImage = loaded.0
+                metadata = loaded.1
+                captureDate = loaded.2
+                exifCoordinate = loaded.3
                 updateGPXMatch()
-                ensureAnalysisIfNeeded()
+                if !adjustments.isIdentity {
+                    scheduleAdjustedPreviewRender(delayNanoseconds: 0)
+                } else {
+                    ensureAnalysisIfNeeded()
+                }
                 return
             case .server(let profile):
                 let downloaded = FileManager.default.temporaryDirectory
@@ -774,9 +1358,18 @@ struct PhotoReviewView: View {
                 try await provider.download(path: item.path, to: downloaded) { _ in }
                 url = downloaded
             }
-            (image, metadata, captureDate, exifCoordinate) = try makePreview(url: url)
+            let loaded = try makePreview(url: url)
+            baseImage = loaded.0
+            displayedImage = loaded.0
+            metadata = loaded.1
+            captureDate = loaded.2
+            exifCoordinate = loaded.3
             updateGPXMatch()
-            ensureAnalysisIfNeeded()
+            if !adjustments.isIdentity {
+                scheduleAdjustedPreviewRender(delayNanoseconds: 0)
+            } else {
+                ensureAnalysisIfNeeded()
+            }
         } catch {
             errorText = error.localizedDescription
         }
@@ -853,16 +1446,108 @@ struct PhotoReviewView: View {
         return date.addingTimeInterval(fraction)
     }
 
-    private func saveAnnotation() {
+    private func saveAnnotation(silentMessage: Bool = false) {
         do {
             var updated = annotation
             updated.captureDetails = metadata.map { "\($0.0) \($0.1)" }.joined(separator: " ")
+            updated.adjustments = adjustments.isIdentity ? nil : adjustments
             try PhotoAnnotationStore.save(updated, for: item, in: location)
             annotation = updated
-            saveMessage = "Saved."
+            if !silentMessage {
+                saveMessage = "Saved."
+            }
             errorText = nil
         } catch {
             errorText = "Could not save photo tags: \(error.localizedDescription)"
+        }
+    }
+
+    @MainActor
+    private func exportAdjustedJPEG(to destination: PhotoAdjustmentsPanel.AdjustedJPEGDestination) {
+        guard !isExportingAdjusted else { return }
+        isExportingAdjusted = true
+        let snapshot = adjustments
+        Task {
+            defer {
+                isExportingAdjusted = false
+                cleanupTemporaryURLIfNeeded()
+            }
+            do {
+                let baseName = URL(fileURLWithPath: item.name).deletingPathExtension().lastPathComponent
+                let outFilename = "\(baseName)_edited.jpg"
+                let destinationURL: URL
+                let removeAfterSave: Bool
+                switch destination {
+                case .filesExports:
+                    LocalStore.prepare()
+                    destinationURL = LocalStore.unique(LocalStore.exports.appendingPathComponent(outFilename))
+                    removeAfterSave = false
+                case .share, .photoLibrary:
+                    destinationURL = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("\(baseName)-\(UUID().uuidString.prefix(6)).jpg")
+                    removeAfterSave = true
+                }
+
+                switch location {
+                case .local:
+                    let sourceURL = try LocalStore.localURL(path: item.path, in: .local)
+                    try await Task.detached(priority: .userInitiated) {
+                        try PhotoAdjustmentRenderer.exportAdjustedJPEG(from: sourceURL, adjustments: snapshot, to: destinationURL)
+                    }.value
+                case .external(let drive):
+                    _ = try ExternalDriveStore.shared.beginAccess(drive)
+                    defer { ExternalDriveStore.shared.endAccess(drive) }
+                    let sourceURL = try LocalStore.localURL(path: item.path, in: .external(drive))
+                    try await Task.detached(priority: .userInitiated) {
+                        try PhotoAdjustmentRenderer.exportAdjustedJPEG(from: sourceURL, adjustments: snapshot, to: destinationURL)
+                    }.value
+                case .server:
+                    guard let temporaryURL, FileManager.default.fileExists(atPath: temporaryURL.path) else {
+                        throw CocoaError(.fileNoSuchFile)
+                    }
+                    let tempSource = temporaryURL
+                    try await Task.detached(priority: .userInitiated) {
+                        try PhotoAdjustmentRenderer.exportAdjustedJPEG(from: tempSource, adjustments: snapshot, to: destinationURL)
+                    }.value
+                }
+
+                switch destination {
+                case .filesExports:
+                    saveMessage = "Saved \(destinationURL.lastPathComponent) to Files → Exports."
+                case .share:
+                    exportedShareURL = destinationURL
+                case .photoLibrary:
+                    try await Self.saveToPhotoLibrary(url: destinationURL)
+                    if removeAfterSave {
+                        try? FileManager.default.removeItem(at: destinationURL)
+                    }
+                    saveMessage = "Saved adjusted JPEG to Photos."
+                }
+                errorText = nil
+            } catch {
+                errorText = "Could not export JPEG: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private static func saveToPhotoLibrary(url: URL) async throws {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            throw RemoteError.protocolError("Photo Library add permission is required to save JPEGs to Photos.")
+        }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            PHPhotoLibrary.shared().performChanges({
+                let request = PHAssetCreationRequest.forAsset()
+                request.addResource(with: .photo, fileURL: url, options: nil)
+            }) { success, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else if !success {
+                    continuation.resume(throwing: RemoteError.protocolError("Could not save photo to library."))
+                } else {
+                    continuation.resume()
+                }
+            }
         }
     }
 
@@ -914,6 +1599,7 @@ struct PhotoReviewView: View {
         guard !isLoadingZoomImage else { return }
         zoomLoadError = nil
         isLoadingZoomImage = true
+        let snapshot = adjustments
         Task {
             defer {
                 isLoadingZoomImage = false
@@ -928,9 +1614,12 @@ struct PhotoReviewView: View {
                     _ = try ExternalDriveStore.shared.beginAccess(drive)
                     defer { ExternalDriveStore.shared.endAccess(drive) }
                     sourceURL = try LocalStore.localURL(path: item.path, in: location)
-                    let loadedImage = try await Self.loadZoomImage(from: sourceURL)
+                    let rawZoom = try await Self.loadZoomImage(from: sourceURL)
+                    let finalZoom = snapshot.isIdentity ? rawZoom : (await Task.detached(priority: .userInitiated) {
+                        PhotoAdjustmentRenderer.renderPreview(snapshot, baseImage: rawZoom) ?? rawZoom
+                    }.value)
                     guard showZoomViewer else { return }
-                    zoomImage = loadedImage
+                    zoomImage = finalZoom
                     return
                 case .server:
                     guard let temporaryURL,
@@ -939,9 +1628,12 @@ struct PhotoReviewView: View {
                     }
                     sourceURL = temporaryURL
                 }
-                let loadedImage = try await Self.loadZoomImage(from: sourceURL)
+                let rawZoom = try await Self.loadZoomImage(from: sourceURL)
+                let finalZoom = snapshot.isIdentity ? rawZoom : (await Task.detached(priority: .userInitiated) {
+                    PhotoAdjustmentRenderer.renderPreview(snapshot, baseImage: rawZoom) ?? rawZoom
+                }.value)
                 guard showZoomViewer else { return }
-                zoomImage = loadedImage
+                zoomImage = finalZoom
             } catch {
                 let message = "Could not load the full-resolution photo: \(error.localizedDescription)"
                 zoomLoadError = message
@@ -956,6 +1648,7 @@ struct PhotoReviewView: View {
               !showZoomViewer,
               !isAddingToDenoise,
               !isLoadingZoomImage,
+              !isExportingAdjusted,
               let temporaryURL else { return }
         try? FileManager.default.removeItem(at: temporaryURL)
         self.temporaryURL = nil

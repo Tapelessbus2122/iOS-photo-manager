@@ -8,6 +8,7 @@ struct PhotoForgeApp: App {
     @StateObject private var transfers = TransferManager()
     @StateObject private var backup = BackupModel()
     @StateObject private var motorsport = MotorsportLibrary.shared
+    @StateObject private var gearPlanner = GearPlannerStore.shared
     @StateObject private var appearance = AppearanceSettings.shared
     @StateObject private var navigation = AppNavigationState.shared
 
@@ -25,6 +26,7 @@ struct PhotoForgeApp: App {
                 .environmentObject(transfers)
                 .environmentObject(backup)
                 .environmentObject(motorsport)
+                .environmentObject(gearPlanner)
                 .environmentObject(appearance)
                 .environmentObject(navigation)
                 .preferredColorScheme(.dark)

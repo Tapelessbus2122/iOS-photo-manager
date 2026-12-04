@@ -6,6 +6,7 @@ final class AppNavigationState: ObservableObject {
     static let shared = AppNavigationState()
 
     @Published var selectedTab: RootView.Tab = .files
+    @Published var selectedGearListID: UUID?
     @Published var incomingFileURL: URL?
     @Published var incomingBannerMessage: String?
 
@@ -159,6 +160,19 @@ struct OpenMotorsportIntent: AppIntent {
     }
 }
 
+struct OpenGearChecklistIntent: AppIntent {
+    static var title: LocalizedStringResource = "Open Gear Checklist"
+    static var description = IntentDescription("Opens the shoot Gear Planner and packing checklist in PhotoForge.")
+    static var openAppWhenRun: Bool = true
+
+    func perform() async throws -> some IntentResult {
+        await MainActor.run {
+            AppNavigationState.shared.selectedTab = .gear
+        }
+        return .result()
+    }
+}
+
 struct PhotoForgeShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(
@@ -185,6 +199,15 @@ struct PhotoForgeShortcuts: AppShortcutsProvider {
             ],
             shortTitle: "Open Motorsport",
             systemImageName: "flag.checkered"
+        )
+        AppShortcut(
+            intent: OpenGearChecklistIntent(),
+            phrases: [
+                "Open gear checklist in \(.applicationName)",
+                "Check camera gear in \(.applicationName)",
+            ],
+            shortTitle: "Gear Checklist",
+            systemImageName: "checklist"
         )
     }
 }

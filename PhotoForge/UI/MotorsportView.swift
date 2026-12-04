@@ -100,6 +100,8 @@ private enum MotorsportDeleteConfirmation {
 struct MotorsportView: View {
     @EnvironmentObject private var library: MotorsportLibrary
     @EnvironmentObject private var denoiseQueue: DenoiseQueue
+    @EnvironmentObject private var gearPlanner: GearPlannerStore
+    @EnvironmentObject private var navigation: AppNavigationState
     @EnvironmentObject private var appearance: AppearanceSettings
     @State private var showEventEditor = false
     @State private var showEditEventEditor = false
@@ -107,6 +109,7 @@ struct MotorsportView: View {
     @State private var showEditSessionEditor = false
     @State private var deleteConfirmation: MotorsportDeleteConfirmation?
     @State private var showImporter = false
+    @State private var showCardIngest = false
     @State private var showProfileImporter = false
     @State private var showProfileExporter = false
     @State private var profileExportURL: URL?
@@ -512,8 +515,14 @@ struct MotorsportView: View {
     }
 
     private func cleanupPickedFileCopies(_ urls: [URL]) {
+        let tempRoot = FileManager.default.temporaryDirectory.standardizedFileURL.path
+        let inboxRoot = ImportedFileStore.inbox.standardizedFileURL.path
         var failures: [String] = []
         for url in urls where FileManager.default.fileExists(atPath: url.path) {
+            let standardized = url.standardizedFileURL.path
+            guard standardized.hasPrefix(tempRoot) || standardized.hasPrefix(inboxRoot) else {
+                continue
+            }
             do {
                 try FileManager.default.removeItem(at: url)
             } catch {
@@ -698,6 +707,45 @@ struct MotorsportView: View {
                         }
                     }
                     .buttonStyle(.plain)
+
+                    let linkedChecklist = gearPlanner.list(linkedToMotorsportEventID: event.id)
+                    Button {
+                        let targetList: GearPackingList
+                        if let existing = linkedChecklist {
+                            targetList = existing
+                        } else {
+                            let tracksideTemplate = gearPlanner.allTemplates.first {
+                                $0.id == GearKitTemplate.motorsportTracksideID
+                            } ?? gearPlanner.allTemplates.first
+                            targetList = gearPlanner.createList(
+                                title: event.name,
+                                shootDate: event.date,
+                                location: event.track,
+                                linkedMotorsportEventID: event.id,
+                                fromTemplate: tracksideTemplate
+                            )
+                        }
+                        navigation.selectedGearListID = targetList.id
+                        navigation.selectedTab = .gear
+                    } label: {
+                        HStack {
+                            Label("Gear Checklist", systemImage: "checklist")
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .foregroundStyle(Theme.textPrimary)
+                            Spacer()
+                            if let linkedChecklist {
+                                Pill(
+                                    text: "\(linkedChecklist.packedCount)/\(linkedChecklist.totalCount) packed",
+                                    tone: linkedChecklist.packedCount == linkedChecklist.totalCount && linkedChecklist.totalCount > 0
+                                        ? Theme.success
+                                        : Theme.accent
+                                )
+                            } else {
+                                Pill(text: "Plan Gear", tone: Theme.textSecondary)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
                 }
             }
         } header: {
@@ -736,6 +784,16 @@ struct MotorsportView: View {
                         }
                     }
                 }, onCancel: { showImporter = false })
+            }
+            Button {
+                showCardIngest = true
+            } label: {
+                Label("Ingest from Mounted Drive / Card", systemImage: "sdcard")
+                    .foregroundStyle(Theme.accent)
+            }
+            .disabled(library.selectedSession == nil || library.isBackingUp || library.isImporting)
+            .sheet(isPresented: $showCardIngest) {
+                MotorsportCardIngestView()
             }
             if library.selectedSession == nil {
                 Text("Select or create an event session before importing photos.")

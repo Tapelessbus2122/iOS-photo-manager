@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 env:
-  VERSION: "1.10.0"
+  VERSION: "1.11.0"
 
 jobs:
   build:
@@ -188,3 +188,7 @@ jobs:
             - Motorsport Entry List CSV/JSON import with merge/replace, roster browser, metadata editor auto-fill, and roster-aware Car Number Suggestions
             - SFTP SSH private-key authentication (OpenSSH Ed25519/ECDSA & on-device Ed25519 key generation), Explicit/Implicit FTPS, resumable SFTP/SMB uploads, and a cached thumbnail grid for NAS folders
             - iOS Shortcuts (App Intents) and Open-In file handoff, plus automated unit tests for DNGWriter, Entry List parsing, network resume/SSH keys, and image analysis
+            - Gear Planner & Packing Checklist tab with master Gear Locker inventory, built-in/custom kit templates, bag weight & missing-essentials tracking, Motorsport event linking, and JSON export/import
+            - Denoise strength/grain blend, manual ISO conditioning override, interactive 1:1 single-tile preview, persistent queue across relaunches, Apple Photos RAW import, and RAW queueing from Local folders and NAS servers
+            - Saved backup presets with one-tap scan, smart sidecar/modified file sync rules, live throughput speed/ETA, and direct incremental external card/drive ingest into Motorsport sessions
+            - Non-destructive quick RAW/photo adjustments (Exposure, Temp, Tint, Highlights, Shadows, Contrast, Saturation, Straighten, Crop Aspect) with Copy/Paste, XMP crs:* export, adjusted JPEG export, and an adaptive iPad Pro culling workspace with bottom filmstrip and hardware keyboard shortcuts

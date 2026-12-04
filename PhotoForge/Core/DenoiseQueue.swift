@@ -2,6 +2,7 @@ import CoreImage
 import CoreML
 import Foundation
 import Photos
+import UniformTypeIdentifiers
 
 enum JobStatus: String, Codable {
     case queued
@@ -45,21 +46,69 @@ struct DenoiseExportDestination: Equatable {
 }
 
 struct DenoiseJob: Identifiable {
-    let id = UUID()
+    let id: UUID
     let url: URL
     var model: DenoiseModel
-    var status: JobStatus = .queued
-    var progress: Double = 0
+    var settings: DenoiseSettings
+    var usesCustomTuning: Bool
+    var status: JobStatus
+    var progress: Double
     var outputURL: URL?
-    var xmpData: Data? = nil
-    var exportedDestinationSummary: String? = nil
-    var outputIsTemporary: Bool = false
-    var message: String = ""
+    var xmpData: Data?
+    var exportedDestinationSummary: String?
+    var outputIsTemporary: Bool
+    var message: String
     var startedAt: Date?
     var finishedAt: Date?
 
+    init(id: UUID = UUID(),
+         url: URL,
+         model: DenoiseModel,
+         settings: DenoiseSettings = DenoiseSettings(),
+         usesCustomTuning: Bool = false,
+         status: JobStatus = .queued,
+         progress: Double = 0,
+         outputURL: URL? = nil,
+         xmpData: Data? = nil,
+         exportedDestinationSummary: String? = nil,
+         outputIsTemporary: Bool = false,
+         message: String = "",
+         startedAt: Date? = nil,
+         finishedAt: Date? = nil) {
+        self.id = id
+        self.url = url
+        self.model = model
+        self.settings = settings
+        self.usesCustomTuning = usesCustomTuning
+        self.status = status
+        self.progress = progress
+        self.outputURL = outputURL
+        self.xmpData = xmpData
+        self.exportedDestinationSummary = exportedDestinationSummary
+        self.outputIsTemporary = outputIsTemporary
+        self.message = message
+        self.startedAt = startedAt
+        self.finishedAt = finishedAt
+    }
+
     var title: String { url.deletingPathExtension().lastPathComponent }
     var fileExtension: String { url.pathExtension.uppercased() }
+}
+
+private struct PersistedDenoiseJob: Codable {
+    let id: UUID
+    let urlPath: String
+    let model: DenoiseModel
+    let settings: DenoiseSettings
+    let usesCustomTuning: Bool
+    let status: JobStatus
+    let outputPath: String?
+    let xmpData: Data?
+    let exportedDestinationSummary: String?
+    let outputIsTemporary: Bool
+    let message: String
+    let startedAt: Date?
+    let finishedAt: Date?
 }
 
 /// Shared Core ML model instances. Loading a model takes long enough that it
@@ -132,13 +181,14 @@ enum DenoisePipeline {
                         model: DenoiseModel,
                         destination: URL,
                         computeUnits: MLComputeUnits = .cpuAndNeuralEngine,
+                        settings: DenoiseSettings = DenoiseSettings(),
                         xmpData: Data? = nil,
                         progress: @escaping (Double) -> Void,
                         isCancelled: @escaping () -> Bool) throws -> URL {
         let raw = try RawDecoder.decode(url: url)
         progress(Stage.decoding.rawValue)
 
-        let configuration = DenoiseConfiguration(model: model, computeUnits: computeUnits)
+        let configuration = DenoiseConfiguration(model: model, computeUnits: computeUnits, settings: settings)
         let mlModel = try ModelCache.shared.model(for: model, computeUnits: computeUnits)
         let denoiser = TiledDenoiser(configuration: configuration, model: mlModel)
 
@@ -190,37 +240,75 @@ final class DenoiseQueue: ObservableObject {
     @Published private(set) var jobs: [DenoiseJob] = []
     @Published private(set) var isRunning = false
     @Published var selectedModel: DenoiseModel = .treeNetLight
+    @Published var settings = DenoiseSettings()
     @Published var computeOnNeuralEngine = true
     @Published var exportDestination: DenoiseExportDestination = .defaultLocal
     @Published var lastError: String?
     @Published private(set) var lastOutput: URL?
 
     let exportsDirectory: URL
+    private let persistenceURL: URL
     private var worker: Task<Void, Never>?
     private var cancelFlag: CancelFlag?
 
-    init() {
+    init(persistenceURL: URL? = nil) {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         exportsDirectory = documents.appendingPathComponent("Exports", isDirectory: true)
         try? FileManager.default.createDirectory(at: exportsDirectory, withIntermediateDirectories: true)
+
+        if let persistenceURL {
+            self.persistenceURL = persistenceURL
+        } else {
+            self.persistenceURL = FileManager.default
+                .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("PhotoForge", isDirectory: true)
+                .appendingPathComponent("denoise-queue.json")
+        }
+        self.jobs = Self.loadPersistedJobs(from: self.persistenceURL)
     }
 
     var pendingCount: Int { jobs.filter { $0.status == .queued || $0.status == .running }.count }
 
     func add(urls: [URL], xmpByURL: [URL: Data] = [:]) {
         let existing = Set(jobs.map(\.url.standardizedFileURL))
+        var addedAny = false
         for url in urls where !existing.contains(url.standardizedFileURL) {
             let sidecarURL = url.deletingPathExtension().appendingPathExtension("xmp")
             let resolvedXMP = xmpByURL[url]
                 ?? xmpByURL[url.standardizedFileURL]
                 ?? (try? Data(contentsOf: sidecarURL))
-            jobs.append(DenoiseJob(url: url, model: selectedModel, xmpData: resolvedXMP))
+            jobs.append(DenoiseJob(url: url, model: selectedModel, settings: settings, xmpData: resolvedXMP))
+            addedAny = true
         }
+        if addedAny {
+            persistQueue()
+        }
+    }
+
+    func updateJob(_ id: UUID, model: DenoiseModel, settings: DenoiseSettings) {
+        guard let index = jobs.firstIndex(where: { $0.id == id }),
+              jobs[index].status == .queued else { return }
+        jobs[index].model = model
+        jobs[index].settings = settings
+        jobs[index].usesCustomTuning = true
+        persistQueue()
+    }
+
+    func applySettingsToAllQueued(model: DenoiseModel, settings: DenoiseSettings) {
+        selectedModel = model
+        self.settings = settings
+        for index in jobs.indices where jobs[index].status == .queued {
+            jobs[index].model = model
+            jobs[index].settings = settings
+            jobs[index].usesCustomTuning = false
+        }
+        persistQueue()
     }
 
     func remove(_ job: DenoiseJob) {
         cleanupTemporaryOutput(for: job)
         jobs.removeAll { $0.id == job.id }
+        persistQueue()
     }
 
     func clearFinished() {
@@ -228,6 +316,7 @@ final class DenoiseQueue: ObservableObject {
             cleanupTemporaryOutput(for: job)
         }
         jobs.removeAll { $0.status == .finished || $0.status == .failed || $0.status == .cancelled }
+        persistQueue()
     }
 
     private func cleanupTemporaryOutput(for job: DenoiseJob) {
@@ -239,9 +328,11 @@ final class DenoiseQueue: ObservableObject {
 
     func start() {
         guard !isRunning else { return }
-        for index in jobs.indices where jobs[index].status == .queued {
+        for index in jobs.indices where jobs[index].status == .queued && !jobs[index].usesCustomTuning {
             jobs[index].model = selectedModel
+            jobs[index].settings = settings
         }
+        persistQueue()
         isRunning = true
         worker = Task { await runAll() }
     }
@@ -252,12 +343,14 @@ final class DenoiseQueue: ObservableObject {
         for index in jobs.indices where jobs[index].status == .queued {
             jobs[index].status = .cancelled
         }
+        persistQueue()
     }
 
     private func runAll() async {
         defer {
             isRunning = false
             worker = nil
+            persistQueue()
         }
         while let next = jobs.first(where: { $0.status == .queued }) {
             if Task.isCancelled { break }
@@ -271,8 +364,10 @@ final class DenoiseQueue: ObservableObject {
         jobs[index].status = .running
         jobs[index].startedAt = Date()
         jobs[index].progress = 0
+        persistQueue()
 
         let model = job.model
+        let jobSettings = job.settings
         let units: MLComputeUnits = computeOnNeuralEngine ? .cpuAndNeuralEngine : .cpuOnly
         let targetDestination = exportDestination
         let jobXMP = job.xmpData
@@ -289,6 +384,7 @@ final class DenoiseQueue: ObservableObject {
                 jobs[index].status = .failed
                 jobs[index].message = error.localizedDescription
                 lastError = error.localizedDescription
+                persistQueue()
             }
             return
         }
@@ -306,6 +402,7 @@ final class DenoiseQueue: ObservableObject {
                                             model: model,
                                             destination: localWriteURL,
                                             computeUnits: units,
+                                            settings: jobSettings,
                                             xmpData: jobXMP,
                                             progress: relay,
                                             isCancelled: { flag.cancelled })
@@ -351,6 +448,7 @@ final class DenoiseQueue: ObservableObject {
                 jobs[index].outputIsTemporary = isTemporary
                 jobs[index].finishedAt = Date()
                 lastOutput = output
+                persistQueue()
             }
         } catch is CancellationError {
             if targetDestination.location != .local {
@@ -359,6 +457,7 @@ final class DenoiseQueue: ObservableObject {
             }
             if let index = jobs.firstIndex(where: { $0.id == id }) {
                 jobs[index].status = .cancelled
+                persistQueue()
             }
         } catch {
             if targetDestination.location != .local {
@@ -369,6 +468,7 @@ final class DenoiseQueue: ObservableObject {
                 jobs[index].status = .failed
                 jobs[index].message = error.localizedDescription
                 lastError = error.localizedDescription
+                persistQueue()
             }
         }
     }
@@ -514,6 +614,157 @@ final class DenoiseQueue: ObservableObject {
     func exportToPhotoLibrary(_ job: DenoiseJob) {
         guard let output = job.outputURL else { return }
         PHPhotoLibraryImport.shared.save(url: output)
+    }
+
+    func importFromPhotos(identifiers: [String]) async -> (added: Int, skippedNonRAW: Int, failures: [String]) {
+        guard !identifiers.isEmpty else { return (0, 0, []) }
+        let currentStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        let status: PHAuthorizationStatus
+        if currentStatus == .notDetermined {
+            status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        } else {
+            status = currentStatus
+        }
+        guard status == .authorized || status == .limited else {
+            return (0, 0, ["Photo Library read access is required to import original RAW files from Photos."])
+        }
+
+        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: nil)
+        var assets: [PHAsset] = []
+        fetchResult.enumerateObjects { asset, _, _ in
+            assets.append(asset)
+        }
+
+        var copiedURLs: [URL] = []
+        var skippedNonRAW = 0
+        var failures: [String] = []
+
+        for asset in assets {
+            let resources = PHAssetResource.assetResources(for: asset)
+            guard let rawResource = Self.preferredRAWResource(in: resources) else {
+                skippedNonRAW += 1
+                continue
+            }
+
+            let rawFilename = rawResource.originalFilename.isEmpty
+                ? "photo-\(UUID().uuidString.prefix(6)).dng"
+                : rawResource.originalFilename
+            let destination = LocalStore.unique(ImportedFileStore.inbox.appendingPathComponent(rawFilename))
+
+            do {
+                try await Self.writeAssetResource(rawResource, to: destination)
+                copiedURLs.append(destination)
+            } catch {
+                try? FileManager.default.removeItem(at: destination)
+                failures.append("\(rawFilename): \(error.localizedDescription)")
+            }
+        }
+
+        if !copiedURLs.isEmpty {
+            add(urls: copiedURLs)
+        }
+        return (copiedURLs.count, skippedNonRAW, failures)
+    }
+
+    private static func preferredRAWResource(in resources: [PHAssetResource]) -> PHAssetResource? {
+        let candidates = resources.filter { resource in
+            let ext = URL(fileURLWithPath: resource.originalFilename).pathExtension.uppercased()
+            if ImportedFileStore.denoisableExtensions.contains(ext) {
+                return true
+            }
+            if let utType = UTType(resource.uniformTypeIdentifier), utType.conforms(to: .rawImage) {
+                return true
+            }
+            return false
+        }
+        return candidates.first(where: { $0.type == .photo || $0.type == .alternatePhoto }) ?? candidates.first
+    }
+
+    private static func writeAssetResource(_ resource: PHAssetResource, to destination: URL) async throws {
+        let options = PHAssetResourceRequestOptions()
+        options.isNetworkAccessAllowed = true
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            PHAssetResourceManager.default().writeData(for: resource, toFile: destination, options: options) { error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
+            }
+        }
+    }
+
+    // MARK: - Persistence
+
+    private func persistQueue() {
+        Self.savePersistedJobs(jobs, to: persistenceURL)
+    }
+
+    nonisolated static func savePersistedJobs(_ jobs: [DenoiseJob], to url: URL) {
+        let payload = jobs.map { job in
+            PersistedDenoiseJob(
+                id: job.id,
+                urlPath: job.url.path,
+                model: job.model,
+                settings: job.settings,
+                usesCustomTuning: job.usesCustomTuning,
+                status: job.status,
+                outputPath: job.outputURL?.path,
+                xmpData: job.xmpData,
+                exportedDestinationSummary: job.exportedDestinationSummary,
+                outputIsTemporary: job.outputIsTemporary,
+                message: job.message,
+                startedAt: job.startedAt,
+                finishedAt: job.finishedAt
+            )
+        }
+        do {
+            let directory = url.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let data = try encoder.encode(payload)
+            try data.write(to: url, options: .atomic)
+        } catch {
+            AppDiagnostics.recordError("denoise_queue.persist_failed", error: error)
+        }
+    }
+
+    nonisolated static func loadPersistedJobs(from url: URL) -> [DenoiseJob] {
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let entries = try? decoder.decode([PersistedDenoiseJob].self, from: data) else {
+            return []
+        }
+
+        let fileManager = FileManager.default
+        return entries.compactMap { entry in
+            guard fileManager.fileExists(atPath: entry.urlPath) else { return nil }
+            let restoredStatus: JobStatus = entry.status == .running ? .queued : entry.status
+            let restoredOutput: URL?
+            if let outputPath = entry.outputPath, fileManager.fileExists(atPath: outputPath) {
+                restoredOutput = URL(fileURLWithPath: outputPath)
+            } else {
+                restoredOutput = nil
+            }
+            return DenoiseJob(
+                id: entry.id,
+                url: URL(fileURLWithPath: entry.urlPath),
+                model: entry.model,
+                settings: entry.settings,
+                usesCustomTuning: entry.usesCustomTuning,
+                status: restoredStatus,
+                progress: restoredStatus == .finished ? 1 : 0,
+                outputURL: restoredOutput,
+                xmpData: entry.xmpData,
+                exportedDestinationSummary: entry.exportedDestinationSummary,
+                outputIsTemporary: entry.outputIsTemporary,
+                message: entry.message,
+                startedAt: entry.startedAt,
+                finishedAt: entry.finishedAt
+            )
+        }
     }
 }
 

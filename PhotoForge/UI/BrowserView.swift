@@ -260,8 +260,7 @@ struct BrowserView: View {
             }
             .tag(item.id)
             .contextMenu {
-                if model.location.drive != nil,
-                   ImportedFileStore.denoisableExtensions.contains(item.extensionLabel) {
+                if ImportedFileStore.denoisableExtensions.contains(item.extensionLabel) {
                     Button {
                         addToDenoise([item])
                     } label: {
@@ -339,7 +338,7 @@ struct BrowserView: View {
                         showBatchRename = true
                     } label: { Label("Batch Rename Photos", systemImage: "textformat") }
                 }
-                if editing && model.location.drive != nil && !selectedDenoiseItems.isEmpty {
+                if editing && !selectedDenoiseItems.isEmpty {
                     Button {
                         addToDenoise(selectedDenoiseItems)
                     } label: {
@@ -405,7 +404,7 @@ struct BrowserView: View {
 
     @MainActor
     private func addToDenoise(_ items: [RemoteItem]) {
-        guard !isAddingToDenoise, let drive = model.location.drive else { return }
+        guard !isAddingToDenoise else { return }
         let targets = items.filter {
             !$0.isDirectory && ImportedFileStore.denoisableExtensions.contains($0.extensionLabel)
         }
@@ -413,42 +412,91 @@ struct BrowserView: View {
 
         isAddingToDenoise = true
         Task {
-            defer { isAddingToDenoise = false }
+            defer {
+                isAddingToDenoise = false
+                model.statusText = nil
+            }
             do {
-                _ = try ExternalDriveStore.shared.beginAccess(drive)
-                defer { ExternalDriveStore.shared.endAccess(drive) }
-                let sourceURLs = try targets.map {
-                    try LocalStore.localURL(path: $0.path, in: model.location)
-                }
-                let result = await Task.detached(priority: .userInitiated) {
-                    var copiedURLs: [URL] = []
-                    var failures: [String] = []
-                    for (item, sourceURL) in zip(targets, sourceURLs) {
+                var copiedURLs: [URL] = []
+                var failures: [String] = []
+
+                switch model.location {
+                case .local:
+                    let sourceURLs = try targets.map {
+                        try LocalStore.localURL(path: $0.path, in: .local)
+                    }
+                    let result = await Task.detached(priority: .userInitiated) {
+                        var copied: [URL] = []
+                        var errs: [String] = []
+                        for (item, sourceURL) in zip(targets, sourceURLs) {
+                            do {
+                                copied.append(try ImportedFileStore.copy(url: sourceURL))
+                            } catch {
+                                errs.append("\(item.name): \(error.localizedDescription)")
+                            }
+                        }
+                        return (copied, errs)
+                    }.value
+                    copiedURLs = result.0
+                    failures = result.1
+
+                case .external(let drive):
+                    _ = try ExternalDriveStore.shared.beginAccess(drive)
+                    defer { ExternalDriveStore.shared.endAccess(drive) }
+                    let sourceURLs = try targets.map {
+                        try LocalStore.localURL(path: $0.path, in: model.location)
+                    }
+                    let result = await Task.detached(priority: .userInitiated) {
+                        var copied: [URL] = []
+                        var errs: [String] = []
+                        for (item, sourceURL) in zip(targets, sourceURLs) {
+                            do {
+                                copied.append(try ImportedFileStore.copy(url: sourceURL))
+                            } catch {
+                                errs.append("\(item.name): \(error.localizedDescription)")
+                            }
+                        }
+                        return (copied, errs)
+                    }.value
+                    copiedURLs = result.0
+                    failures = result.1
+
+                case .server(let profile):
+                    let provider = ServerStore.shared.provider(for: profile)
+                    try await provider.connect()
+                    for (index, item) in targets.enumerated() {
+                        model.statusText = "Downloading \(index + 1) of \(targets.count) for Denoise: \(item.name)"
+                        let tempURL = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("PhotoForge-DenoiseDL-\(UUID().uuidString)")
+                            .appendingPathExtension(item.extensionLabel.lowercased())
                         do {
-                            copiedURLs.append(try ImportedFileStore.copy(url: sourceURL))
+                            try await provider.download(path: item.path, to: tempURL) { _ in }
+                            let destination = LocalStore.unique(ImportedFileStore.inbox.appendingPathComponent(item.name))
+                            try FileManager.default.moveItem(at: tempURL, to: destination)
+                            copiedURLs.append(destination)
                         } catch {
+                            try? FileManager.default.removeItem(at: tempURL)
                             failures.append("\(item.name): \(error.localizedDescription)")
                         }
                     }
-                    return (copiedURLs, failures)
-                }.value
+                }
 
-                if !result.0.isEmpty {
-                    denoiseQueue.add(urls: result.0)
+                if !copiedURLs.isEmpty {
+                    denoiseQueue.add(urls: copiedURLs)
                     selection.removeAll()
                     editing = false
                 }
-                if result.1.isEmpty {
-                    denoiseQueueMessage = "Added \(result.0.count) file\(result.0.count == 1 ? "" : "s") to the Denoise queue."
+                if failures.isEmpty {
+                    denoiseQueueMessage = "Added \(copiedURLs.count) file\(copiedURLs.count == 1 ? "" : "s") to the Denoise queue."
                 } else {
-                    let addedCount = result.0.count
+                    let addedCount = copiedURLs.count
                     let addedText = addedCount == 0
                         ? "No files were added."
                         : "Added \(addedCount) file\(addedCount == 1 ? "" : "s")."
-                    let failures = result.1.prefix(4).joined(separator: "\n")
-                    let remainingCount = result.1.count - min(result.1.count, 4)
+                    let failureLines = failures.prefix(4).joined(separator: "\n")
+                    let remainingCount = failures.count - min(failures.count, 4)
                     let remainingText = remainingCount == 0 ? "" : "\nAnd \(remainingCount) more."
-                    denoiseQueueMessage = "\(addedText)\nCould not copy:\n\(failures)\(remainingText)"
+                    denoiseQueueMessage = "\(addedText)\nCould not queue:\n\(failureLines)\(remainingText)"
                 }
             } catch {
                 denoiseQueueMessage = "Could not add files to Denoise: \(error.localizedDescription)"

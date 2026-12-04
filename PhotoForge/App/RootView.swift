@@ -12,6 +12,7 @@ struct RootView: View {
         case files
         case backup
         case motorsport
+        case gear
         case denoise
         case servers
     }
@@ -48,6 +49,12 @@ struct RootView: View {
                 }
                 .tabItem { Label("Motorsport", systemImage: "flag.checkered") }
                 .tag(Tab.motorsport)
+
+                NavigationStack {
+                    GearPlannerView()
+                }
+                .tabItem { Label("Gear", systemImage: "checklist") }
+                .tag(Tab.gear)
 
                 NavigationStack {
                     DenoiseView()

@@ -1031,7 +1031,7 @@ final class MotorsportLibrary: ObservableObject {
             .sorted { $0.correctedCaptureDate > $1.correctedCaptureDate }
     }
 
-    func prepareImport(_ urls: [URL]) async throws -> MotorsportImportPlan {
+    func prepareImport(_ urls: [URL], areTemporaryCopies: Bool = true) async throws -> MotorsportImportPlan {
         guard let session = selectedSession else { throw MotorsportFileError.noEventOrSession }
         guard !isBackingUp, !isImporting else {
             throw RemoteError.protocolError("Wait for the current Motorsport operation to finish before importing.")
@@ -1073,7 +1073,7 @@ final class MotorsportLibrary: ObservableObject {
                                     sessionName: session.name,
                                     candidates: candidates,
                                     unsupportedNames: unsupportedNames,
-                                    pickedFileCopies: urls)
+                                    pickedFileCopies: areTemporaryCopies ? urls : [])
     }
 
     func importFiles(_ plan: MotorsportImportPlan, includingDuplicates: Bool) async throws {
@@ -1493,16 +1493,43 @@ final class MotorsportLibrary: ObservableObject {
             event.name, event.track, session.name, metadata.driver,
             metadata.carNumber, metadata.carClass, metadata.position
         ].filter { !$0.isEmpty }
+        let reviewItem = RemoteItem(
+            name: photo.url.lastPathComponent,
+            path: photo.url.path,
+            isDirectory: false,
+            size: 0,
+            modified: nil
+        )
+        let adjustments = PhotoAnnotationStore.storedAnnotation(for: reviewItem, in: .local)?.adjustments
+        return Self.buildXMP(
+            keywords: keywords,
+            position: metadata.position,
+            rating: metadata.rating,
+            rejected: metadata.rejected,
+            colorLabel: metadata.colorLabel?.title ?? "",
+            adjustments: adjustments
+        )
+    }
+
+    nonisolated static func buildXMP(keywords: [String],
+                                     position: String,
+                                     rating: Int,
+                                     rejected: Bool,
+                                     colorLabel: String,
+                                     adjustments: PhotoAdjustments? = nil) -> Data {
         let subject = keywords.map { "<rdf:li>\(Self.xmlEscape($0))</rdf:li>" }.joined()
+        let crsAttributes = adjustments.flatMap { $0.isIdentity ? nil : $0.xmpCameraRawAttributes() }
+        let crsNamespace = crsAttributes == nil ? "" : " xmlns:crs=\"http://ns.adobe.com/camera-raw-settings/1.0/\""
+        let crsAttributeSuffix = crsAttributes.map { $0.isEmpty ? "" : " \($0)" } ?? ""
         let xml = """
         <?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
         <x:xmpmeta xmlns:x="adobe:ns:meta/">
           <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-            <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/">
+            <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"\(crsNamespace)\(crsAttributeSuffix)>
               <dc:subject><rdf:Bag>\(subject)</rdf:Bag></dc:subject>
-              <photoshop:Instructions>\(Self.xmlEscape(metadata.position))</photoshop:Instructions>
-              <xmp:Rating xmlns:xmp="http://ns.adobe.com/xap/1.0/">\(metadata.rejected ? -1 : metadata.rating)</xmp:Rating>
-              <xmp:Label xmlns:xmp="http://ns.adobe.com/xap/1.0/">\(Self.xmlEscape(metadata.colorLabel?.title ?? ""))</xmp:Label>
+              <photoshop:Instructions>\(Self.xmlEscape(position))</photoshop:Instructions>
+              <xmp:Rating xmlns:xmp="http://ns.adobe.com/xap/1.0/">\(rejected ? -1 : rating)</xmp:Rating>
+              <xmp:Label xmlns:xmp="http://ns.adobe.com/xap/1.0/">\(Self.xmlEscape(colorLabel))</xmp:Label>
             </rdf:Description>
           </rdf:RDF>
         </x:xmpmeta>
@@ -1918,7 +1945,7 @@ final class MotorsportLibrary: ObservableObject {
         return formatter.string(from: date)
     }
 
-    private static func xmlEscape(_ value: String) -> String {
+    nonisolated private static func xmlEscape(_ value: String) -> String {
         value.replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
