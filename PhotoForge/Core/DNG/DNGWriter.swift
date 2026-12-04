@@ -34,6 +34,7 @@ enum DNGWriter {
         case short = 3
         case long = 4
         case rational = 5
+        case undefined = 7
         case srational = 10
     }
 
@@ -80,24 +81,30 @@ enum DNGWriter {
             ascii(271, metadata.make),
             ascii(272, metadata.model),
             longTag(273, [0]),                                        // StripOffsets, patched below
-            shortTag(274, [UInt16(min(metadata.orientation, 8))]),
+            shortTag(274, [UInt16(max(1, min(metadata.orientation, 8)))]),
             shortTag(277, [3]),                                       // SamplesPerPixel
             longTag(278, [UInt32(height)]),                           // RowsPerStrip
             longTag(279, [UInt32(byteCount)]),                        // StripByteCounts
             rational(282, [(300, 1)]),
             rational(283, [(300, 1)]),
+            shortTag(284, [1]),                                       // PlanarConfiguration: chunky RGB
             shortTag(296, [2]),                                       // inches
             ascii(305, metadata.software),
             ascii(306, timestamp(metadata.captureDate ?? Date())),
+            shortTag(339, [1, 1, 1]),                                 // SampleFormat: unsigned int
             byteTag(50706, [1, 4, 0, 0]),                             // DNGVersion 1.4
             byteTag(50707, [1, 1, 0, 0]),                             // DNGBackwardVersion
             ascii(50708, String("\(metadata.make) \(metadata.model)".prefix(63))),
             rational(50714, [(0, 1), (0, 1), (0, 1)]),                // BlackLevel
-            longTag(50717, [65_535]),                                 // WhiteLevel
+            longTag(50717, [65_535, 65_535, 65_535]),                 // WhiteLevel (per sample)
+            rational(50718, [(1, 1), (1, 1)]),                        // DefaultScale
+            longTag(50719, [0, 0]),                                   // DefaultCropOrigin
+            longTag(50720, [UInt32(width), UInt32(height)]),          // DefaultCropSize
             srational(50721, xyzToRec2020.map { (Int32(($0 * 1_000_000).rounded()), 1_000_000) }),
             rational(50728, [(1, 1), (1, 1), (1, 1)]),                // AsShotNeutral
             srational(50764, rec2020ToXYZD50.map { (Int32(($0 * 1_000_000).rounded()), 1_000_000) }),
             shortTag(50778, [21]),                                    // D65
+            longTag(50829, [0, 0, UInt32(height), UInt32(width)]),    // ActiveArea (top, left, bottom, right)
         ]
 
         if let xmpData = metadata.xmpData, !xmpData.isEmpty {
@@ -166,6 +173,7 @@ enum DNGWriter {
 
     private static func buildExifEntries(from metadata: DNGMetadata) -> [Entry] {
         var entries: [Entry] = [
+            undefinedTag(36864, [0x30, 0x32, 0x33, 0x32]),            // ExifVersion "0232"
             ascii(36867, timestamp(metadata.captureDate ?? Date())),  // DateTimeOriginal
             ascii(36868, timestamp(metadata.captureDate ?? Date())),  // DateTimeDigitized
         ]
@@ -301,6 +309,10 @@ enum DNGWriter {
         Entry(tag: tag, type: .byte, count: UInt32(bytes.count), data: bytes)
     }
 
+    private static func undefinedTag(_ tag: UInt16, _ bytes: [UInt8]) -> Entry {
+        Entry(tag: tag, type: .undefined, count: UInt32(bytes.count), data: bytes)
+    }
+
     private static func ascii(_ tag: UInt16, _ value: String) -> Entry {
         var bytes = Array(value.utf8)
         bytes.append(0)
@@ -349,6 +361,7 @@ enum DNGWriter {
 
     private static func timestamp(_ date: Date) -> String {
         let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
         return formatter.string(from: date)
     }
