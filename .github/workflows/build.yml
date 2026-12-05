@@ -1,3 +1,5 @@
+# Builds once per version and publishes the GitHub Release immediately after tests
+# and IPA packaging succeed (and reuses an existing IPA artifact if a v* tag is pushed later).
 name: Build IPA
 
 on:
@@ -5,15 +7,108 @@ on:
     branches: [main]
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      release:
+        description: "Publish GitHub Release for v<VERSION> after verifying/reusing build"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
+  actions: read
 
 env:
   VERSION: "1.11.1"
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      existing_run_id: ${{ steps.plan.outputs.existing_run_id }}
+      needs_build: ${{ steps.plan.outputs.needs_build }}
+      should_release: ${{ steps.plan.outputs.should_release }}
+      tag_name: ${{ steps.plan.outputs.tag_name }}
+    steps:
+      - name: Plan build and release
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_RELEASE: ${{ inputs.release == true }}
+        run: |
+          set -euo pipefail
+
+          EXISTING_RUN_ID=""
+          NEEDS_BUILD="true"
+          SHOULD_RELEASE="false"
+          TAG_NAME="v${VERSION}"
+
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+            SHOULD_RELEASE="true"
+          elif [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
+            TAG_EXISTS="false"
+            RELEASE_EXISTS="false"
+            if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG_NAME}" >/dev/null 2>&1; then
+              TAG_EXISTS="true"
+            fi
+            if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG_NAME}" >/dev/null 2>&1; then
+              RELEASE_EXISTS="true"
+            fi
+            if [[ "$TAG_EXISTS" == "false" && "$RELEASE_EXISTS" == "false" ]]; then
+              SHOULD_RELEASE="true"
+            fi
+          elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$INPUT_RELEASE" == "true" ]]; then
+            if ! gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG_NAME}" >/dev/null 2>&1; then
+              SHOULD_RELEASE="true"
+            fi
+          fi
+
+          # Check if a prior successful Build IPA run on this exact commit already has an unexpired IPA artifact.
+          if [[ "$SHOULD_RELEASE" == "true" ]]; then
+            CANDIDATE_RUNS=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/build.yml/runs?head_sha=${GITHUB_SHA}&status=success&per_page=10" \
+              --jq ".workflow_runs[] | select(.id != ${GITHUB_RUN_ID}) | .id" 2>/dev/null || true)
+            for RUN_ID in $CANDIDATE_RUNS; do
+              HAS_IPA=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" \
+                --jq '[.artifacts[] | select(.name == "PhotoForge-unsigned-ipa" and .expired == false)] | length' 2>/dev/null || echo "0")
+              if [[ "${HAS_IPA:-0}" -gt 0 ]]; then
+                EXISTING_RUN_ID="$RUN_ID"
+                NEEDS_BUILD="false"
+                break
+              fi
+            done
+          fi
+
+          # If main and v<VERSION> are pushed together, skip the redundant main build when the tag workflow is running/done for this SHA.
+          if [[ "$GITHUB_REF" == "refs/heads/main" && "$SHOULD_RELEASE" == "false" ]]; then
+            if TAG_OBJ=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG_NAME}" 2>/dev/null); then
+              TAG_TYPE=$(echo "$TAG_OBJ" | jq -r '.object.type // empty')
+              TAG_SHA=$(echo "$TAG_OBJ" | jq -r '.object.sha // empty')
+              if [[ "$TAG_TYPE" == "tag" && -n "$TAG_SHA" ]]; then
+                TAG_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${TAG_SHA}" --jq '.object.sha' 2>/dev/null || echo "")
+              fi
+              if [[ "$TAG_SHA" == "$GITHUB_SHA" ]]; then
+                TAG_RUN_COUNT=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/build.yml/runs?head_sha=${GITHUB_SHA}&per_page=20" \
+                  --jq "[.workflow_runs[] | select(.id != ${GITHUB_RUN_ID} and .head_branch == \"${TAG_NAME}\" and .conclusion != \"failure\" and .conclusion != \"cancelled\")] | length" 2>/dev/null || echo "0")
+                if [[ "${TAG_RUN_COUNT:-0}" -gt 0 ]]; then
+                  NEEDS_BUILD="false"
+                fi
+              fi
+            fi
+          fi
+
+          {
+            echo "existing_run_id=${EXISTING_RUN_ID}"
+            echo "needs_build=${NEEDS_BUILD}"
+            echo "should_release=${SHOULD_RELEASE}"
+            echo "tag_name=${TAG_NAME}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Plan -> tag_name=${TAG_NAME}, should_release=${SHOULD_RELEASE}, needs_build=${NEEDS_BUILD}, existing_run_id=${EXISTING_RUN_ID:-none}"
+
   build:
+    needs: check
+    if: needs.check.outputs.needs_build == 'true'
     runs-on: macos-15
     timeout-minutes: 90
     steps:
@@ -140,11 +235,39 @@ jobs:
             test.log
           if-no-files-found: ignore
 
+  release:
+    needs: [check, build]
+    if: "!cancelled() && needs.check.result == 'success' && needs.check.outputs.should_release == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped')"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download IPA from current run
+        if: needs.check.outputs.existing_run_id == ''
+        uses: actions/download-artifact@v4
+        with:
+          name: PhotoForge-unsigned-ipa
+          path: build
+
+      - name: Download IPA from existing run
+        if: needs.check.outputs.existing_run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXISTING_RUN_ID: ${{ needs.check.outputs.existing_run_id }}
+        run: |
+          mkdir -p build
+          gh run download "$EXISTING_RUN_ID" \
+            -R "$GITHUB_REPOSITORY" \
+            -n PhotoForge-unsigned-ipa \
+            -D build
+
+      - name: Verify IPA exists
+        run: ls -lh "build/PhotoForge-${VERSION}-unsigned.ipa"
+
       - name: Release
-        if: startsWith(github.ref, 'refs/tags/v') && success()
         uses: softprops/action-gh-release@v2
         with:
-          name: PhotoForge ${{ github.ref_name }}
+          tag_name: ${{ needs.check.outputs.tag_name }}
+          target_commitish: ${{ github.sha }}
+          name: PhotoForge ${{ needs.check.outputs.tag_name }}
           files: build/PhotoForge-${{ env.VERSION }}-unsigned.ipa
           fail_on_unmatched_files: true
           body: |
