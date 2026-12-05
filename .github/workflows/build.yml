@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 env:
-  VERSION: "1.11.0"
+  VERSION: "1.11.1"
 
 jobs:
   build:
@@ -192,3 +192,4 @@ jobs:
             - Denoise strength/grain blend, manual ISO conditioning override, interactive 1:1 single-tile preview, persistent queue across relaunches, Apple Photos RAW import, and RAW queueing from Local folders and NAS servers
             - Saved backup presets with one-tap scan, smart sidecar/modified file sync rules, live throughput speed/ETA, and direct incremental external card/drive ingest into Motorsport sessions
             - Non-destructive quick RAW/photo adjustments (Exposure, Temp, Tint, Highlights, Shadows, Contrast, Saturation, Straighten, Crop Aspect) with Copy/Paste, XMP crs:* export, adjusted JPEG export, and an adaptive iPad Pro culling workspace with bottom filmstrip and hardware keyboard shortcuts
+            - Gear Planner detailed specifications (camera MP/burst/mount/IBIS, lens focal range/aperture/filter/OSS, card type/capacity/read-write speed, battery mAh & power-bank Wh with airline limits, custom key-value specs) and an editable built-in Sony Gear Database (α7 through α7R VI & α1 II, first-party lenses, batteries, and memory cards)

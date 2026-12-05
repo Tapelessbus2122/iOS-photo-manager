@@ -2,8 +2,9 @@ import SwiftUI
 import UIKit
 
 private enum GearSectionTab: String, CaseIterable, Identifiable {
-    case lists = "Packing Lists"
-    case locker = "Gear Locker"
+    case lists = "Lists"
+    case locker = "Locker"
+    case database = "Database"
     case templates = "Templates"
 
     var id: String { rawValue }
@@ -38,6 +39,7 @@ struct GearPlannerView: View {
     @State private var preselectedTemplate: GearKitTemplate?
     @State private var editingLockerItem: GearItem?
     @State private var showAddLockerItem = false
+    @State private var showAddDatabaseEntry = false
     @State private var activeListID: UUID?
     @State private var showExporter = false
     @State private var exportURL: URL?
@@ -60,6 +62,8 @@ struct GearPlannerView: View {
                     listsSection
                 case .locker:
                     lockerSection
+                case .database:
+                    GearDatabaseSectionView()
                 case .templates:
                     templatesSection
                 }
@@ -84,6 +88,11 @@ struct GearPlannerView: View {
                         showAddLockerItem = true
                     } label: {
                         Label("Add Gear to Locker", systemImage: "camera.badge.ellipsis")
+                    }
+                    Button {
+                        showAddDatabaseEntry = true
+                    } label: {
+                        Label("Add to Gear Database", systemImage: "tray.full")
                     }
                     Divider()
                     Button {
@@ -129,6 +138,9 @@ struct GearPlannerView: View {
         .sheet(item: $editingLockerItem) { item in
             GearLockerItemEditorSheet(item: item)
         }
+        .sheet(isPresented: $showAddDatabaseEntry) {
+            GearCatalogEntryEditorSheet(entry: nil)
+        }
         .sheet(isPresented: $showExporter, onDismiss: {
             if let exportURL {
                 try? FileManager.default.removeItem(at: exportURL)
@@ -149,7 +161,10 @@ struct GearPlannerView: View {
                 do {
                     let summary = try gearPlanner.importJSONFile(from: url)
                     statusAlertTitle = "Gear Planner Imported"
-                    statusAlertMessage = "Added \(summary.addedLists) packing list(s), \(summary.addedInventory) locker item(s), and \(summary.addedTemplates) template(s)."
+                    let dbSuffix = summary.addedCatalogEntries > 0
+                        ? ", and \(summary.addedCatalogEntries) database item(s)"
+                        : ""
+                    statusAlertMessage = "Added \(summary.addedLists) packing list(s), \(summary.addedInventory) locker item(s), and \(summary.addedTemplates) template(s)\(dbSuffix)."
                 } catch {
                     statusAlertTitle = "Import Failed"
                     statusAlertMessage = error.localizedDescription
@@ -290,8 +305,10 @@ struct GearPlannerView: View {
         guard !query.isEmpty else { return gearPlanner.inventory }
         return gearPlanner.inventory.filter {
             $0.name.localizedCaseInsensitiveContains(query)
+                || $0.brand.localizedCaseInsensitiveContains(query)
                 || $0.notes.localizedCaseInsensitiveContains(query)
                 || $0.category.title.localizedCaseInsensitiveContains(query)
+                || $0.specs.searchableText.localizedCaseInsensitiveContains(query)
         }
     }
 
@@ -301,7 +318,7 @@ struct GearPlannerView: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(Theme.textSecondary)
-                TextField("Search gear locker", text: $lockerSearch)
+                TextField("Search locker & specs", text: $lockerSearch)
                     .font(.system(size: 14, design: .rounded))
             }
             .padding(10)
@@ -322,7 +339,7 @@ struct GearPlannerView: View {
                         .font(.system(size: 15, weight: .semibold, design: .rounded))
                         .foregroundStyle(Theme.textPrimary)
                     Text(gearPlanner.inventory.isEmpty
-                         ? "Save your camera bodies, lenses, cards, batteries, and SSDs once so you can pull them into any shoot checklist."
+                         ? "Save custom gear here or add Sony cameras, lenses, batteries, and cards from the Database tab."
                          : "Try a different search term.")
                         .font(.system(size: 12, design: .rounded))
                         .foregroundStyle(Theme.textSecondary)
@@ -342,6 +359,7 @@ struct GearPlannerView: View {
                         Card(padding: 8) {
                             VStack(spacing: 0) {
                                 ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                                    let specSummary = item.specs.inlineSummary(for: item.category)
                                     Button {
                                         editingLockerItem = item
                                     } label: {
@@ -356,6 +374,12 @@ struct GearPlannerView: View {
                                                             .font(.system(size: 10))
                                                             .foregroundStyle(Theme.accent)
                                                     }
+                                                }
+                                                if !specSummary.isEmpty {
+                                                    Text(specSummary)
+                                                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                                                        .foregroundStyle(Theme.accent.opacity(0.9))
+                                                        .lineLimit(1)
                                                 }
                                                 HStack(spacing: 8) {
                                                     if item.defaultQuantity > 1 {
@@ -684,14 +708,22 @@ struct GearPackingChecklistDetailView: View {
                 ProgressView(value: list.progressFraction)
                     .tint(list.packedCount == list.totalCount && list.totalCount > 0 ? Theme.success : Theme.accent)
 
-                HStack(spacing: 8) {
-                    if list.unpackedEssentialCount > 0 {
-                        Pill(text: "\(list.unpackedEssentialCount) essential unpacked", tone: Theme.danger)
-                    } else if list.totalCount > 0 && list.packedCount == list.totalCount {
-                        Pill(text: "Ready to shoot", tone: Theme.success)
-                    }
-                    if let linkedEvent {
-                        Pill(text: "Event: \(linkedEvent.name)", tone: Theme.accent)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        if list.unpackedEssentialCount > 0 {
+                            Pill(text: "\(list.unpackedEssentialCount) essential unpacked", tone: Theme.danger)
+                        } else if list.totalCount > 0 && list.packedCount == list.totalCount {
+                            Pill(text: "Ready to shoot", tone: Theme.success)
+                        }
+                        if list.totalCardCapacityGB > 0 {
+                            Pill(text: "Media: \(GearSpecs.formatCapacityGB(list.totalCardCapacityGB))")
+                        }
+                        if list.totalEnergyWh > 0 {
+                            Pill(text: "Power: \(GearSpecs.formatDecimal(list.totalEnergyWh, maxFractionDigits: 1)) Wh")
+                        }
+                        if let linkedEvent {
+                            Pill(text: "Event: \(linkedEvent.name)", tone: Theme.accent)
+                        }
                     }
                 }
                 if !list.notes.isEmpty {
@@ -715,7 +747,8 @@ struct GearPackingChecklistDetailView: View {
     }
 
     private func checklistRow(_ entry: GearChecklistEntry, in listID: UUID) -> some View {
-        HStack(spacing: 12) {
+        let specSummary = entry.specs.inlineSummary(for: entry.category)
+        return HStack(spacing: 12) {
             Button {
                 gearPlanner.togglePacked(entryID: entry.id, in: listID)
             } label: {
@@ -736,6 +769,12 @@ struct GearPackingChecklistDetailView: View {
                             .font(.system(size: 10))
                             .foregroundStyle(Theme.accent)
                     }
+                }
+                if !specSummary.isEmpty {
+                    Text(specSummary)
+                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                        .foregroundStyle(entry.isPacked ? Theme.textSecondary : Theme.accent.opacity(0.9))
+                        .lineLimit(1)
                 }
                 HStack(spacing: 8) {
                     if entry.totalWeightGrams > 0 {
@@ -989,28 +1028,45 @@ private struct GearLockerItemEditorSheet: View {
 
     let item: GearItem?
 
+    @State private var brand: String
     @State private var name: String
     @State private var category: GearCategory
     @State private var defaultQuantity: Int
     @State private var weightText: String
     @State private var notes: String
     @State private var isEssential: Bool
+    @State private var catalogID: UUID?
+    @State private var specs: GearSpecs
+    @State private var showDatabasePicker = false
 
     init(item: GearItem?) {
         self.item = item
+        _brand = State(initialValue: item?.brand ?? "")
         _name = State(initialValue: item?.name ?? "")
         _category = State(initialValue: item?.category ?? .cameraBody)
         _defaultQuantity = State(initialValue: item?.defaultQuantity ?? 1)
         _weightText = State(initialValue: item?.weightGrams.map(String.init) ?? "")
         _notes = State(initialValue: item?.notes ?? "")
         _isEssential = State(initialValue: item?.isEssential ?? false)
+        _catalogID = State(initialValue: item?.catalogID)
+        _specs = State(initialValue: item?.specs ?? GearSpecs())
     }
 
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Button {
+                        showDatabasePicker = true
+                    } label: {
+                        Label("Fill from Gear Database", systemImage: "tray.full")
+                            .foregroundStyle(Theme.accent)
+                    }
+                }
+
                 Section("Gear Item") {
-                    TextField("Name (e.g. Sony A1 II, 70-200 GM II)", text: $name)
+                    TextField("Brand (e.g. Sony, Anker)", text: $brand)
+                    TextField("Name (e.g. Sony α1 II, 70-200 GM II)", text: $name)
                     Picker("Category", selection: $category) {
                         ForEach(GearCategory.allCases) { cat in
                             Label(cat.title, systemImage: cat.symbol).tag(cat)
@@ -1021,6 +1077,9 @@ private struct GearLockerItemEditorSheet: View {
                         .keyboardType(.numberPad)
                     Toggle("Mark as essential", isOn: $isEssential)
                 }
+
+                GearSpecsEditorSection(category: category, specs: $specs)
+
                 Section("Notes") {
                     TextField("Serial, battery slot, rain hood…", text: $notes, axis: .vertical)
                         .lineLimit(2...4)
@@ -1050,12 +1109,27 @@ private struct GearLockerItemEditorSheet: View {
                             defaultQuantity: defaultQuantity,
                             weightGrams: weight,
                             notes: notes,
-                            isEssential: isEssential
+                            isEssential: isEssential,
+                            brand: brand,
+                            catalogID: catalogID,
+                            specs: specs
                         )
                         gearPlanner.upsertInventoryItem(updated)
                         dismiss()
                     }
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .sheet(isPresented: $showDatabasePicker) {
+                GearDatabasePickerSheet(initialCategory: category) { picked in
+                    brand = picked.brand
+                    name = picked.name
+                    category = picked.category
+                    defaultQuantity = picked.defaultQuantity
+                    weightText = picked.weightGrams.map(String.init) ?? ""
+                    notes = picked.notes
+                    catalogID = picked.id
+                    specs = picked.specs
                 }
             }
         }
@@ -1069,29 +1143,45 @@ private struct GearChecklistEntryEditorSheet: View {
     let listID: UUID
     let existing: GearChecklistEntry?
 
+    @State private var brand: String
     @State private var name: String
     @State private var category: GearCategory
     @State private var quantity: Int
     @State private var weightText: String
     @State private var notes: String
     @State private var isEssential: Bool
+    @State private var specs: GearSpecs
     @State private var alsoSaveToLocker = false
+    @State private var selectedCatalogID: UUID?
+    @State private var showDatabasePicker = false
 
     init(listID: UUID, existing: GearChecklistEntry?) {
         self.listID = listID
         self.existing = existing
+        _brand = State(initialValue: existing?.brand ?? "")
         _name = State(initialValue: existing?.name ?? "")
         _category = State(initialValue: existing?.category ?? .accessories)
         _quantity = State(initialValue: existing?.quantity ?? 1)
         _weightText = State(initialValue: existing?.weightGrams.map(String.init) ?? "")
         _notes = State(initialValue: existing?.notes ?? "")
         _isEssential = State(initialValue: existing?.isEssential ?? false)
+        _specs = State(initialValue: existing?.specs ?? GearSpecs())
     }
 
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Button {
+                        showDatabasePicker = true
+                    } label: {
+                        Label("Fill from Gear Database", systemImage: "tray.full")
+                            .foregroundStyle(Theme.accent)
+                    }
+                }
+
                 Section("Checklist Item") {
+                    TextField("Brand (optional)", text: $brand)
                     TextField("Item name", text: $name)
                     Picker("Category", selection: $category) {
                         ForEach(GearCategory.allCases) { cat in
@@ -1103,6 +1193,9 @@ private struct GearChecklistEntryEditorSheet: View {
                         .keyboardType(.numberPad)
                     Toggle("Essential item", isOn: $isEssential)
                 }
+
+                GearSpecsEditorSection(category: category, specs: $specs)
+
                 Section("Notes") {
                     TextField("Notes (optional)", text: $notes, axis: .vertical)
                         .lineLimit(2...4)
@@ -1123,12 +1216,14 @@ private struct GearChecklistEntryEditorSheet: View {
                     Button("Save") {
                         let weight = Int(weightText.trimmingCharacters(in: .whitespacesAndNewlines))
                         if var existing {
+                            existing.brand = brand
                             existing.name = name
                             existing.category = category
                             existing.quantity = quantity
                             existing.weightGrams = weight
                             existing.notes = notes
                             existing.isEssential = isEssential
+                            existing.specs = specs
                             gearPlanner.updateEntry(existing, in: listID)
                         } else {
                             var gearItemID: UUID?
@@ -1139,7 +1234,10 @@ private struct GearChecklistEntryEditorSheet: View {
                                     defaultQuantity: quantity,
                                     weightGrams: weight,
                                     notes: notes,
-                                    isEssential: isEssential
+                                    isEssential: isEssential,
+                                    brand: brand,
+                                    catalogID: selectedCatalogID,
+                                    specs: specs
                                 )
                                 gearPlanner.upsertInventoryItem(lockerItem)
                                 gearItemID = lockerItem.id
@@ -1152,13 +1250,27 @@ private struct GearChecklistEntryEditorSheet: View {
                                 weightGrams: weight,
                                 notes: notes,
                                 isEssential: isEssential,
-                                isPacked: false
+                                isPacked: false,
+                                brand: brand,
+                                specs: specs
                             )
                             gearPlanner.addEntry(entry, to: listID)
                         }
                         dismiss()
                     }
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .sheet(isPresented: $showDatabasePicker) {
+                GearDatabasePickerSheet(initialCategory: category) { picked in
+                    brand = picked.brand
+                    name = picked.name
+                    category = picked.category
+                    quantity = picked.defaultQuantity
+                    weightText = picked.weightGrams.map(String.init) ?? ""
+                    notes = picked.notes
+                    specs = picked.specs
+                    selectedCatalogID = picked.id
                 }
             }
         }
@@ -1186,6 +1298,7 @@ private struct AddFromLockerSheet: View {
                             ForEach(items) { item in
                                 let existing = alreadyInList.contains(item.id)
                                 let checked = existing || selectedIDs.contains(item.id)
+                                let specSummary = item.specs.inlineSummary(for: item.category)
                                 Button {
                                     guard !existing else { return }
                                     if selectedIDs.contains(item.id) {
@@ -1204,6 +1317,11 @@ private struct AddFromLockerSheet: View {
                                                 Text("Already in checklist")
                                                     .font(.system(size: 11, design: .rounded))
                                                     .foregroundStyle(Theme.textSecondary)
+                                            } else if !specSummary.isEmpty {
+                                                Text(specSummary)
+                                                    .font(.system(size: 11, design: .rounded))
+                                                    .foregroundStyle(Theme.textSecondary)
+                                                    .lineLimit(1)
                                             }
                                         }
                                         Spacer()

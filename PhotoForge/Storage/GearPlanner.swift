@@ -30,6 +30,21 @@ enum GearCategory: String, CaseIterable, Codable, Identifiable, Hashable, Sendab
         }
     }
 
+    var shortTitle: String {
+        switch self {
+        case .cameraBody: return "Cameras"
+        case .lens: return "Lenses"
+        case .memoryCards: return "Cards"
+        case .power: return "Power"
+        case .support: return "Support"
+        case .lighting: return "Lighting"
+        case .audio: return "Audio"
+        case .weather: return "Weather"
+        case .storage: return "Drives"
+        case .accessories: return "Accessories"
+        }
+    }
+
     var symbol: String {
         switch self {
         case .cameraBody: return "camera.fill"
@@ -46,6 +61,634 @@ enum GearCategory: String, CaseIterable, Codable, Identifiable, Hashable, Sendab
     }
 }
 
+enum GearPowerKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
+    case cameraBattery
+    case powerBank
+    case charger
+    case acAdapter
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .cameraBattery: return "Camera Battery"
+        case .powerBank: return "Power Bank"
+        case .charger: return "Battery Charger"
+        case .acAdapter: return "USB-C / AC Adapter"
+        }
+    }
+}
+
+struct GearCustomSpec: Identifiable, Codable, Hashable, Sendable {
+    var id: UUID = UUID()
+    var label: String
+    var value: String
+
+    init(id: UUID = UUID(), label: String = "", value: String = "") {
+        self.id = id
+        self.label = label
+        self.value = value
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        label = try container.decodeIfPresent(String.self, forKey: .label) ?? ""
+        value = try container.decodeIfPresent(String.self, forKey: .value) ?? ""
+    }
+}
+
+struct GearSpecs: Codable, Hashable, Sendable {
+    // Camera body
+    var megapixels: Double?
+    var burstRateFPS: Double?
+    var mountSystem: String
+    var sensorFormat: String
+    var cardSlots: String
+    var batteryModel: String
+    var stabilizationStops: Double?
+    var releaseYear: Int?
+
+    // Lens
+    var focalLengthMinMM: Double?
+    var focalLengthMaxMM: Double?
+    var maxApertureWide: Double?
+    var maxApertureTele: Double?
+    var filterThreadMM: Double?
+    var opticalStabilization: Bool?
+    var minFocusDistanceMeters: Double?
+
+    // Memory card & storage
+    var cardType: String
+    var capacityGB: Int?
+    var readSpeedMBs: Int?
+    var writeSpeedMBs: Int?
+    var speedClass: String
+    var interfaceType: String
+
+    // Power / Battery / Power bank
+    var powerKind: GearPowerKind?
+    var batteryType: String
+    var capacityMAh: Int?
+    var energyCapacityWh: Double?
+    var voltageV: Double?
+    var maxOutputWatts: Int?
+
+    // Support
+    var maxLoadKg: Double?
+    var maxHeightCm: Double?
+    var foldedLengthCm: Double?
+    var material: String
+
+    // Lighting & Audio
+    var colorTempRange: String
+    var polarPattern: String
+
+    // User-defined custom key/value details
+    var customSpecs: [GearCustomSpec]
+
+    init(
+        megapixels: Double? = nil,
+        burstRateFPS: Double? = nil,
+        mountSystem: String = "",
+        sensorFormat: String = "",
+        cardSlots: String = "",
+        batteryModel: String = "",
+        stabilizationStops: Double? = nil,
+        releaseYear: Int? = nil,
+        focalLengthMinMM: Double? = nil,
+        focalLengthMaxMM: Double? = nil,
+        maxApertureWide: Double? = nil,
+        maxApertureTele: Double? = nil,
+        filterThreadMM: Double? = nil,
+        opticalStabilization: Bool? = nil,
+        minFocusDistanceMeters: Double? = nil,
+        cardType: String = "",
+        capacityGB: Int? = nil,
+        readSpeedMBs: Int? = nil,
+        writeSpeedMBs: Int? = nil,
+        speedClass: String = "",
+        interfaceType: String = "",
+        powerKind: GearPowerKind? = nil,
+        batteryType: String = "",
+        capacityMAh: Int? = nil,
+        energyCapacityWh: Double? = nil,
+        voltageV: Double? = nil,
+        maxOutputWatts: Int? = nil,
+        maxLoadKg: Double? = nil,
+        maxHeightCm: Double? = nil,
+        foldedLengthCm: Double? = nil,
+        material: String = "",
+        colorTempRange: String = "",
+        polarPattern: String = "",
+        customSpecs: [GearCustomSpec] = []
+    ) {
+        self.megapixels = megapixels
+        self.burstRateFPS = burstRateFPS
+        self.mountSystem = mountSystem
+        self.sensorFormat = sensorFormat
+        self.cardSlots = cardSlots
+        self.batteryModel = batteryModel
+        self.stabilizationStops = stabilizationStops
+        self.releaseYear = releaseYear
+        self.focalLengthMinMM = focalLengthMinMM
+        self.focalLengthMaxMM = focalLengthMaxMM
+        self.maxApertureWide = maxApertureWide
+        self.maxApertureTele = maxApertureTele
+        self.filterThreadMM = filterThreadMM
+        self.opticalStabilization = opticalStabilization
+        self.minFocusDistanceMeters = minFocusDistanceMeters
+        self.cardType = cardType
+        self.capacityGB = capacityGB
+        self.readSpeedMBs = readSpeedMBs
+        self.writeSpeedMBs = writeSpeedMBs
+        self.speedClass = speedClass
+        self.interfaceType = interfaceType
+        self.powerKind = powerKind
+        self.batteryType = batteryType
+        self.capacityMAh = capacityMAh
+        self.energyCapacityWh = energyCapacityWh
+        self.voltageV = voltageV
+        self.maxOutputWatts = maxOutputWatts
+        self.maxLoadKg = maxLoadKg
+        self.maxHeightCm = maxHeightCm
+        self.foldedLengthCm = foldedLengthCm
+        self.material = material
+        self.colorTempRange = colorTempRange
+        self.polarPattern = polarPattern
+        self.customSpecs = customSpecs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        megapixels = try c.decodeIfPresent(Double.self, forKey: .megapixels)
+        burstRateFPS = try c.decodeIfPresent(Double.self, forKey: .burstRateFPS)
+        mountSystem = try c.decodeIfPresent(String.self, forKey: .mountSystem) ?? ""
+        sensorFormat = try c.decodeIfPresent(String.self, forKey: .sensorFormat) ?? ""
+        cardSlots = try c.decodeIfPresent(String.self, forKey: .cardSlots) ?? ""
+        batteryModel = try c.decodeIfPresent(String.self, forKey: .batteryModel) ?? ""
+        stabilizationStops = try c.decodeIfPresent(Double.self, forKey: .stabilizationStops)
+        releaseYear = try c.decodeIfPresent(Int.self, forKey: .releaseYear)
+        focalLengthMinMM = try c.decodeIfPresent(Double.self, forKey: .focalLengthMinMM)
+        focalLengthMaxMM = try c.decodeIfPresent(Double.self, forKey: .focalLengthMaxMM)
+        maxApertureWide = try c.decodeIfPresent(Double.self, forKey: .maxApertureWide)
+        maxApertureTele = try c.decodeIfPresent(Double.self, forKey: .maxApertureTele)
+        filterThreadMM = try c.decodeIfPresent(Double.self, forKey: .filterThreadMM)
+        opticalStabilization = try c.decodeIfPresent(Bool.self, forKey: .opticalStabilization)
+        minFocusDistanceMeters = try c.decodeIfPresent(Double.self, forKey: .minFocusDistanceMeters)
+        cardType = try c.decodeIfPresent(String.self, forKey: .cardType) ?? ""
+        capacityGB = try c.decodeIfPresent(Int.self, forKey: .capacityGB)
+        readSpeedMBs = try c.decodeIfPresent(Int.self, forKey: .readSpeedMBs)
+        writeSpeedMBs = try c.decodeIfPresent(Int.self, forKey: .writeSpeedMBs)
+        speedClass = try c.decodeIfPresent(String.self, forKey: .speedClass) ?? ""
+        interfaceType = try c.decodeIfPresent(String.self, forKey: .interfaceType) ?? ""
+        powerKind = try c.decodeIfPresent(GearPowerKind.self, forKey: .powerKind)
+        batteryType = try c.decodeIfPresent(String.self, forKey: .batteryType) ?? ""
+        capacityMAh = try c.decodeIfPresent(Int.self, forKey: .capacityMAh)
+        energyCapacityWh = try c.decodeIfPresent(Double.self, forKey: .energyCapacityWh)
+        voltageV = try c.decodeIfPresent(Double.self, forKey: .voltageV)
+        maxOutputWatts = try c.decodeIfPresent(Int.self, forKey: .maxOutputWatts)
+        maxLoadKg = try c.decodeIfPresent(Double.self, forKey: .maxLoadKg)
+        maxHeightCm = try c.decodeIfPresent(Double.self, forKey: .maxHeightCm)
+        foldedLengthCm = try c.decodeIfPresent(Double.self, forKey: .foldedLengthCm)
+        material = try c.decodeIfPresent(String.self, forKey: .material) ?? ""
+        colorTempRange = try c.decodeIfPresent(String.self, forKey: .colorTempRange) ?? ""
+        polarPattern = try c.decodeIfPresent(String.self, forKey: .polarPattern) ?? ""
+        customSpecs = try c.decodeIfPresent([GearCustomSpec].self, forKey: .customSpecs) ?? []
+    }
+
+    var isEmpty: Bool {
+        let validCustom = customSpecs.contains {
+            !$0.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return megapixels == nil
+            && burstRateFPS == nil
+            && mountSystem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && sensorFormat.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && cardSlots.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && batteryModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && stabilizationStops == nil
+            && releaseYear == nil
+            && focalLengthMinMM == nil
+            && focalLengthMaxMM == nil
+            && maxApertureWide == nil
+            && maxApertureTele == nil
+            && filterThreadMM == nil
+            && opticalStabilization == nil
+            && minFocusDistanceMeters == nil
+            && cardType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && capacityGB == nil
+            && readSpeedMBs == nil
+            && writeSpeedMBs == nil
+            && speedClass.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && interfaceType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && powerKind == nil
+            && batteryType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && capacityMAh == nil
+            && energyCapacityWh == nil
+            && voltageV == nil
+            && maxOutputWatts == nil
+            && maxLoadKg == nil
+            && maxHeightCm == nil
+            && foldedLengthCm == nil
+            && material.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && colorTempRange.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && polarPattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !validCustom
+    }
+
+    static func formatDecimal(_ value: Double, maxFractionDigits: Int = 2) -> String {
+        let rounded = (value * pow(10.0, Double(maxFractionDigits))).rounded() / pow(10.0, Double(maxFractionDigits))
+        if abs(rounded - rounded.rounded()) < 0.0001 {
+            return String(Int(rounded.rounded()))
+        }
+        let formatter = NumberFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.minimumFractionDigits = 0
+        formatter.maximumFractionDigits = maxFractionDigits
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = false
+        return formatter.string(from: NSNumber(value: rounded)) ?? "\(rounded)"
+    }
+
+    static func formatCapacityGB(_ gb: Int) -> String {
+        if gb >= 1000 && gb % 1000 == 0 {
+            return "\(gb / 1000) TB"
+        }
+        return "\(gb) GB"
+    }
+
+    var focalLengthDisplay: String? {
+        if let min = focalLengthMinMM, min > 0 {
+            if let max = focalLengthMaxMM, max > min + 0.01 {
+                return "\(Self.formatDecimal(min))–\(Self.formatDecimal(max))mm"
+            }
+            return "\(Self.formatDecimal(min))mm"
+        }
+        if let max = focalLengthMaxMM, max > 0 {
+            return "\(Self.formatDecimal(max))mm"
+        }
+        return nil
+    }
+
+    var apertureDisplay: String? {
+        guard let wide = maxApertureWide, wide > 0 else { return nil }
+        if let tele = maxApertureTele, tele > wide + 0.01 {
+            return "f/\(Self.formatDecimal(wide, maxFractionDigits: 1))–\(Self.formatDecimal(tele, maxFractionDigits: 1))"
+        }
+        return "f/\(Self.formatDecimal(wide, maxFractionDigits: 1))"
+    }
+
+    var capacityDisplay: String? {
+        guard let capacityGB, capacityGB > 0 else { return nil }
+        return Self.formatCapacityGB(capacityGB)
+    }
+
+    func summaryChips(for category: GearCategory) -> [String] {
+        var chips: [String] = []
+        switch category {
+        case .cameraBody:
+            if let megapixels, megapixels > 0 {
+                chips.append("\(Self.formatDecimal(megapixels, maxFractionDigits: 1)) MP")
+            }
+            if let burstRateFPS, burstRateFPS > 0 {
+                chips.append("\(Self.formatDecimal(burstRateFPS, maxFractionDigits: 1)) fps")
+            }
+            if !sensorFormat.isEmpty {
+                chips.append(sensorFormat)
+            }
+            if !mountSystem.isEmpty {
+                chips.append(mountSystem)
+            }
+            if !batteryModel.isEmpty {
+                chips.append(batteryModel)
+            }
+            if let stops = stabilizationStops, stops > 0 {
+                chips.append("\(Self.formatDecimal(stops, maxFractionDigits: 1))-stop IBIS")
+            }
+
+        case .lens:
+            if let focalLengthDisplay {
+                chips.append(focalLengthDisplay)
+            }
+            if let apertureDisplay {
+                chips.append(apertureDisplay)
+            }
+            if !mountSystem.isEmpty {
+                chips.append(mountSystem)
+            }
+            if let filterThreadMM, filterThreadMM > 0 {
+                chips.append("ø\(Self.formatDecimal(filterThreadMM, maxFractionDigits: 1))mm")
+            }
+            if opticalStabilization == true {
+                chips.append("OSS")
+            }
+
+        case .memoryCards:
+            if !cardType.isEmpty {
+                chips.append(cardType)
+            }
+            if let capacityDisplay {
+                chips.append(capacityDisplay)
+            }
+            if let readSpeedMBs, readSpeedMBs > 0 {
+                if let writeSpeedMBs, writeSpeedMBs > 0 {
+                    chips.append("\(readSpeedMBs)/\(writeSpeedMBs) MB/s")
+                } else {
+                    chips.append("\(readSpeedMBs) MB/s")
+                }
+            }
+            if !speedClass.isEmpty {
+                chips.append(speedClass)
+            }
+
+        case .power:
+            if let powerKind {
+                chips.append(powerKind.title)
+            }
+            if !batteryType.isEmpty {
+                chips.append(batteryType)
+            }
+            if let capacityMAh, capacityMAh > 0 {
+                chips.append("\(capacityMAh) mAh")
+            }
+            if let energyCapacityWh, energyCapacityWh > 0 {
+                chips.append("\(Self.formatDecimal(energyCapacityWh, maxFractionDigits: 1)) Wh")
+            }
+            if let maxOutputWatts, maxOutputWatts > 0 {
+                chips.append("\(maxOutputWatts) W")
+            }
+
+        case .storage:
+            if let capacityDisplay {
+                chips.append(capacityDisplay)
+            }
+            if !interfaceType.isEmpty {
+                chips.append(interfaceType)
+            }
+            if let readSpeedMBs, readSpeedMBs > 0 {
+                chips.append("\(readSpeedMBs) MB/s")
+            }
+
+        case .support:
+            if !material.isEmpty {
+                chips.append(material)
+            }
+            if let maxLoadKg, maxLoadKg > 0 {
+                chips.append("Max \(Self.formatDecimal(maxLoadKg, maxFractionDigits: 1)) kg")
+            }
+            if let maxHeightCm, maxHeightCm > 0 {
+                chips.append("\(Self.formatDecimal(maxHeightCm, maxFractionDigits: 0)) cm")
+            }
+
+        case .lighting:
+            if let maxOutputWatts, maxOutputWatts > 0 {
+                chips.append("\(maxOutputWatts) W")
+            }
+            if !colorTempRange.isEmpty {
+                chips.append(colorTempRange)
+            }
+            if !batteryType.isEmpty {
+                chips.append(batteryType)
+            }
+
+        case .audio:
+            if !polarPattern.isEmpty {
+                chips.append(polarPattern)
+            }
+            if !interfaceType.isEmpty {
+                chips.append(interfaceType)
+            }
+
+        case .weather, .accessories:
+            if !mountSystem.isEmpty {
+                chips.append(mountSystem)
+            }
+            if let filterThreadMM, filterThreadMM > 0 {
+                chips.append("ø\(Self.formatDecimal(filterThreadMM, maxFractionDigits: 1))mm")
+            }
+            if !interfaceType.isEmpty {
+                chips.append(interfaceType)
+            }
+        }
+
+        for custom in customSpecs {
+            let label = custom.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = custom.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !label.isEmpty && !value.isEmpty {
+                chips.append("\(label): \(value)")
+            } else if !value.isEmpty {
+                chips.append(value)
+            } else if !label.isEmpty {
+                chips.append(label)
+            }
+        }
+
+        return chips
+    }
+
+    func inlineSummary(for category: GearCategory, maxItems: Int = 4) -> String {
+        let chips = summaryChips(for: category)
+        guard !chips.isEmpty else { return "" }
+        return chips.prefix(max(1, maxItems)).joined(separator: " · ")
+    }
+
+    func detailedRows(for category: GearCategory) -> [(label: String, value: String)] {
+        var rows: [(label: String, value: String)] = []
+        var usedKeys = Set<String>()
+
+        func append(_ label: String, _ value: String?, key: String) {
+            guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !value.isEmpty,
+                  !usedKeys.contains(key) else { return }
+            usedKeys.insert(key)
+            rows.append((label, value))
+        }
+
+        switch category {
+        case .cameraBody:
+            append("Resolution", megapixels.map { "\(Self.formatDecimal($0, maxFractionDigits: 1)) MP" }, key: "megapixels")
+            append("Burst Rate", burstRateFPS.map { "\(Self.formatDecimal($0, maxFractionDigits: 1)) fps" }, key: "burst")
+            append("Mount System", mountSystem, key: "mount")
+            append("Sensor Format", sensorFormat, key: "sensor")
+            append("Stabilization (IBIS)", stabilizationStops.map { "\(Self.formatDecimal($0, maxFractionDigits: 1)) stops" }, key: "ibis")
+            append("Card Slots", cardSlots, key: "slots")
+            append("Battery", batteryModel, key: "batteryModel")
+            append("Release Year", releaseYear.map(String.init), key: "year")
+
+        case .lens:
+            append("Focal Length", focalLengthDisplay, key: "focal")
+            append("Max Aperture", apertureDisplay, key: "aperture")
+            append("Mount System", mountSystem, key: "mount")
+            append("Coverage", sensorFormat, key: "sensor")
+            append("Filter Thread", filterThreadMM.map { "\(Self.formatDecimal($0, maxFractionDigits: 1)) mm" }, key: "filter")
+            if let opticalStabilization {
+                append("Optical Stabilization", opticalStabilization ? "Yes (OSS)" : "No", key: "oss")
+            }
+            append("Min Focus Distance", minFocusDistanceMeters.map { "\(Self.formatDecimal($0, maxFractionDigits: 2)) m" }, key: "mfd")
+            append("Release Year", releaseYear.map(String.init), key: "year")
+
+        case .memoryCards:
+            append("Card Type", cardType, key: "cardType")
+            append("Capacity", capacityDisplay, key: "capacity")
+            append("Max Read Speed", readSpeedMBs.map { "\($0) MB/s" }, key: "read")
+            append("Max Write Speed", writeSpeedMBs.map { "\($0) MB/s" }, key: "write")
+            append("Speed Class / Bus", speedClass, key: "speedClass")
+
+        case .power:
+            append("Power Type", powerKind?.title, key: "powerKind")
+            append("Battery Model / Fit", batteryType, key: "batteryType")
+            append("Capacity", capacityMAh.map { "\($0) mAh" }, key: "mah")
+            append("Energy Capacity", energyCapacityWh.map { "\(Self.formatDecimal($0, maxFractionDigits: 1)) Wh" }, key: "wh")
+            append("Voltage", voltageV.map { "\(Self.formatDecimal($0, maxFractionDigits: 2)) V" }, key: "voltage")
+            append("Max Output", maxOutputWatts.map { "\($0) W" }, key: "watts")
+
+        case .storage:
+            append("Capacity", capacityDisplay, key: "capacity")
+            append("Interface", interfaceType, key: "interface")
+            append("Max Read Speed", readSpeedMBs.map { "\($0) MB/s" }, key: "read")
+            append("Max Write Speed", writeSpeedMBs.map { "\($0) MB/s" }, key: "write")
+
+        case .support:
+            append("Material", material, key: "material")
+            append("Max Load", maxLoadKg.map { "\(Self.formatDecimal($0, maxFractionDigits: 1)) kg" }, key: "load")
+            append("Max Height", maxHeightCm.map { "\(Self.formatDecimal($0, maxFractionDigits: 1)) cm" }, key: "height")
+            append("Folded Length", foldedLengthCm.map { "\(Self.formatDecimal($0, maxFractionDigits: 1)) cm" }, key: "folded")
+
+        case .lighting:
+            append("Max Output", maxOutputWatts.map { "\($0) W" }, key: "watts")
+            append("Color Temperature", colorTempRange, key: "colorTemp")
+            append("Power / Battery", batteryType, key: "batteryType")
+
+        case .audio:
+            append("Polar Pattern", polarPattern, key: "polar")
+            append("Interface / Connector", interfaceType, key: "interface")
+            append("Power / Battery", batteryType, key: "batteryType")
+
+        case .weather, .accessories:
+            append("Mount System", mountSystem, key: "mount")
+            append("Filter Thread", filterThreadMM.map { "\(Self.formatDecimal($0, maxFractionDigits: 1)) mm" }, key: "filter")
+            append("Interface", interfaceType, key: "interface")
+            append("Material", material, key: "material")
+        }
+
+        // Fallback for any populated fields from another category (e.g. if category changed after creation)
+        append("Resolution", megapixels.map { "\(Self.formatDecimal($0, maxFractionDigits: 1)) MP" }, key: "megapixels")
+        append("Burst Rate", burstRateFPS.map { "\(Self.formatDecimal($0, maxFractionDigits: 1)) fps" }, key: "burst")
+        append("Focal Length", focalLengthDisplay, key: "focal")
+        append("Max Aperture", apertureDisplay, key: "aperture")
+        append("Card Type", cardType, key: "cardType")
+        append("Capacity", capacityDisplay, key: "capacity")
+        append("Max Read Speed", readSpeedMBs.map { "\($0) MB/s" }, key: "read")
+        append("Max Write Speed", writeSpeedMBs.map { "\($0) MB/s" }, key: "write")
+        append("Battery Type", batteryType, key: "batteryType")
+        append("Capacity (mAh)", capacityMAh.map { "\($0) mAh" }, key: "mah")
+        append("Energy Capacity", energyCapacityWh.map { "\(Self.formatDecimal($0, maxFractionDigits: 1)) Wh" }, key: "wh")
+        append("Max Output", maxOutputWatts.map { "\($0) W" }, key: "watts")
+
+        for custom in customSpecs {
+            let label = custom.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = custom.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !label.isEmpty || !value.isEmpty {
+                rows.append((label.isEmpty ? "Detail" : label, value))
+            }
+        }
+
+        return rows
+    }
+
+    var searchableText: String {
+        var tokens: [String] = []
+        if let megapixels, megapixels > 0 { tokens.append("\(Self.formatDecimal(megapixels, maxFractionDigits: 1)) mp") }
+        if let burstRateFPS, burstRateFPS > 0 { tokens.append("\(Self.formatDecimal(burstRateFPS, maxFractionDigits: 1)) fps") }
+        if let focalLengthDisplay { tokens.append(focalLengthDisplay) }
+        if let apertureDisplay { tokens.append(apertureDisplay) }
+        if let capacityDisplay { tokens.append(capacityDisplay) }
+        if let readSpeedMBs, readSpeedMBs > 0 { tokens.append("\(readSpeedMBs) mb/s") }
+        if let writeSpeedMBs, writeSpeedMBs > 0 { tokens.append("\(writeSpeedMBs) mb/s") }
+        if let capacityMAh, capacityMAh > 0 { tokens.append("\(capacityMAh) mah") }
+        if let energyCapacityWh, energyCapacityWh > 0 { tokens.append("\(Self.formatDecimal(energyCapacityWh, maxFractionDigits: 1)) wh") }
+        if let maxOutputWatts, maxOutputWatts > 0 { tokens.append("\(maxOutputWatts) w") }
+        if let powerKind { tokens.append(powerKind.title) }
+        if let releaseYear { tokens.append("\(releaseYear)") }
+        tokens.append(contentsOf: [
+            mountSystem, sensorFormat, cardSlots, batteryModel,
+            cardType, speedClass, interfaceType, batteryType,
+            material, colorTempRange, polarPattern
+        ])
+        for custom in customSpecs {
+            tokens.append(custom.label)
+            tokens.append(custom.value)
+        }
+        return tokens
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+}
+
+struct GearCatalogEntry: Identifiable, Codable, Hashable, Sendable {
+    var id: UUID
+    var brand: String
+    var name: String
+    var modelCode: String
+    var series: String
+    var category: GearCategory
+    var defaultQuantity: Int
+    var weightGrams: Int?
+    var notes: String
+    var specs: GearSpecs
+    var isBuiltIn: Bool
+
+    init(
+        id: UUID = UUID(),
+        brand: String = "Sony",
+        name: String,
+        modelCode: String = "",
+        series: String = "",
+        category: GearCategory,
+        defaultQuantity: Int = 1,
+        weightGrams: Int? = nil,
+        notes: String = "",
+        specs: GearSpecs = GearSpecs(),
+        isBuiltIn: Bool = false
+    ) {
+        self.id = id
+        self.brand = brand
+        self.name = name
+        self.modelCode = modelCode
+        self.series = series
+        self.category = category
+        self.defaultQuantity = max(1, defaultQuantity)
+        self.weightGrams = weightGrams.flatMap { $0 > 0 ? $0 : nil }
+        self.notes = notes
+        self.specs = specs
+        self.isBuiltIn = isBuiltIn
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        brand = try c.decodeIfPresent(String.self, forKey: .brand) ?? ""
+        name = try c.decode(String.self, forKey: .name)
+        modelCode = try c.decodeIfPresent(String.self, forKey: .modelCode) ?? ""
+        series = try c.decodeIfPresent(String.self, forKey: .series) ?? ""
+        category = try c.decode(GearCategory.self, forKey: .category)
+        defaultQuantity = max(1, try c.decodeIfPresent(Int.self, forKey: .defaultQuantity) ?? 1)
+        weightGrams = try c.decodeIfPresent(Int.self, forKey: .weightGrams).flatMap { $0 > 0 ? $0 : nil }
+        notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
+        specs = try c.decodeIfPresent(GearSpecs.self, forKey: .specs) ?? GearSpecs()
+        isBuiltIn = try c.decodeIfPresent(Bool.self, forKey: .isBuiltIn) ?? false
+    }
+
+    var searchableText: String {
+        [brand, name, modelCode, series, category.title, notes, specs.searchableText]
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .joined(separator: " ")
+    }
+}
+
 struct GearItem: Identifiable, Codable, Hashable, Sendable {
     var id: UUID = UUID()
     var name: String
@@ -54,6 +697,9 @@ struct GearItem: Identifiable, Codable, Hashable, Sendable {
     var weightGrams: Int? = nil
     var notes: String = ""
     var isEssential: Bool = false
+    var brand: String = ""
+    var catalogID: UUID? = nil
+    var specs: GearSpecs = GearSpecs()
 
     init(id: UUID = UUID(),
          name: String,
@@ -61,7 +707,10 @@ struct GearItem: Identifiable, Codable, Hashable, Sendable {
          defaultQuantity: Int = 1,
          weightGrams: Int? = nil,
          notes: String = "",
-         isEssential: Bool = false) {
+         isEssential: Bool = false,
+         brand: String = "",
+         catalogID: UUID? = nil,
+         specs: GearSpecs = GearSpecs()) {
         self.id = id
         self.name = name
         self.category = category
@@ -69,6 +718,23 @@ struct GearItem: Identifiable, Codable, Hashable, Sendable {
         self.weightGrams = weightGrams.flatMap { $0 > 0 ? $0 : nil }
         self.notes = notes
         self.isEssential = isEssential
+        self.brand = brand
+        self.catalogID = catalogID
+        self.specs = specs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decode(String.self, forKey: .name)
+        category = try c.decode(GearCategory.self, forKey: .category)
+        defaultQuantity = max(1, try c.decodeIfPresent(Int.self, forKey: .defaultQuantity) ?? 1)
+        weightGrams = try c.decodeIfPresent(Int.self, forKey: .weightGrams).flatMap { $0 > 0 ? $0 : nil }
+        notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
+        isEssential = try c.decodeIfPresent(Bool.self, forKey: .isEssential) ?? false
+        brand = try c.decodeIfPresent(String.self, forKey: .brand) ?? ""
+        catalogID = try c.decodeIfPresent(UUID.self, forKey: .catalogID)
+        specs = try c.decodeIfPresent(GearSpecs.self, forKey: .specs) ?? GearSpecs()
     }
 }
 
@@ -82,6 +748,8 @@ struct GearChecklistEntry: Identifiable, Codable, Hashable, Sendable {
     var notes: String = ""
     var isEssential: Bool = false
     var isPacked: Bool = false
+    var brand: String = ""
+    var specs: GearSpecs = GearSpecs()
 
     init(id: UUID = UUID(),
          gearItemID: UUID? = nil,
@@ -91,7 +759,9 @@ struct GearChecklistEntry: Identifiable, Codable, Hashable, Sendable {
          weightGrams: Int? = nil,
          notes: String = "",
          isEssential: Bool = false,
-         isPacked: Bool = false) {
+         isPacked: Bool = false,
+         brand: String = "",
+         specs: GearSpecs = GearSpecs()) {
         self.id = id
         self.gearItemID = gearItemID
         self.name = name
@@ -101,6 +771,8 @@ struct GearChecklistEntry: Identifiable, Codable, Hashable, Sendable {
         self.notes = notes
         self.isEssential = isEssential
         self.isPacked = isPacked
+        self.brand = brand
+        self.specs = specs
     }
 
     init(from item: GearItem) {
@@ -113,6 +785,37 @@ struct GearChecklistEntry: Identifiable, Codable, Hashable, Sendable {
         self.notes = item.notes
         self.isEssential = item.isEssential
         self.isPacked = false
+        self.brand = item.brand
+        self.specs = item.specs
+    }
+
+    init(from catalogEntry: GearCatalogEntry, quantity: Int? = nil, isEssential: Bool = false) {
+        self.id = UUID()
+        self.gearItemID = nil
+        self.name = catalogEntry.name
+        self.category = catalogEntry.category
+        self.quantity = max(1, quantity ?? catalogEntry.defaultQuantity)
+        self.weightGrams = catalogEntry.weightGrams
+        self.notes = catalogEntry.notes
+        self.isEssential = isEssential
+        self.isPacked = false
+        self.brand = catalogEntry.brand
+        self.specs = catalogEntry.specs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        gearItemID = try c.decodeIfPresent(UUID.self, forKey: .gearItemID)
+        name = try c.decode(String.self, forKey: .name)
+        category = try c.decode(GearCategory.self, forKey: .category)
+        quantity = max(1, try c.decodeIfPresent(Int.self, forKey: .quantity) ?? 1)
+        weightGrams = try c.decodeIfPresent(Int.self, forKey: .weightGrams).flatMap { $0 > 0 ? $0 : nil }
+        notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
+        isEssential = try c.decodeIfPresent(Bool.self, forKey: .isEssential) ?? false
+        isPacked = try c.decodeIfPresent(Bool.self, forKey: .isPacked) ?? false
+        brand = try c.decodeIfPresent(String.self, forKey: .brand) ?? ""
+        specs = try c.decodeIfPresent(GearSpecs.self, forKey: .specs) ?? GearSpecs()
     }
 
     var totalWeightGrams: Int {
@@ -139,15 +842,15 @@ struct GearKitTemplate: Identifiable, Codable, Hashable, Sendable {
             entries: [
                 GearChecklistEntry(name: "Primary Camera Body", category: .cameraBody, quantity: 1, weightGrams: 740, notes: "Check sensor & firmware", isEssential: true),
                 GearChecklistEntry(name: "Backup Camera Body", category: .cameraBody, quantity: 1, weightGrams: 650, notes: "Pre-sync clock to GPS", isEssential: false),
-                GearChecklistEntry(name: "70-200mm f/2.8 Telephoto", category: .lens, quantity: 1, weightGrams: 1045, notes: "Pit lane & medium corners", isEssential: true),
-                GearChecklistEntry(name: "100-400mm / 400mm Super-Tele", category: .lens, quantity: 1, weightGrams: 1395, notes: "Trackside panning & chicanes", isEssential: true),
-                GearChecklistEntry(name: "24-70mm Wide/Standard Zoom", category: .lens, quantity: 1, weightGrams: 695, notes: "Grid walk & podium", isEssential: false),
+                GearChecklistEntry(name: "70-200mm f/2.8 Telephoto", category: .lens, quantity: 1, weightGrams: 1045, notes: "Pit lane & medium corners", isEssential: true, specs: GearSpecs(focalLengthMinMM: 70, focalLengthMaxMM: 200, maxApertureWide: 2.8)),
+                GearChecklistEntry(name: "100-400mm / 400mm Super-Tele", category: .lens, quantity: 1, weightGrams: 1395, notes: "Trackside panning & chicanes", isEssential: true, specs: GearSpecs(focalLengthMinMM: 100, focalLengthMaxMM: 400)),
+                GearChecklistEntry(name: "24-70mm Wide/Standard Zoom", category: .lens, quantity: 1, weightGrams: 695, notes: "Grid walk & podium", isEssential: false, specs: GearSpecs(focalLengthMinMM: 24, focalLengthMaxMM: 70, maxApertureWide: 2.8)),
                 GearChecklistEntry(name: "Formatted High-Speed Cards", category: .memoryCards, quantity: 4, weightGrams: 15, notes: "CFexpress / UHS-II SD formatted in body", isEssential: true),
-                GearChecklistEntry(name: "Camera Batteries (Charged)", category: .power, quantity: 4, weightGrams: 80, notes: "100% charged night before", isEssential: true),
-                GearChecklistEntry(name: "USB-C Dual Battery Charger", category: .power, quantity: 1, weightGrams: 140, notes: "With 65W GaN brick", isEssential: false),
-                GearChecklistEntry(name: "Carbon Monopod + Tilt Head", category: .support, quantity: 1, weightGrams: 680, isEssential: false),
+                GearChecklistEntry(name: "Camera Batteries (Charged)", category: .power, quantity: 4, weightGrams: 80, notes: "100% charged night before", isEssential: true, specs: GearSpecs(powerKind: .cameraBattery)),
+                GearChecklistEntry(name: "USB-C Dual Battery Charger", category: .power, quantity: 1, weightGrams: 140, notes: "With 65W GaN brick", isEssential: false, specs: GearSpecs(powerKind: .charger)),
+                GearChecklistEntry(name: "Carbon Monopod + Tilt Head", category: .support, quantity: 1, weightGrams: 680, isEssential: false, specs: GearSpecs(material: "Carbon Fiber")),
                 GearChecklistEntry(name: "Rain Covers (Body + Telephoto)", category: .weather, quantity: 2, weightGrams: 90, isEssential: true),
-                GearChecklistEntry(name: "Portable NVMe SSD + USB-C Reader", category: .storage, quantity: 1, weightGrams: 120, notes: "For iPad/iPhone field backup", isEssential: true),
+                GearChecklistEntry(name: "Portable NVMe SSD + USB-C Reader", category: .storage, quantity: 1, weightGrams: 120, notes: "For iPad/iPhone field backup", isEssential: true, specs: GearSpecs(interfaceType: "USB-C")),
                 GearChecklistEntry(name: "Earplugs & Microfiber Cloths", category: .accessories, quantity: 2, weightGrams: 30, notes: "Plus blower & Allen keys", isEssential: false),
             ],
             isBuiltIn: true
@@ -157,12 +860,12 @@ struct GearKitTemplate: Identifiable, Codable, Hashable, Sendable {
             name: "Night & Low-Light Shoot",
             summary: "Fast primes, tripod support, headlamp, and spare power for night sessions or indoor pits.",
             entries: [
-                GearChecklistEntry(name: "Full-Frame Camera Body", category: .cameraBody, quantity: 1, weightGrams: 720, isEssential: true),
-                GearChecklistEntry(name: "35mm f/1.4 Prime", category: .lens, quantity: 1, weightGrams: 525, isEssential: true),
-                GearChecklistEntry(name: "85mm f/1.4 Prime", category: .lens, quantity: 1, weightGrams: 640, isEssential: false),
-                GearChecklistEntry(name: "24-70mm f/2.8 Zoom", category: .lens, quantity: 1, weightGrams: 695, isEssential: false),
+                GearChecklistEntry(name: "Full-Frame Camera Body", category: .cameraBody, quantity: 1, weightGrams: 720, isEssential: true, specs: GearSpecs(sensorFormat: "Full-Frame")),
+                GearChecklistEntry(name: "35mm f/1.4 Prime", category: .lens, quantity: 1, weightGrams: 525, isEssential: true, specs: GearSpecs(focalLengthMinMM: 35, maxApertureWide: 1.4)),
+                GearChecklistEntry(name: "85mm f/1.4 Prime", category: .lens, quantity: 1, weightGrams: 640, isEssential: false, specs: GearSpecs(focalLengthMinMM: 85, maxApertureWide: 1.4)),
+                GearChecklistEntry(name: "24-70mm f/2.8 Zoom", category: .lens, quantity: 1, weightGrams: 695, isEssential: false, specs: GearSpecs(focalLengthMinMM: 24, focalLengthMaxMM: 70, maxApertureWide: 2.8)),
                 GearChecklistEntry(name: "High-Speed Memory Cards", category: .memoryCards, quantity: 3, weightGrams: 15, isEssential: true),
-                GearChecklistEntry(name: "Charged Batteries", category: .power, quantity: 3, weightGrams: 80, isEssential: true),
+                GearChecklistEntry(name: "Charged Batteries", category: .power, quantity: 3, weightGrams: 80, isEssential: true, specs: GearSpecs(powerKind: .cameraBattery)),
                 GearChecklistEntry(name: "Travel Tripod + Arca Plate", category: .support, quantity: 1, weightGrams: 1350, isEssential: true),
                 GearChecklistEntry(name: "Headlamp / Pocket LED Light", category: .lighting, quantity: 1, weightGrams: 110, notes: "Red-light mode for dark paddocks", isEssential: false),
                 GearChecklistEntry(name: "Card Reader + Backup SSD", category: .storage, quantity: 1, weightGrams: 120, isEssential: true),
@@ -179,7 +882,7 @@ struct GearKitTemplate: Identifiable, Codable, Hashable, Sendable {
                 GearChecklistEntry(name: "Everyday Zoom Lens", category: .lens, quantity: 1, weightGrams: 490, isEssential: true),
                 GearChecklistEntry(name: "Compact Fast Prime", category: .lens, quantity: 1, weightGrams: 240, isEssential: false),
                 GearChecklistEntry(name: "Memory Cards", category: .memoryCards, quantity: 2, weightGrams: 10, isEssential: true),
-                GearChecklistEntry(name: "Batteries + USB-C Power Bank", category: .power, quantity: 2, weightGrams: 260, isEssential: true),
+                GearChecklistEntry(name: "Batteries + USB-C Power Bank", category: .power, quantity: 2, weightGrams: 260, isEssential: true, specs: GearSpecs(powerKind: .powerBank)),
                 GearChecklistEntry(name: "Portable SSD + USB-C Cable", category: .storage, quantity: 1, weightGrams: 95, isEssential: true),
                 GearChecklistEntry(name: "Camera Strap & Air Blower", category: .accessories, quantity: 1, weightGrams: 110, isEssential: false),
             ],
@@ -219,6 +922,20 @@ struct GearPackingList: Identifiable, Codable, Hashable, Sendable {
         entries.filter(\.isPacked).reduce(0) { $0 + $1.totalWeightGrams }
     }
 
+    var totalEnergyWh: Double {
+        entries.reduce(0) { sum, entry in
+            sum + (entry.specs.energyCapacityWh ?? 0) * Double(max(1, entry.quantity))
+        }
+    }
+
+    var totalCardCapacityGB: Int {
+        entries
+            .filter { $0.category == .memoryCards }
+            .reduce(0) { sum, entry in
+                sum + (entry.specs.capacityGB ?? 0) * max(1, entry.quantity)
+            }
+    }
+
     static func formattedWeight(_ grams: Int) -> String {
         guard grams > 0 else { return "0 g" }
         if grams >= 1000 {
@@ -237,7 +954,17 @@ struct GearPackingList: Identifiable, Codable, Hashable, Sendable {
         if let shootDate {
             lines.append("Date: \(shootDate.formatted(date: .abbreviated, time: .omitted))")
         }
-        lines.append("Packed: \(packedCount)/\(totalCount)" + (totalWeightGrams > 0 ? " · Est. weight: \(Self.formattedWeight(totalWeightGrams))" : ""))
+        var statParts = ["Packed: \(packedCount)/\(totalCount)"]
+        if totalWeightGrams > 0 {
+            statParts.append("Est. weight: \(Self.formattedWeight(totalWeightGrams))")
+        }
+        if totalCardCapacityGB > 0 {
+            statParts.append("Media: \(GearSpecs.formatCapacityGB(totalCardCapacityGB))")
+        }
+        if totalEnergyWh > 0 {
+            statParts.append("Energy: \(GearSpecs.formatDecimal(totalEnergyWh, maxFractionDigits: 1)) Wh")
+        }
+        lines.append(statParts.joined(separator: " · "))
         if !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             lines.append("Notes: \(notes)")
         }
@@ -251,8 +978,10 @@ struct GearPackingList: Identifiable, Codable, Hashable, Sendable {
                 let mark = entry.isPacked ? "[x]" : "[ ]"
                 let qty = entry.quantity > 1 ? " x\(entry.quantity)" : ""
                 let essential = entry.isEssential ? " *" : ""
+                let specText = entry.specs.inlineSummary(for: entry.category)
+                let specsSuffix = specText.isEmpty ? "" : " (\(specText))"
                 let note = entry.notes.isEmpty ? "" : " — \(entry.notes)"
-                lines.append("\(mark) \(entry.name)\(qty)\(essential)\(note)")
+                lines.append("\(mark) \(entry.name)\(qty)\(essential)\(specsSuffix)\(note)")
             }
             lines.append("")
         }
@@ -261,16 +990,61 @@ struct GearPackingList: Identifiable, Codable, Hashable, Sendable {
 }
 
 struct GearPlannerSnapshot: Codable {
-    var version: Int = 1
+    var version: Int = 2
     var inventory: [GearItem] = []
     var customTemplates: [GearKitTemplate] = []
     var lists: [GearPackingList] = []
+    var catalogOverrides: [GearCatalogEntry] = []
+    var customCatalogEntries: [GearCatalogEntry] = []
+    var deletedBuiltInCatalogIDs: [UUID] = []
+
+    init(
+        version: Int = 2,
+        inventory: [GearItem] = [],
+        customTemplates: [GearKitTemplate] = [],
+        lists: [GearPackingList] = [],
+        catalogOverrides: [GearCatalogEntry] = [],
+        customCatalogEntries: [GearCatalogEntry] = [],
+        deletedBuiltInCatalogIDs: [UUID] = []
+    ) {
+        self.version = version
+        self.inventory = inventory
+        self.customTemplates = customTemplates
+        self.lists = lists
+        self.catalogOverrides = catalogOverrides
+        self.customCatalogEntries = customCatalogEntries
+        self.deletedBuiltInCatalogIDs = deletedBuiltInCatalogIDs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        inventory = try c.decodeIfPresent([GearItem].self, forKey: .inventory) ?? []
+        customTemplates = try c.decodeIfPresent([GearKitTemplate].self, forKey: .customTemplates) ?? []
+        lists = try c.decodeIfPresent([GearPackingList].self, forKey: .lists) ?? []
+        catalogOverrides = try c.decodeIfPresent([GearCatalogEntry].self, forKey: .catalogOverrides) ?? []
+        customCatalogEntries = try c.decodeIfPresent([GearCatalogEntry].self, forKey: .customCatalogEntries) ?? []
+        deletedBuiltInCatalogIDs = try c.decodeIfPresent([UUID].self, forKey: .deletedBuiltInCatalogIDs) ?? []
+    }
 }
 
 struct GearImportSummary: Equatable {
     let addedInventory: Int
     let addedTemplates: Int
     let addedLists: Int
+    let addedCatalogEntries: Int
+
+    init(
+        addedInventory: Int,
+        addedTemplates: Int,
+        addedLists: Int,
+        addedCatalogEntries: Int = 0
+    ) {
+        self.addedInventory = addedInventory
+        self.addedTemplates = addedTemplates
+        self.addedLists = addedLists
+        self.addedCatalogEntries = addedCatalogEntries
+    }
 }
 
 @MainActor
@@ -280,6 +1054,9 @@ final class GearPlannerStore: ObservableObject {
     @Published private(set) var inventory: [GearItem] = []
     @Published private(set) var customTemplates: [GearKitTemplate] = []
     @Published private(set) var lists: [GearPackingList] = []
+    @Published private(set) var catalogOverrides: [UUID: GearCatalogEntry] = [:]
+    @Published private(set) var customCatalogEntries: [GearCatalogEntry] = []
+    @Published private(set) var deletedBuiltInCatalogIDs: Set<UUID> = []
 
     private let storageURL: URL
 
@@ -299,6 +1076,120 @@ final class GearPlannerStore: ObservableObject {
         GearKitTemplate.builtInTemplates + customTemplates
     }
 
+    var catalogEntries: [GearCatalogEntry] {
+        let builtIn = SonyGearDatabase.allEntries.compactMap { base -> GearCatalogEntry? in
+            if deletedBuiltInCatalogIDs.contains(base.id) {
+                return nil
+            }
+            return catalogOverrides[base.id] ?? base
+        }
+        return builtIn + customCatalogEntries
+    }
+
+    // MARK: - Editable Gear Database
+
+    func builtInCatalogEntry(id: UUID) -> GearCatalogEntry? {
+        SonyGearDatabase.byID[id]
+    }
+
+    func isBuiltInCatalogEntry(_ id: UUID) -> Bool {
+        SonyGearDatabase.byID[id] != nil
+    }
+
+    func isModifiedBuiltInCatalogEntry(_ id: UUID) -> Bool {
+        catalogOverrides[id] != nil
+    }
+
+    func upsertCatalogEntry(_ entry: GearCatalogEntry) {
+        let trimmedName = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return }
+
+        var normalized = entry
+        normalized.name = trimmedName
+        normalized.brand = entry.brand.trimmingCharacters(in: .whitespacesAndNewlines)
+        normalized.modelCode = entry.modelCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        normalized.series = entry.series.trimmingCharacters(in: .whitespacesAndNewlines)
+        normalized.notes = entry.notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        normalized.defaultQuantity = max(1, entry.defaultQuantity)
+        normalized.weightGrams = entry.weightGrams.flatMap { $0 > 0 ? $0 : nil }
+
+        if let base = SonyGearDatabase.byID[normalized.id] {
+            normalized.isBuiltIn = true
+            deletedBuiltInCatalogIDs.remove(normalized.id)
+            if normalized == base {
+                catalogOverrides.removeValue(forKey: normalized.id)
+            } else {
+                catalogOverrides[normalized.id] = normalized
+            }
+        } else {
+            normalized.isBuiltIn = false
+            if let index = customCatalogEntries.firstIndex(where: { $0.id == normalized.id }) {
+                customCatalogEntries[index] = normalized
+            } else {
+                customCatalogEntries.insert(normalized, at: 0)
+            }
+        }
+        persist()
+    }
+
+    func resetBuiltInCatalogEntry(id: UUID) {
+        guard isBuiltInCatalogEntry(id) else { return }
+        catalogOverrides.removeValue(forKey: id)
+        deletedBuiltInCatalogIDs.remove(id)
+        persist()
+    }
+
+    func deleteCatalogEntry(id: UUID) {
+        if isBuiltInCatalogEntry(id) {
+            catalogOverrides.removeValue(forKey: id)
+            deletedBuiltInCatalogIDs.insert(id)
+        } else {
+            customCatalogEntries.removeAll { $0.id == id }
+        }
+        persist()
+    }
+
+    func restoreAllBuiltInCatalogEntries() {
+        guard !deletedBuiltInCatalogIDs.isEmpty else { return }
+        deletedBuiltInCatalogIDs.removeAll()
+        persist()
+    }
+
+    func inventoryContains(catalogID: UUID) -> Bool {
+        inventory.contains { $0.catalogID == catalogID }
+    }
+
+    @discardableResult
+    func addCatalogEntryToInventory(_ entry: GearCatalogEntry,
+                                    quantity: Int? = nil,
+                                    isEssential: Bool = false) -> GearItem {
+        let item = GearItem(
+            name: entry.name,
+            category: entry.category,
+            defaultQuantity: quantity ?? entry.defaultQuantity,
+            weightGrams: entry.weightGrams,
+            notes: entry.notes,
+            isEssential: isEssential,
+            brand: entry.brand,
+            catalogID: entry.id,
+            specs: entry.specs
+        )
+        upsertInventoryItem(item)
+        return item
+    }
+
+    func addCatalogEntry(_ entry: GearCatalogEntry,
+                         to listID: UUID,
+                         quantity: Int? = nil,
+                         isEssential: Bool = false) {
+        let checklistEntry = GearChecklistEntry(
+            from: entry,
+            quantity: quantity,
+            isEssential: isEssential
+        )
+        addEntry(checklistEntry, to: listID)
+    }
+
     // MARK: - Gear Locker Inventory
 
     func upsertInventoryItem(_ item: GearItem) {
@@ -306,7 +1197,10 @@ final class GearPlannerStore: ObservableObject {
         guard !trimmed.isEmpty else { return }
         var normalized = item
         normalized.name = trimmed
+        normalized.brand = item.brand.trimmingCharacters(in: .whitespacesAndNewlines)
         normalized.notes = item.notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        normalized.defaultQuantity = max(1, item.defaultQuantity)
+        normalized.weightGrams = item.weightGrams.flatMap { $0 > 0 ? $0 : nil }
         if let index = inventory.firstIndex(where: { $0.id == normalized.id }) {
             inventory[index] = normalized
         } else {
@@ -345,7 +1239,9 @@ final class GearPlannerStore: ObservableObject {
                     weightGrams: $0.weightGrams,
                     notes: $0.notes,
                     isEssential: $0.isEssential,
-                    isPacked: false
+                    isPacked: false,
+                    brand: $0.brand,
+                    specs: $0.specs
                 )
             }
         } else if includeAllInventory {
@@ -405,7 +1301,9 @@ final class GearPlannerStore: ObservableObject {
                 weightGrams: $0.weightGrams,
                 notes: $0.notes,
                 isEssential: $0.isEssential,
-                isPacked: false
+                isPacked: false,
+                brand: $0.brand,
+                specs: $0.specs
             )
         }
         let copy = GearPackingList(
@@ -446,6 +1344,8 @@ final class GearPlannerStore: ObservableObject {
         var normalized = entry
         normalized.quantity = max(1, entry.quantity)
         normalized.name = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        normalized.brand = entry.brand.trimmingCharacters(in: .whitespacesAndNewlines)
+        normalized.weightGrams = entry.weightGrams.flatMap { $0 > 0 ? $0 : nil }
         guard !normalized.name.isEmpty else { return }
         lists[listIndex].entries[entryIndex] = normalized
         lists[listIndex].updatedAt = Date()
@@ -458,7 +1358,9 @@ final class GearPlannerStore: ObservableObject {
         guard !trimmed.isEmpty else { return }
         var normalized = entry
         normalized.name = trimmed
+        normalized.brand = entry.brand.trimmingCharacters(in: .whitespacesAndNewlines)
         normalized.quantity = max(1, entry.quantity)
+        normalized.weightGrams = entry.weightGrams.flatMap { $0 > 0 ? $0 : nil }
         lists[listIndex].entries.append(normalized)
         lists[listIndex].updatedAt = Date()
         persist()
@@ -501,7 +1403,9 @@ final class GearPlannerStore: ObservableObject {
                 weightGrams: $0.weightGrams,
                 notes: $0.notes,
                 isEssential: $0.isEssential,
-                isPacked: false
+                isPacked: false,
+                brand: $0.brand,
+                specs: $0.specs
             )
         }
         let template = GearKitTemplate(
@@ -529,12 +1433,7 @@ final class GearPlannerStore: ObservableObject {
     // MARK: - Portable Export / Import
 
     func exportJSONFile() throws -> URL {
-        let snapshot = GearPlannerSnapshot(
-            version: 1,
-            inventory: inventory,
-            customTemplates: customTemplates,
-            lists: lists
-        )
+        let snapshot = currentSnapshot()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
@@ -574,15 +1473,47 @@ final class GearPlannerStore: ObservableObject {
         }
         lists.sort { $0.updatedAt > $1.updatedAt }
 
+        let existingCustomCatalogIDs = Set(customCatalogEntries.map(\.id))
+        var addedCatalogEntries = 0
+        for entry in snapshot.customCatalogEntries
+        where !isBuiltInCatalogEntry(entry.id) && !existingCustomCatalogIDs.contains(entry.id) {
+            var normalized = entry
+            normalized.isBuiltIn = false
+            customCatalogEntries.append(normalized)
+            addedCatalogEntries += 1
+        }
+        for overrideEntry in snapshot.catalogOverrides
+        where isBuiltInCatalogEntry(overrideEntry.id)
+            && catalogOverrides[overrideEntry.id] == nil
+            && !deletedBuiltInCatalogIDs.contains(overrideEntry.id) {
+            var normalized = overrideEntry
+            normalized.isBuiltIn = true
+            catalogOverrides[overrideEntry.id] = normalized
+            addedCatalogEntries += 1
+        }
+
         persist()
         return GearImportSummary(
             addedInventory: addedInventory,
             addedTemplates: addedTemplates,
-            addedLists: addedLists
+            addedLists: addedLists,
+            addedCatalogEntries: addedCatalogEntries
         )
     }
 
     // MARK: - Persistence
+
+    private func currentSnapshot() -> GearPlannerSnapshot {
+        GearPlannerSnapshot(
+            version: 2,
+            inventory: inventory,
+            customTemplates: customTemplates,
+            lists: lists,
+            catalogOverrides: Array(catalogOverrides.values).sorted { $0.id.uuidString < $1.id.uuidString },
+            customCatalogEntries: customCatalogEntries,
+            deletedBuiltInCatalogIDs: Array(deletedBuiltInCatalogIDs).sorted { $0.uuidString < $1.uuidString }
+        )
+    }
 
     private func sortInventory() {
         inventory.sort {
@@ -600,29 +1531,35 @@ final class GearPlannerStore: ObservableObject {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         if let decoded = try? decoder.decode(GearPlannerSnapshot.self, from: data) {
-            inventory = decoded.inventory
-            customTemplates = decoded.customTemplates.filter { !$0.isBuiltIn }
-            lists = decoded.lists
+            applyLoadedSnapshot(decoded)
             return
         }
         // Fallback default date decoding if saved with default date strategy
         if let decoded = try? JSONDecoder().decode(GearPlannerSnapshot.self, from: data) {
-            inventory = decoded.inventory
-            customTemplates = decoded.customTemplates.filter { !$0.isBuiltIn }
-            lists = decoded.lists
+            applyLoadedSnapshot(decoded)
         }
+    }
+
+    private func applyLoadedSnapshot(_ decoded: GearPlannerSnapshot) {
+        inventory = decoded.inventory
+        customTemplates = decoded.customTemplates.filter { !$0.isBuiltIn }
+        lists = decoded.lists
+        var overrides: [UUID: GearCatalogEntry] = [:]
+        for entry in decoded.catalogOverrides where isBuiltInCatalogEntry(entry.id) {
+            var normalized = entry
+            normalized.isBuiltIn = true
+            overrides[entry.id] = normalized
+        }
+        catalogOverrides = overrides
+        customCatalogEntries = decoded.customCatalogEntries.filter { !isBuiltInCatalogEntry($0.id) }
+        deletedBuiltInCatalogIDs = Set(decoded.deletedBuiltInCatalogIDs.filter { isBuiltInCatalogEntry($0) })
     }
 
     private func persist() {
         do {
             let directory = storageURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let snapshot = GearPlannerSnapshot(
-                version: 1,
-                inventory: inventory,
-                customTemplates: customTemplates,
-                lists: lists
-            )
+            let snapshot = currentSnapshot()
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             let data = try encoder.encode(snapshot)

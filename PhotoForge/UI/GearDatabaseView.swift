@@ -1,0 +1,741 @@
+import SwiftUI
+
+private struct SelectedCatalogID: Identifiable {
+    let id: UUID
+}
+
+private enum DatabaseSeriesFilter: String, Identifiable {
+    case all = "All"
+
+    // Camera sub-filters
+    case fullFrame = "Full-Frame"
+    case apsc = "APS-C"
+    case cinemaVlog = "Cinema / Vlog"
+
+    // Lens sub-filters
+    case gMaster = "G Master"
+    case gSeries = "G"
+    case feStandard = "FE"
+    case zeiss = "ZEISS"
+    case apscMount = "APS-C E"
+
+    // Memory card sub-filters
+    case cfexpressA = "CFexpress A"
+    case sdUHSII = "SD UHS-II"
+
+    var id: String { rawValue }
+
+    static func options(for category: GearCategory?) -> [DatabaseSeriesFilter] {
+        switch category {
+        case .cameraBody:
+            return [.all, .fullFrame, .apsc, .cinemaVlog]
+        case .lens:
+            return [.all, .gMaster, .gSeries, .feStandard, .zeiss, .apscMount]
+        case .memoryCards:
+            return [.all, .cfexpressA, .sdUHSII]
+        default:
+            return []
+        }
+    }
+
+    func matches(_ entry: GearCatalogEntry) -> Bool {
+        switch self {
+        case .all:
+            return true
+        case .fullFrame:
+            return entry.series == "Full-Frame"
+        case .apsc:
+            return entry.series == "APS-C"
+        case .cinemaVlog:
+            return entry.series == "Cinema / Vlog"
+        case .gMaster:
+            return entry.series == "G Master"
+        case .gSeries:
+            return entry.series == "G" || entry.series == "APS-C G"
+        case .feStandard:
+            return entry.series == "FE"
+        case .zeiss:
+            return entry.series == "ZEISS" || entry.series == "APS-C ZEISS"
+        case .apscMount:
+            return entry.series.hasPrefix("APS-C")
+        case .cfexpressA:
+            return entry.series == "CFexpress A"
+        case .sdUHSII:
+            return entry.series == "SD UHS-II"
+        }
+    }
+}
+
+struct GearDatabaseSectionView: View {
+    @EnvironmentObject private var gearPlanner: GearPlannerStore
+
+    @State private var searchText = ""
+    @State private var selectedCategory: GearCategory? = nil
+    @State private var seriesFilter: DatabaseSeriesFilter = .all
+    @State private var selectedDetail: SelectedCatalogID?
+    @State private var showAddEntry = false
+    @State private var addedBanner: String?
+
+    private var availableCategories: [GearCategory] {
+        let present = Set(gearPlanner.catalogEntries.map(\.category))
+        return GearCategory.allCases.filter { present.contains($0) }
+    }
+
+    private var seriesOptions: [DatabaseSeriesFilter] {
+        DatabaseSeriesFilter.options(for: selectedCategory)
+    }
+
+    private var filteredEntries: [GearCatalogEntry] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return gearPlanner.catalogEntries.filter { entry in
+            if let selectedCategory, entry.category != selectedCategory {
+                return false
+            }
+            if !seriesOptions.isEmpty && !seriesFilter.matches(entry) {
+                return false
+            }
+            guard !query.isEmpty else { return true }
+            let tokens = query.split(separator: " ").map(String.init)
+            return tokens.allSatisfy { entry.searchableText.localizedCaseInsensitiveContains($0) }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            searchBarRow
+            categoryFilterRow
+
+            if !seriesOptions.isEmpty {
+                seriesFilterRow
+            }
+
+            if !gearPlanner.deletedBuiltInCatalogIDs.isEmpty {
+                Button {
+                    gearPlanner.restoreAllBuiltInCatalogEntries()
+                } label: {
+                    Card(padding: 10) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.uturn.backward.circle")
+                                .foregroundStyle(Theme.accent)
+                            Text("Restore \(gearPlanner.deletedBuiltInCatalogIDs.count) hidden built-in item(s)")
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .foregroundStyle(Theme.accent)
+                            Spacer()
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+
+            if let addedBanner {
+                Pill(text: addedBanner, tone: Theme.success)
+            }
+
+            if filteredEntries.isEmpty {
+                Card {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("No matching gear in database")
+                            .font(.system(size: 15, weight: .semibold, design: .rounded))
+                            .foregroundStyle(Theme.textPrimary)
+                        Text("Try another search term, switch category filters, or tap + Add to create custom gear specs.")
+                            .font(.system(size: 12, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
+            } else {
+                Text("\(filteredEntries.count) item\(filteredEntries.count == 1 ? "" : "s") · Tap any item to inspect or edit specs")
+                    .font(.system(size: 11, design: .rounded))
+                    .foregroundStyle(Theme.textSecondary)
+
+                ForEach(GearCategory.allCases) { category in
+                    let group = filteredEntries.filter { $0.category == category }
+                    if !group.isEmpty {
+                        categoryGroupSection(category: category, entries: group)
+                    }
+                }
+            }
+        }
+        .sheet(item: $selectedDetail) { selection in
+            GearCatalogEntryDetailSheet(entryID: selection.id)
+        }
+        .sheet(isPresented: $showAddEntry) {
+            GearCatalogEntryEditorSheet(entry: nil)
+        }
+    }
+
+    private var searchBarRow: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(Theme.textSecondary)
+                TextField("Search α7R VI, 70-200, 66.8 MP, NP-FZ100…", text: $searchText)
+                    .font(.system(size: 13, design: .rounded))
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(10)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+            Button {
+                showAddEntry = true
+            } label: {
+                Label("Add", systemImage: "plus")
+            }
+            .buttonStyle(SecondaryButtonStyle())
+        }
+    }
+
+    private var categoryFilterRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                filterPill(title: "All (\(gearPlanner.catalogEntries.count))", isSelected: selectedCategory == nil) {
+                    selectedCategory = nil
+                    seriesFilter = .all
+                }
+
+                ForEach(availableCategories) { category in
+                    let count = gearPlanner.catalogEntries.filter { $0.category == category }.count
+                    filterPill(title: "\(category.shortTitle) (\(count))", isSelected: selectedCategory == category) {
+                        selectedCategory = category
+                        seriesFilter = .all
+                    }
+                }
+            }
+        }
+    }
+
+    private var seriesFilterRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(seriesOptions) { option in
+                    filterPill(title: option.rawValue, isSelected: seriesFilter == option) {
+                        seriesFilter = option
+                    }
+                }
+            }
+        }
+    }
+
+    private func filterPill(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(
+                    Capsule().fill(isSelected ? Theme.accentSoft : Theme.surface)
+                )
+                .foregroundStyle(isSelected ? Theme.accent : Theme.textSecondary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func categoryGroupSection(category: GearCategory, entries: [GearCatalogEntry]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: category.symbol)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.accent)
+                SectionLabel(text: category.title)
+                Spacer()
+                Text("\(entries.count)")
+                    .font(.system(size: 11, design: .rounded).monospacedDigit())
+                    .foregroundStyle(Theme.textSecondary)
+            }
+
+            Card(padding: 8) {
+                VStack(spacing: 0) {
+                    ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                        databaseRow(entry)
+                        if index < entries.count - 1 {
+                            Divider().background(Theme.divider)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func databaseRow(_ entry: GearCatalogEntry) -> some View {
+        let isEdited = gearPlanner.isModifiedBuiltInCatalogEntry(entry.id)
+        let inLocker = gearPlanner.inventoryContains(catalogID: entry.id)
+        let specSummary = entry.specs.inlineSummary(for: entry.category)
+
+        return HStack(spacing: 10) {
+            Button {
+                selectedDetail = SelectedCatalogID(id: entry.id)
+            } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(entry.name)
+                            .font(.system(size: 14, weight: .semibold, design: .rounded))
+                            .foregroundStyle(Theme.textPrimary)
+                            .multilineTextAlignment(.leading)
+
+                        if !entry.modelCode.isEmpty {
+                            Text(entry.modelCode)
+                                .font(.system(size: 10, weight: .semibold, design: .rounded))
+                                .foregroundStyle(Theme.textSecondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Theme.surfaceRaised, in: Capsule())
+                        }
+
+                        if isEdited {
+                            Text("Edited")
+                                .font(.system(size: 10, weight: .semibold, design: .rounded))
+                                .foregroundStyle(Theme.accent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Theme.accentSoft, in: Capsule())
+                        }
+
+                        if inLocker {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(Theme.success)
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        if !specSummary.isEmpty {
+                            Text(specSummary)
+                                .lineLimit(1)
+                        }
+                        if let weight = entry.weightGrams {
+                            Text("· \(GearPackingList.formattedWeight(weight))")
+                        }
+                    }
+                    .font(.system(size: 11, design: .rounded))
+                    .foregroundStyle(Theme.textSecondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                _ = gearPlanner.addCatalogEntryToInventory(entry)
+                addedBanner = "Added \(entry.name) to Gear Locker"
+            } label: {
+                Label(inLocker ? "+1" : "Locker", systemImage: "plus")
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(Theme.surfaceRaised))
+                    .foregroundStyle(Theme.accent)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(10)
+    }
+}
+
+// MARK: - Detail Sheet
+
+struct GearCatalogEntryDetailSheet: View {
+    let entryID: UUID
+
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var gearPlanner: GearPlannerStore
+
+    @State private var showEditor = false
+    @State private var statusBanner: String?
+
+    private var entry: GearCatalogEntry? {
+        gearPlanner.catalogEntries.first { $0.id == entryID }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let entry {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            headerCard(entry)
+
+                            let rows = entry.specs.detailedRows(for: entry.category)
+                            if !rows.isEmpty {
+                                Card(padding: 14) {
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        SectionLabel(text: "Specifications")
+                                        GearSpecRowsView(category: entry.category, specs: entry.specs)
+                                    }
+                                }
+                            }
+
+                            if !entry.notes.isEmpty {
+                                Card(padding: 14) {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        SectionLabel(text: "Notes")
+                                        Text(entry.notes)
+                                            .font(.system(size: 13, design: .rounded))
+                                            .foregroundStyle(Theme.textPrimary)
+                                    }
+                                }
+                            }
+
+                            if let statusBanner {
+                                Pill(text: statusBanner, tone: Theme.success)
+                            }
+
+                            actionsSection(entry)
+                        }
+                        .padding(16)
+                        .padding(.bottom, 30)
+                    }
+                    .background { AppAppearanceBackground(appearance: .shared) }
+                    .navigationTitle(entry.modelCode.isEmpty ? entry.name : entry.modelCode)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .sheet(isPresented: $showEditor) {
+                        GearCatalogEntryEditorSheet(entry: entry)
+                    }
+                } else {
+                    ContentUnavailableView("Entry removed", systemImage: "tray")
+                }
+            }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+                if entry != nil {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Edit") { showEditor = true }
+                    }
+                }
+            }
+        }
+    }
+
+    private func headerCard(_ entry: GearCatalogEntry) -> some View {
+        let inLocker = gearPlanner.inventoryContains(catalogID: entry.id)
+        let isModified = gearPlanner.isModifiedBuiltInCatalogEntry(entry.id)
+
+        return Card {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if !entry.brand.isEmpty {
+                            Text(entry.brand.uppercased())
+                                .font(.system(size: 11, weight: .bold, design: .rounded))
+                                .foregroundStyle(Theme.accent)
+                        }
+                        Text(entry.name)
+                            .font(.system(size: 20, weight: .bold, design: .rounded))
+                            .foregroundStyle(Theme.textPrimary)
+                    }
+                    Spacer()
+                    Image(systemName: entry.category.symbol)
+                        .font(.system(size: 22))
+                        .foregroundStyle(Theme.accent)
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        Pill(text: entry.category.title, tone: Theme.accent)
+                        if !entry.series.isEmpty {
+                            Pill(text: entry.series)
+                        }
+                        if let weight = entry.weightGrams {
+                            Pill(text: GearPackingList.formattedWeight(weight))
+                        }
+                        if isModified {
+                            Pill(text: "Edited", tone: Theme.accent)
+                        }
+                        if inLocker {
+                            Pill(text: "In Locker", tone: Theme.success)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func actionsSection(_ entry: GearCatalogEntry) -> some View {
+        let inLocker = gearPlanner.inventoryContains(catalogID: entry.id)
+        let isModified = gearPlanner.isModifiedBuiltInCatalogEntry(entry.id)
+
+        return VStack(spacing: 10) {
+            Button {
+                _ = gearPlanner.addCatalogEntryToInventory(entry)
+                statusBanner = "Added \(entry.name) to Gear Locker"
+            } label: {
+                Label(
+                    inLocker ? "In Locker — Add Another Copy" : "Add to Gear Locker",
+                    systemImage: "plus.circle.fill"
+                )
+            }
+            .buttonStyle(PrimaryButtonStyle())
+
+            if !gearPlanner.lists.isEmpty {
+                Menu {
+                    ForEach(gearPlanner.lists) { list in
+                        Button {
+                            gearPlanner.addCatalogEntry(entry, to: list.id)
+                            statusBanner = "Added to \(list.title)"
+                        } label: {
+                            Label(list.title, systemImage: "checklist")
+                        }
+                    }
+                } label: {
+                    HStack {
+                        Label("Add to Packing List…", systemImage: "checklist")
+                        Spacer()
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 11))
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(SecondaryButtonStyle())
+            }
+
+            Button {
+                showEditor = true
+            } label: {
+                Label("Edit Specs & Details", systemImage: "slider.horizontal.3")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(SecondaryButtonStyle())
+
+            if isModified {
+                Button(role: .destructive) {
+                    gearPlanner.resetBuiltInCatalogEntry(id: entry.id)
+                    statusBanner = "Restored default Sony specs"
+                } label: {
+                    Text("Reset to Built-In Defaults")
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Theme.danger)
+                        .padding(.top, 4)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Database Entry Editor Sheet
+
+struct GearCatalogEntryEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var gearPlanner: GearPlannerStore
+
+    let entry: GearCatalogEntry?
+
+    @State private var brand: String
+    @State private var name: String
+    @State private var modelCode: String
+    @State private var series: String
+    @State private var category: GearCategory
+    @State private var defaultQuantity: Int
+    @State private var weightText: String
+    @State private var notes: String
+    @State private var specs: GearSpecs
+
+    init(entry: GearCatalogEntry?) {
+        self.entry = entry
+        _brand = State(initialValue: entry?.brand ?? "")
+        _name = State(initialValue: entry?.name ?? "")
+        _modelCode = State(initialValue: entry?.modelCode ?? "")
+        _series = State(initialValue: entry?.series ?? "")
+        _category = State(initialValue: entry?.category ?? .cameraBody)
+        _defaultQuantity = State(initialValue: entry?.defaultQuantity ?? 1)
+        _weightText = State(initialValue: entry?.weightGrams.map(String.init) ?? "")
+        _notes = State(initialValue: entry?.notes ?? "")
+        _specs = State(initialValue: entry?.specs ?? GearSpecs())
+    }
+
+    private var isBuiltIn: Bool {
+        guard let entry else { return false }
+        return gearPlanner.isBuiltInCatalogEntry(entry.id)
+    }
+
+    private var isModifiedBuiltIn: Bool {
+        guard let entry else { return false }
+        return gearPlanner.isModifiedBuiltInCatalogEntry(entry.id)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Gear Identity") {
+                    TextField("Brand (e.g. Sony, Sigma, Anker)", text: $brand)
+                    TextField("Model name", text: $name)
+                    TextField("Model code (optional, e.g. ILCE-7RM6)", text: $modelCode)
+                    TextField("Series / line (optional, e.g. G Master)", text: $series)
+                    Picker("Category", selection: $category) {
+                        ForEach(GearCategory.allCases) { cat in
+                            Label(cat.title, systemImage: cat.symbol).tag(cat)
+                        }
+                    }
+                    Stepper("Default quantity: \(defaultQuantity)", value: $defaultQuantity, in: 1...20)
+                    TextField("Weight in grams (optional)", text: $weightText)
+                        .keyboardType(.numberPad)
+                }
+
+                GearSpecsEditorSection(category: category, specs: $specs)
+
+                Section("Notes") {
+                    TextField("Notes (optional)", text: $notes, axis: .vertical)
+                        .lineLimit(2...5)
+                }
+
+                if let entry {
+                    Section {
+                        if isModifiedBuiltIn {
+                            Button("Reset to Built-In Defaults") {
+                                gearPlanner.resetBuiltInCatalogEntry(id: entry.id)
+                                dismiss()
+                            }
+                        }
+                        Button(isBuiltIn ? "Hide from Database" : "Delete from Database", role: .destructive) {
+                            gearPlanner.deleteCatalogEntry(id: entry.id)
+                            dismiss()
+                        }
+                    }
+                }
+            }
+            .navigationTitle(entry == nil ? "Add to Database" : "Edit Database Item")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        let weight = Int(weightText.trimmingCharacters(in: .whitespacesAndNewlines))
+                        let updated = GearCatalogEntry(
+                            id: entry?.id ?? UUID(),
+                            brand: brand,
+                            name: name,
+                            modelCode: modelCode,
+                            series: series,
+                            category: category,
+                            defaultQuantity: defaultQuantity,
+                            weightGrams: weight,
+                            notes: notes,
+                            specs: specs,
+                            isBuiltIn: isBuiltIn
+                        )
+                        gearPlanner.upsertCatalogEntry(updated)
+                        dismiss()
+                    }
+                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Database Picker Sheet (Fill into Locker / Checklist Item)
+
+struct GearDatabasePickerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var gearPlanner: GearPlannerStore
+
+    let onSelect: (GearCatalogEntry) -> Void
+
+    @State private var searchText = ""
+    @State private var selectedCategory: GearCategory?
+
+    init(initialCategory: GearCategory? = nil, onSelect: @escaping (GearCatalogEntry) -> Void) {
+        self.onSelect = onSelect
+        _selectedCategory = State(initialValue: initialCategory)
+    }
+
+    private var availableCategories: [GearCategory] {
+        let present = Set(gearPlanner.catalogEntries.map(\.category))
+        return GearCategory.allCases.filter { present.contains($0) }
+    }
+
+    private var filtered: [GearCatalogEntry] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return gearPlanner.catalogEntries.filter { entry in
+            if let selectedCategory, entry.category != selectedCategory {
+                return false
+            }
+            guard !query.isEmpty else { return true }
+            let tokens = query.split(separator: " ").map(String.init)
+            return tokens.allSatisfy { entry.searchableText.localizedCaseInsensitiveContains($0) }
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            pickerFilterChip(title: "All", selected: selectedCategory == nil) {
+                                selectedCategory = nil
+                            }
+                            ForEach(availableCategories) { category in
+                                pickerFilterChip(title: category.shortTitle, selected: selectedCategory == category) {
+                                    selectedCategory = category
+                                }
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
+                ForEach(filtered) { entry in
+                    Button {
+                        onSelect(entry)
+                        dismiss()
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text(entry.name)
+                                    .font(.system(size: 14, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(Theme.textPrimary)
+                                if !entry.modelCode.isEmpty {
+                                    Text(entry.modelCode)
+                                        .font(.system(size: 11, design: .rounded))
+                                        .foregroundStyle(Theme.textSecondary)
+                                }
+                            }
+                            let summary = entry.specs.inlineSummary(for: entry.category)
+                            HStack(spacing: 6) {
+                                Text(entry.category.shortTitle)
+                                if !summary.isEmpty {
+                                    Text("· \(summary)")
+                                        .lineLimit(1)
+                                }
+                                if let weight = entry.weightGrams {
+                                    Text("· \(GearPackingList.formattedWeight(weight))")
+                                }
+                            }
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+            .searchable(text: $searchText, prompt: "Search Sony cameras, lenses, cards, batteries…")
+            .navigationTitle("Fill from Database")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func pickerFilterChip(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .font(.system(size: 12, weight: .semibold, design: .rounded))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Capsule().fill(selected ? Theme.accentSoft : Theme.surfaceRaised))
+            .foregroundStyle(selected ? Theme.accent : Theme.textSecondary)
+            .buttonStyle(.plain)
+    }
+}
