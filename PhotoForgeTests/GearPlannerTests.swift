@@ -206,11 +206,15 @@ final class GearPlannerTests: XCTestCase {
             XCTAssertTrue(modelCodes.contains(code), "Missing Sony memory card \(code)")
         }
 
+        let builtInEntries = BuiltInGearDatabase.allEntries
+        XCTAssertEqual(BuiltInGearDatabase.byID.count, builtInEntries.count)
+        XCTAssertGreaterThan(builtInEntries.count, entries.count)
+
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
         let store = GearPlannerStore(storageURL: tempDir.appendingPathComponent("gear-planner.json"))
-        XCTAssertEqual(store.catalogEntries.count, entries.count)
+        XCTAssertEqual(store.catalogEntries.count, builtInEntries.count)
     }
 
     @MainActor
@@ -348,6 +352,436 @@ final class GearPlannerTests: XCTestCase {
         XCTAssertEqual(store.lists.count, 1)
         XCTAssertEqual(store.lists.first?.entries.count, 1)
         XCTAssertTrue(store.lists.first?.entries.first?.specs.isEmpty == true)
-        XCTAssertEqual(store.catalogEntries.count, SonyGearDatabase.allEntries.count)
+        XCTAssertEqual(store.catalogEntries.count, BuiltInGearDatabase.allEntries.count)
+    }
+
+    @MainActor
+    func testThirdPartyReadersLensesAndIPadsDatabase() throws {
+        let entries = BuiltInGearDatabase.allEntries
+        XCTAssertEqual(entries.count, SonyGearDatabase.allEntries.count + ThirdPartyGearDatabase.allEntries.count)
+        XCTAssertEqual(entries.count, 346)
+        XCTAssertEqual(BuiltInGearDatabase.byID.count, entries.count)
+        XCTAssertEqual(Set(entries.map(\.id)).count, entries.count)
+
+        let modelCodes = entries.map(\.modelCode).filter { !$0.isEmpty }
+        XCTAssertEqual(Set(modelCodes).count, modelCodes.count)
+        let byModelCode = Dictionary(uniqueKeysWithValues: entries.compactMap { entry -> (String, GearCatalogEntry)? in
+            guard !entry.modelCode.isEmpty else { return nil }
+            return (entry.modelCode, entry)
+        })
+
+        // 1. PGYTECH CreateMate card readers
+        let readers = ThirdPartyGearDatabase.pgytechReaders
+        XCTAssertEqual(readers.count, 4)
+        for reader in readers {
+            XCTAssertEqual(reader.category, .storage)
+            XCTAssertEqual(reader.brand, "PGYTECH")
+            XCTAssertFalse(reader.specs.cardType.isEmpty)
+            XCTAssertFalse(reader.specs.interfaceType.isEmpty)
+        }
+        for code in ["P-GM-163", "P-GM-393", "P-GM-164", "P-GM-167"] {
+            XCTAssertEqual(byModelCode[code]?.category, .storage, "Missing PGYTECH CreateMate \(code)")
+        }
+
+        // 2. Tamron Sony E-mount lenses
+        let tamronLenses = ThirdPartyGearDatabase.tamronEMountLenses
+        XCTAssertEqual(tamronLenses.count, 26)
+        for lens in tamronLenses {
+            XCTAssertEqual(lens.category, .lens)
+            XCTAssertEqual(lens.brand, "Tamron")
+            XCTAssertEqual(lens.specs.mountSystem, "Sony E")
+        }
+        for code in ["A058", "A063", "A064", "A065", "A075", "A078", "A084", "B070", "B091"] {
+            XCTAssertEqual(byModelCode[code]?.brand, "Tamron", "Missing Tamron E-mount lens \(code)")
+        }
+
+        // 3. Sigma Sony E-mount lenses
+        let sigmaLenses = ThirdPartyGearDatabase.sigmaEMountLenses
+        XCTAssertEqual(sigmaLenses.count, 51)
+        for lens in sigmaLenses {
+            XCTAssertEqual(lens.category, .lens)
+            XCTAssertEqual(lens.brand, "Sigma")
+            XCTAssertEqual(lens.specs.mountSystem, "Sony E")
+        }
+        for code in ["SIG-2470A2", "SIG-35F14A2", "SIG-85F12A", "SIG-135F14A", "SIG-200F2S", "SIG-300600S", "SIG-1740DCA", "SIG-1850DC", "SIG-50120DC"] {
+            XCTAssertEqual(byModelCode[code]?.brand, "Sigma", "Missing Sigma E-mount lens \(code)")
+        }
+
+        // 4. Apple iPads (2019–2026) under .tablets
+        let ipads = ThirdPartyGearDatabase.appleIPads
+        XCTAssertEqual(ipads.count, 28)
+        for ipad in ipads {
+            XCTAssertEqual(ipad.category, .tablets)
+            XCTAssertEqual(ipad.brand, "Apple")
+            XCTAssertGreaterThanOrEqual(ipad.specs.releaseYear ?? 0, 2019)
+            XCTAssertFalse(ipad.specs.displaySize.isEmpty)
+            XCTAssertFalse(ipad.specs.chipset.isEmpty)
+            XCTAssertGreaterThan(ipad.specs.energyCapacityWh ?? 0, 0)
+        }
+        for code in ["IPAD-PRO-13-M5", "IPAD-PRO-11-M4", "IPAD-AIR-13-M4", "IPAD-AIR-3", "IPAD-11-A16", "IPAD-7", "IPAD-MINI-8", "IPAD-MINI-5"] {
+            XCTAssertEqual(byModelCode[code]?.category, .tablets, "Missing Apple iPad \(code)")
+        }
+
+        // 5. Lexar memory cards
+        let lexarCards = ThirdPartyGearDatabase.lexarMemoryCards
+        XCTAssertEqual(lexarCards.count, 82)
+        for card in lexarCards {
+            XCTAssertEqual(card.category, .memoryCards)
+            XCTAssertEqual(card.brand, "Lexar")
+            XCTAssertGreaterThan(card.specs.capacityGB ?? 0, 0)
+            XCTAssertGreaterThan(card.specs.readSpeedMBs ?? 0, 0)
+            XCTAssertGreaterThan(card.specs.writeSpeedMBs ?? 0, 0)
+            XCTAssertFalse(card.specs.cardType.isEmpty)
+            XCTAssertFalse(card.specs.speedClass.isEmpty)
+        }
+        for code in [
+            "LEX-CFEA4G-2T", "LEX-CFEA4S-1T", "LEX-CFEA2G-320",
+            "LEX-CFEB4D-1T", "LEX-CFEB4G-4T",
+            "LEX-ARMG-1T", "LEX-ARMS-512",
+            "LEX-2000X-256", "LEX-1800X-1T", "LEX-SDPRO-512", "LEX-1667X-256",
+            "LEX-SDPLS-512", "LEX-1066X-1T",
+            "LEX-MSDG-256", "LEX-MSDPLS-1T", "LEX-MSD1066-512"
+        ] {
+            XCTAssertEqual(byModelCode[code]?.category, .memoryCards, "Missing Lexar card \(code)")
+            XCTAssertEqual(byModelCode[code]?.brand, "Lexar", "Unexpected brand for \(code)")
+        }
+        XCTAssertEqual(byModelCode["LEX-CFEA4G-2T"]?.specs.capacityDisplay, "2 TB")
+        XCTAssertEqual(byModelCode["LEX-CFEB4G-4T"]?.specs.capacityDisplay, "4 TB")
+
+        let m5Pro = try XCTUnwrap(byModelCode["IPAD-PRO-13-M5"])
+        let tabletChips = m5Pro.specs.summaryChips(for: .tablets)
+        XCTAssertTrue(tabletChips.contains("13-inch Ultra Retina XDR OLED"))
+        XCTAssertTrue(tabletChips.contains("Apple M5"))
+        XCTAssertTrue(tabletChips.contains("Thunderbolt / USB 4 (40Gbps)"))
+        XCTAssertTrue(m5Pro.specs.searchableText.contains("Apple M5"))
+
+        let tabletRowLabels = m5Pro.specs.detailedRows(for: .tablets).map(\.label)
+        XCTAssertTrue(tabletRowLabels.contains("Display"))
+        XCTAssertTrue(tabletRowLabels.contains("Chip"))
+        XCTAssertTrue(tabletRowLabels.contains("Port / Interface"))
+        XCTAssertTrue(tabletRowLabels.contains("Battery Energy"))
+        XCTAssertTrue(tabletRowLabels.contains("Release Year"))
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gear-ipad-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = GearPlannerStore(storageURL: tempDir.appendingPathComponent("gear-planner.json"))
+        let ipadItem = GearItem(
+            name: m5Pro.name,
+            category: m5Pro.category,
+            defaultQuantity: m5Pro.defaultQuantity,
+            weightGrams: m5Pro.weightGrams,
+            notes: m5Pro.notes,
+            isEssential: false,
+            specs: m5Pro.specs
+        )
+        store.upsertInventoryItem(ipadItem)
+        let list = store.createList(
+            title: "Location Culling Kit",
+            includeAllInventory: true,
+            essentialsOnly: false
+        )
+        XCTAssertEqual(list.entries.count, 1)
+        XCTAssertEqual(list.totalEnergyWh, m5Pro.specs.energyCapacityWh ?? 0, accuracy: 0.01)
+
+        let cfea1TB = try XCTUnwrap(byModelCode["LEX-CFEA4G-1T"])
+        let cardItem = GearItem(
+            name: cfea1TB.name,
+            category: cfea1TB.category,
+            defaultQuantity: 2,
+            weightGrams: cfea1TB.weightGrams,
+            notes: cfea1TB.notes,
+            isEssential: true,
+            specs: cfea1TB.specs
+        )
+        store.upsertInventoryItem(cardItem)
+        let combinedList = store.createList(
+            title: "Track & Culling Kit",
+            includeAllInventory: true,
+            essentialsOnly: false
+        )
+        XCTAssertEqual(combinedList.entries.count, 2)
+        XCTAssertEqual(combinedList.totalCardCapacityGB, 2000)
+        XCTAssertEqual(combinedList.totalEnergyWh, m5Pro.specs.energyCapacityWh ?? 0, accuracy: 0.01)
+    }
+
+    @MainActor
+    func testGearSearchFilterAcrossDatabaseAndLocker() throws {
+        let allEntries = BuiltInGearDatabase.allEntries
+        func matchingCodes(_ filter: GearSearchFilter, category: GearCategory? = nil, query: String = "") -> Set<String> {
+            Set(
+                allEntries
+                    .filter { filter.matches(catalogEntry: $0, selectedCategory: category, query: query) }
+                    .map(\.modelCode)
+            )
+        }
+
+        // 1. Dynamic filter options discovery
+        let options = GearFilterAvailableOptions.from(catalogEntries: allEntries)
+        for expectedBrand in ["Sony", "Tamron", "Sigma", "Lexar", "Apple", "PGYTECH"] {
+            XCTAssertTrue(options.brands.contains(expectedBrand), "Missing brand option \(expectedBrand)")
+        }
+        XCTAssertTrue(options.mountSystems.contains("Sony E"))
+        XCTAssertTrue(options.batteryModels.contains("NP-FZ100"))
+        XCTAssertTrue(options.chipsets.contains("Apple M5"))
+
+        // 2. Brand & Lens Mount
+        var brandMountFilter = GearSearchFilter()
+        brandMountFilter.brands = ["Tamron", "Sigma"]
+        brandMountFilter.mountSystems = ["Sony E"]
+        let thirdPartyLensCount = allEntries.filter {
+            brandMountFilter.matches(catalogEntry: $0)
+        }.count
+        XCTAssertEqual(thirdPartyLensCount, 26 + 51)
+
+        // 3. Focal length overlap, reach >= 400mm, wide <= 20mm, prime vs zoom
+        var focal85Filter = GearSearchFilter()
+        focal85Filter.focalLengthMinMM = 85
+        focal85Filter.focalLengthMaxMM = 85
+        let codes85 = matchingCodes(focal85Filter, category: .lens)
+        XCTAssertTrue(codes85.contains("SEL85F14GM2"))
+        XCTAssertTrue(codes85.contains("SIG-85F12A"))
+        XCTAssertTrue(codes85.contains("SEL70200GM2"))
+        XCTAssertTrue(codes85.contains("A058"))
+        XCTAssertFalse(codes85.contains("SEL2470GM2"))
+        XCTAssertFalse(codes85.contains("SEL100400GM"))
+
+        var tele400Filter = GearSearchFilter()
+        tele400Filter.focalLengthMinMM = 400
+        let codes400 = matchingCodes(tele400Filter, category: .lens)
+        XCTAssertTrue(codes400.contains("SEL100400GM"))
+        XCTAssertTrue(codes400.contains("SEL200600G"))
+        XCTAssertTrue(codes400.contains("SIG-300600S"))
+        XCTAssertFalse(codes400.contains("SEL70200GM2"))
+
+        var wide20Filter = GearSearchFilter()
+        wide20Filter.focalLengthMaxMM = 20
+        let codes20 = matchingCodes(wide20Filter, category: .lens)
+        XCTAssertTrue(codes20.contains("SEL14F18GM"))
+        XCTAssertTrue(codes20.contains("A084"))
+        XCTAssertFalse(codes20.contains("SEL2470GM2"))
+
+        var primeFilter = GearSearchFilter()
+        primeFilter.focalLengthKind = .prime
+        let primeCodes = matchingCodes(primeFilter, category: .lens)
+        XCTAssertTrue(primeCodes.contains("SEL85F14GM2"))
+        XCTAssertFalse(primeCodes.contains("SEL2470GM2"))
+
+        var zoomFilter = GearSearchFilter()
+        zoomFilter.focalLengthKind = .zoom
+        let zoomCodes = matchingCodes(zoomFilter, category: .lens)
+        XCTAssertTrue(zoomCodes.contains("SEL2470GM2"))
+        XCTAssertFalse(zoomCodes.contains("SEL85F14GM2"))
+
+        // 4. Aperture, Filter Thread & OSS
+        var fastGlassFilter = GearSearchFilter()
+        fastGlassFilter.maxApertureFStop = 1.4
+        let fastCodes = matchingCodes(fastGlassFilter, category: .lens)
+        XCTAssertTrue(fastCodes.contains("SEL50F12GM"))
+        XCTAssertTrue(fastCodes.contains("SEL35F14GM"))
+        XCTAssertTrue(fastCodes.contains("SIG-85F12A"))
+        XCTAssertTrue(fastCodes.contains("SIG-35F14A2"))
+        XCTAssertFalse(fastCodes.contains("SEL85F18"))
+        XCTAssertFalse(fastCodes.contains("SEL2470GM2"))
+
+        var thread67Filter = GearSearchFilter()
+        thread67Filter.brands = ["Tamron"]
+        thread67Filter.filterThreadMM = 67
+        let codes67 = matchingCodes(thread67Filter, category: .lens)
+        XCTAssertTrue(codes67.contains("A063"))
+        XCTAssertTrue(codes67.contains("A075"))
+        XCTAssertFalse(codes67.contains("A058"))
+        XCTAssertFalse(codes67.contains("B091"))
+
+        var ossFilter = GearSearchFilter()
+        ossFilter.opticalStabilizationOnly = true
+        let ossCodes = matchingCodes(ossFilter, category: .lens)
+        XCTAssertTrue(ossCodes.contains("SEL70200GM2"))
+        XCTAssertTrue(ossCodes.contains("A065"))
+        XCTAssertTrue(ossCodes.contains("SIG-70200S"))
+        XCTAssertFalse(ossCodes.contains("SEL85F14GM2"))
+        XCTAssertFalse(ossCodes.contains("SEL2470GM2"))
+
+        // 5. Camera Megapixels & Burst FPS
+        var highMPFilter = GearSearchFilter()
+        highMPFilter.minMegapixels = 50
+        let highMPCodes = matchingCodes(highMPFilter, category: .cameraBody)
+        XCTAssertTrue(highMPCodes.contains("ILCE-1M2"))
+        XCTAssertTrue(highMPCodes.contains("ILCE-7RM6"))
+        XCTAssertTrue(highMPCodes.contains("ILCE-7RM5"))
+        XCTAssertFalse(highMPCodes.contains("ILCE-7M4"))
+        XCTAssertFalse(highMPCodes.contains("ILCE-9M3"))
+
+        var burstFilter = GearSearchFilter()
+        burstFilter.minBurstFPS = 30
+        let burstCodes = matchingCodes(burstFilter, category: .cameraBody)
+        XCTAssertTrue(burstCodes.contains("ILCE-1M2"))
+        XCTAssertTrue(burstCodes.contains("ILCE-7RM6"))
+        XCTAssertTrue(burstCodes.contains("ILCE-9M3"))
+        XCTAssertFalse(burstCodes.contains("ILCE-7RM5"))
+
+        // 6. Card Type, Card Interface (UHS-I vs UHS-II, CFexpress 2.0 vs 4.0), Speed Class & Capacity/Speed
+        var sdTypeFilter = GearSearchFilter()
+        sdTypeFilter.cardTypes = [.sd]
+        let sdCodes = matchingCodes(sdTypeFilter)
+        XCTAssertTrue(sdCodes.contains("SF-G128T"))
+        XCTAssertTrue(sdCodes.contains("LEX-ARMG-1T"))
+        XCTAssertTrue(sdCodes.contains("P-GM-163"))
+        XCTAssertFalse(sdCodes.contains("LEX-MSDPLS-1T"))
+        XCTAssertFalse(sdCodes.contains("CEA-G1920T"))
+
+        var microSDFilter = GearSearchFilter()
+        microSDFilter.cardTypes = [.microSD]
+        let microSDCodes = matchingCodes(microSDFilter)
+        XCTAssertTrue(microSDCodes.contains("LEX-MSDG-256"))
+        XCTAssertTrue(microSDCodes.contains("P-GM-163"))
+        XCTAssertFalse(microSDCodes.contains("SF-G128T"))
+
+        var uhsIFilter = GearSearchFilter()
+        uhsIFilter.cardInterfaces = [.uhsI]
+        let uhsICodes = matchingCodes(uhsIFilter)
+        XCTAssertTrue(uhsICodes.contains("LEX-SDPLS-512"))
+        XCTAssertTrue(uhsICodes.contains("LEX-1066X-1T"))
+        XCTAssertFalse(uhsICodes.contains("SF-G128T"))
+        XCTAssertFalse(uhsICodes.contains("LEX-2000X-256"))
+        XCTAssertFalse(uhsICodes.contains("LEX-ARMG-1T"))
+
+        var uhsIIFilter = GearSearchFilter()
+        uhsIIFilter.cardInterfaces = [.uhsII]
+        let uhsIICodes = matchingCodes(uhsIIFilter)
+        XCTAssertTrue(uhsIICodes.contains("SF-G128T"))
+        XCTAssertTrue(uhsIICodes.contains("LEX-ARMG-1T"))
+        XCTAssertTrue(uhsIICodes.contains("P-GM-163"))
+        XCTAssertFalse(uhsIICodes.contains("LEX-SDPLS-512"))
+
+        var cfe4Filter = GearSearchFilter()
+        cfe4Filter.cardInterfaces = [.cfexpress4]
+        let cfe4Codes = matchingCodes(cfe4Filter)
+        XCTAssertTrue(cfe4Codes.contains("CEA-G1920T"))
+        XCTAssertTrue(cfe4Codes.contains("LEX-CFEA4G-2T"))
+        XCTAssertTrue(cfe4Codes.contains("LEX-CFEB4D-1T"))
+        XCTAssertFalse(cfe4Codes.contains("CEA-G640T"))
+
+        var v90Filter = GearSearchFilter()
+        v90Filter.speedClasses = [.v90]
+        let v90Codes = matchingCodes(v90Filter)
+        XCTAssertTrue(v90Codes.contains("SF-G128T"))
+        XCTAssertTrue(v90Codes.contains("LEX-2000X-256"))
+        XCTAssertFalse(v90Codes.contains("SF-M256T"))
+        XCTAssertFalse(v90Codes.contains("LEX-SDPLS-512"))
+
+        var proMediaFilter = GearSearchFilter()
+        proMediaFilter.minCapacityGB = 1000
+        proMediaFilter.minReadSpeedMBs = 1750
+        proMediaFilter.minWriteSpeedMBs = 1650
+        let proMediaCodes = matchingCodes(proMediaFilter, category: .memoryCards)
+        XCTAssertTrue(proMediaCodes.contains("LEX-CFEA4G-1T"))
+        XCTAssertTrue(proMediaCodes.contains("LEX-CFEA4G-2T"))
+        XCTAssertTrue(proMediaCodes.contains("CEA-G1920T"))
+        XCTAssertTrue(proMediaCodes.contains("LEX-CFEB4D-1T"))
+        XCTAssertFalse(proMediaCodes.contains("CEA-G640T"))
+        XCTAssertFalse(proMediaCodes.contains("LEX-ARMG-1T"))
+
+        // 7. Battery mAh, Wh & Battery Model Ecosystem
+        var mahFilter = GearSearchFilter()
+        mahFilter.minCapacityMAh = 2000
+        let mahCodes = matchingCodes(mahFilter, category: .power)
+        XCTAssertTrue(mahCodes.contains("NP-FZ100"))
+        XCTAssertTrue(mahCodes.contains("NP-SA100"))
+        XCTAssertFalse(mahCodes.contains("NP-FW50"))
+
+        var whFilter = GearSearchFilter()
+        whFilter.minEnergyWh = 30
+        whFilter.maxEnergyWh = 100
+        let whCodes = matchingCodes(whFilter)
+        XCTAssertTrue(whCodes.contains("IPAD-PRO-13-M5"))
+        XCTAssertFalse(whCodes.contains("NP-FZ100"))
+
+        var fz100Filter = GearSearchFilter()
+        fz100Filter.batteryModels = ["NP-FZ100"]
+        let fz100Codes = matchingCodes(fz100Filter)
+        XCTAssertTrue(fz100Codes.contains("ILCE-1M2"))
+        XCTAssertTrue(fz100Codes.contains("NP-FZ100"))
+        XCTAssertTrue(fz100Codes.contains("BC-ZD1"))
+        XCTAssertFalse(fz100Codes.contains("ILCE-7RM6"))
+        XCTAssertFalse(fz100Codes.contains("NP-FW50"))
+
+        // 8. Tablets Chipset & Port Interface
+        var m5Filter = GearSearchFilter()
+        m5Filter.chipsets = ["Apple M5"]
+        m5Filter.portInterfaces = [.thunderboltUSB4]
+        let m5Codes = matchingCodes(m5Filter, category: .tablets)
+        XCTAssertEqual(m5Codes, Set(["IPAD-PRO-13-M5", "IPAD-PRO-11-M5"]))
+
+        // 9. Gear Locker Item Filtering, Legacy Brand Fallback, Chips & Reset
+        let legacySonyBody = GearItem(
+            name: "Sony A1 II",
+            category: .cameraBody,
+            weightGrams: 743,
+            notes: "Main body",
+            isEssential: true,
+            brand: "",
+            specs: GearSpecs(megapixels: 50.1, burstRateFPS: 30, mountSystem: "Sony E", batteryModel: "NP-FZ100")
+        )
+        let airlineBank = GearItem(
+            name: "Anker Prime 20K",
+            category: .power,
+            weightGrams: 540,
+            isEssential: true,
+            brand: "Anker",
+            specs: GearSpecs(powerKind: .powerBank, capacityMAh: 20000, energyCapacityWh: 74.0)
+        )
+        let oversizedBank = GearItem(
+            name: "Studio 120Wh Pack",
+            category: .power,
+            weightGrams: 820,
+            isEssential: false,
+            brand: "Anker",
+            specs: GearSpecs(powerKind: .powerBank, energyCapacityWh: 120.0)
+        )
+        let lockerLens = GearItem(
+            name: "Tamron 35-150mm f/2-2.8",
+            category: .lens,
+            weightGrams: 1165,
+            isEssential: false,
+            brand: "Tamron",
+            specs: GearSpecs(mountSystem: "Sony E", focalLengthMinMM: 35, focalLengthMaxMM: 150, maxApertureWide: 2.0)
+        )
+        let lockerCard = GearItem(
+            name: "Lexar 1TB CFexpress A",
+            category: .memoryCards,
+            weightGrams: 3,
+            isEssential: true,
+            brand: "Lexar",
+            specs: GearSpecs(cardType: "CFexpress Type A", capacityGB: 1000, readSpeedMBs: 1800, writeSpeedMBs: 1650, speedClass: "CFexpress 4.0 · VPG400")
+        )
+        let lockerItems = [legacySonyBody, airlineBank, oversizedBank, lockerLens, lockerCard]
+
+        // Legacy item with empty brand falls back to word-boundary check in name
+        var legacyBrandFilter = GearSearchFilter()
+        legacyBrandFilter.brands = ["Sony"]
+        XCTAssertEqual(lockerItems.filter { legacyBrandFilter.matches(inventoryItem: $0) }.map(\.id), [legacySonyBody.id])
+
+        // Essentials + Energy Wh airline range + Weight limit + Query
+        var lockerCombo = GearSearchFilter()
+        lockerCombo.essentialsOnly = true
+        lockerCombo.minEnergyWh = 30
+        lockerCombo.maxEnergyWh = 100
+        lockerCombo.maxWeightGrams = 600
+        let comboMatches = lockerItems.filter { lockerCombo.matches(inventoryItem: $0, query: "Anker 74") }
+        XCTAssertEqual(comboMatches.map(\.id), [airlineBank.id])
+        XCTAssertFalse(whFilter.matches(inventoryItem: oversizedBank))
+
+        // Chip removal and reset
+        XCTAssertEqual(lockerCombo.activeFilterCount, 3)
+        if let firstChip = lockerCombo.activeChips.first {
+            lockerCombo.removeChip(firstChip.kind)
+        }
+        XCTAssertEqual(lockerCombo.activeFilterCount, 2)
+        lockerCombo.reset()
+        XCTAssertFalse(lockerCombo.isActive)
+        XCTAssertEqual(lockerCombo.activeFilterCount, 0)
     }
 }

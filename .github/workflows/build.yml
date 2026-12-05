@@ -19,7 +19,7 @@ permissions:
   actions: read
 
 env:
-  VERSION: "1.11.1"
+  VERSION: "1.11.2"
 
 jobs:
   check:
@@ -316,3 +316,4 @@ jobs:
             - Saved backup presets with one-tap scan, smart sidecar/modified file sync rules, live throughput speed/ETA, and direct incremental external card/drive ingest into Motorsport sessions
             - Non-destructive quick RAW/photo adjustments (Exposure, Temp, Tint, Highlights, Shadows, Contrast, Saturation, Straighten, Crop Aspect) with Copy/Paste, XMP crs:* export, adjusted JPEG export, and an adaptive iPad Pro culling workspace with bottom filmstrip and hardware keyboard shortcuts
             - Gear Planner detailed specifications (camera MP/burst/mount/IBIS, lens focal range/aperture/filter/OSS, card type/capacity/read-write speed, battery mAh & power-bank Wh with airline limits, custom key-value specs) and an editable built-in Sony Gear Database (α7 through α7R VI & α1 II, first-party lenses, batteries, and memory cards)
+            - Expanded editable Gear Database (346 items) with PGYTECH CreateMate card readers, Tamron & Sigma Sony E-mount lenses, Lexar CFexpress/SD/microSD memory cards, and Apple iPads (2019–2026) under Tablets & iPads, plus multi-attribute spec filtering in both the Database and Gear Locker (focal length, aperture, MP, burst fps, brand, mount, card type/interface/speed, storage size, battery mAh/Wh, chipset, and weight)

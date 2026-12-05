@@ -4,35 +4,115 @@ private struct SelectedCatalogID: Identifiable {
     let id: UUID
 }
 
-private enum DatabaseSeriesFilter: String, Identifiable {
-    case all = "All"
+private enum DatabaseSeriesFilter: Identifiable {
+    case all
 
     // Camera sub-filters
-    case fullFrame = "Full-Frame"
-    case apsc = "APS-C"
-    case cinemaVlog = "Cinema / Vlog"
+    case fullFrame
+    case apsc
+    case cinemaVlog
 
     // Lens sub-filters
-    case gMaster = "G Master"
-    case gSeries = "G"
-    case feStandard = "FE"
-    case zeiss = "ZEISS"
-    case apscMount = "APS-C E"
+    case sonyLenses
+    case tamronLenses
+    case sigmaLenses
+    case gMaster
+    case gSeries
+    case feStandard
+    case zeiss
+    case apscMount
 
     // Memory card sub-filters
-    case cfexpressA = "CFexpress A"
-    case sdUHSII = "SD UHS-II"
+    case sonyCards
+    case lexarCards
+    case cfexpressA
+    case cfexpressB
+    case sdUHSII
+    case sdUHSI
+    case microSD
 
-    var id: String { rawValue }
+    // Drive & Reader sub-filters
+    case pgytechReaders
+    case sonyReaders
+
+    // Tablet sub-filters
+    case ipadPro
+    case ipadAir
+    case ipadStandard
+    case ipadMini
+
+    var id: String {
+        switch self {
+        case .all: return "all"
+        case .fullFrame: return "fullFrame"
+        case .apsc: return "apsc"
+        case .cinemaVlog: return "cinemaVlog"
+        case .sonyLenses: return "sonyLenses"
+        case .tamronLenses: return "tamronLenses"
+        case .sigmaLenses: return "sigmaLenses"
+        case .gMaster: return "gMaster"
+        case .gSeries: return "gSeries"
+        case .feStandard: return "feStandard"
+        case .zeiss: return "zeiss"
+        case .apscMount: return "apscMount"
+        case .sonyCards: return "sonyCards"
+        case .lexarCards: return "lexarCards"
+        case .cfexpressA: return "cfexpressA"
+        case .cfexpressB: return "cfexpressB"
+        case .sdUHSII: return "sdUHSII"
+        case .sdUHSI: return "sdUHSI"
+        case .microSD: return "microSD"
+        case .pgytechReaders: return "pgytechReaders"
+        case .sonyReaders: return "sonyReaders"
+        case .ipadPro: return "ipadPro"
+        case .ipadAir: return "ipadAir"
+        case .ipadStandard: return "ipadStandard"
+        case .ipadMini: return "ipadMini"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .all: return "All"
+        case .fullFrame: return "Full-Frame"
+        case .apsc: return "APS-C"
+        case .cinemaVlog: return "Cinema / Vlog"
+        case .sonyLenses: return "Sony"
+        case .tamronLenses: return "Tamron"
+        case .sigmaLenses: return "Sigma"
+        case .gMaster: return "G Master"
+        case .gSeries: return "G"
+        case .feStandard: return "FE"
+        case .zeiss: return "ZEISS"
+        case .apscMount: return "APS-C"
+        case .sonyCards: return "Sony"
+        case .lexarCards: return "Lexar"
+        case .cfexpressA: return "CFexpress A"
+        case .cfexpressB: return "CFexpress B"
+        case .sdUHSII: return "SD UHS-II"
+        case .sdUHSI: return "SD UHS-I"
+        case .microSD: return "microSD"
+        case .pgytechReaders: return "PGYTECH"
+        case .sonyReaders: return "Sony"
+        case .ipadPro: return "iPad Pro"
+        case .ipadAir: return "iPad Air"
+        case .ipadStandard: return "iPad"
+        case .ipadMini: return "iPad mini"
+        }
+    }
 
     static func options(for category: GearCategory?) -> [DatabaseSeriesFilter] {
         switch category {
         case .cameraBody:
             return [.all, .fullFrame, .apsc, .cinemaVlog]
         case .lens:
-            return [.all, .gMaster, .gSeries, .feStandard, .zeiss, .apscMount]
+            return [.all, .sonyLenses, .tamronLenses, .sigmaLenses, .gMaster, .gSeries, .feStandard, .zeiss, .apscMount]
         case .memoryCards:
-            return [.all, .cfexpressA, .sdUHSII]
+            return [.all, .sonyCards, .lexarCards, .cfexpressA, .cfexpressB, .sdUHSII, .sdUHSI, .microSD]
+        case .storage:
+            return [.all, .pgytechReaders, .sonyReaders]
+        case .tablets:
+            return [.all, .ipadPro, .ipadAir, .ipadStandard, .ipadMini]
         default:
             return []
         }
@@ -48,6 +128,12 @@ private enum DatabaseSeriesFilter: String, Identifiable {
             return entry.series == "APS-C"
         case .cinemaVlog:
             return entry.series == "Cinema / Vlog"
+        case .sonyLenses:
+            return entry.brand == "Sony"
+        case .tamronLenses:
+            return entry.brand == "Tamron"
+        case .sigmaLenses:
+            return entry.brand == "Sigma"
         case .gMaster:
             return entry.series == "G Master"
         case .gSeries:
@@ -58,10 +144,33 @@ private enum DatabaseSeriesFilter: String, Identifiable {
             return entry.series == "ZEISS" || entry.series == "APS-C ZEISS"
         case .apscMount:
             return entry.series.hasPrefix("APS-C")
+                || entry.specs.sensorFormat.localizedCaseInsensitiveContains("APS-C")
+        case .sonyCards:
+            return entry.brand == "Sony"
+        case .lexarCards:
+            return entry.brand == "Lexar"
         case .cfexpressA:
             return entry.series == "CFexpress A"
+        case .cfexpressB:
+            return entry.series == "CFexpress B"
         case .sdUHSII:
             return entry.series == "SD UHS-II"
+        case .sdUHSI:
+            return entry.series == "SD UHS-I"
+        case .microSD:
+            return entry.series == "microSD"
+        case .pgytechReaders:
+            return entry.brand == "PGYTECH"
+        case .sonyReaders:
+            return entry.brand == "Sony"
+        case .ipadPro:
+            return entry.series == "iPad Pro"
+        case .ipadAir:
+            return entry.series == "iPad Air"
+        case .ipadStandard:
+            return entry.series == "iPad"
+        case .ipadMini:
+            return entry.series == "iPad mini"
         }
     }
 }
@@ -72,6 +181,8 @@ struct GearDatabaseSectionView: View {
     @State private var searchText = ""
     @State private var selectedCategory: GearCategory? = nil
     @State private var seriesFilter: DatabaseSeriesFilter = .all
+    @State private var specFilter = GearSearchFilter()
+    @State private var showFilterSheet = false
     @State private var selectedDetail: SelectedCatalogID?
     @State private var showAddEntry = false
     @State private var addedBanner: String?
@@ -81,22 +192,24 @@ struct GearDatabaseSectionView: View {
         return GearCategory.allCases.filter { present.contains($0) }
     }
 
+    private var availableFilterOptions: GearFilterAvailableOptions {
+        GearFilterAvailableOptions.from(catalogEntries: gearPlanner.catalogEntries)
+    }
+
     private var seriesOptions: [DatabaseSeriesFilter] {
         DatabaseSeriesFilter.options(for: selectedCategory)
     }
 
     private var filteredEntries: [GearCatalogEntry] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return gearPlanner.catalogEntries.filter { entry in
-            if let selectedCategory, entry.category != selectedCategory {
-                return false
-            }
+        gearPlanner.catalogEntries.filter { entry in
             if !seriesOptions.isEmpty && !seriesFilter.matches(entry) {
                 return false
             }
-            guard !query.isEmpty else { return true }
-            let tokens = query.split(separator: " ").map(String.init)
-            return tokens.allSatisfy { entry.searchableText.localizedCaseInsensitiveContains($0) }
+            return specFilter.matches(
+                catalogEntry: entry,
+                selectedCategory: selectedCategory,
+                query: searchText
+            )
         }
     }
 
@@ -108,6 +221,8 @@ struct GearDatabaseSectionView: View {
             if !seriesOptions.isEmpty {
                 seriesFilterRow
             }
+
+            GearActiveFilterChipsBar(filter: $specFilter)
 
             if !gearPlanner.deletedBuiltInCatalogIDs.isEmpty {
                 Button {
@@ -133,13 +248,22 @@ struct GearDatabaseSectionView: View {
 
             if filteredEntries.isEmpty {
                 Card {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 8) {
                         Text("No matching gear in database")
                             .font(.system(size: 15, weight: .semibold, design: .rounded))
                             .foregroundStyle(Theme.textPrimary)
-                        Text("Try another search term, switch category filters, or tap + Add to create custom gear specs.")
+                        Text("Try another search term, adjust filters, or tap + Add to create custom gear specs.")
                             .font(.system(size: 12, design: .rounded))
                             .foregroundStyle(Theme.textSecondary)
+                        if specFilter.isActive || selectedCategory != nil || !searchText.isEmpty {
+                            Button("Clear Filters") {
+                                searchText = ""
+                                selectedCategory = nil
+                                seriesFilter = .all
+                                specFilter.reset()
+                            }
+                            .buttonStyle(SecondaryButtonStyle())
+                        }
                     }
                 }
             } else {
@@ -161,14 +285,25 @@ struct GearDatabaseSectionView: View {
         .sheet(isPresented: $showAddEntry) {
             GearCatalogEntryEditorSheet(entry: nil)
         }
+        .sheet(isPresented: $showFilterSheet) {
+            GearFilterSheet(
+                selectedCategory: $selectedCategory,
+                filter: $specFilter,
+                availableCategories: availableCategories,
+                availableOptions: availableFilterOptions,
+                showEssentialsToggle: false,
+                matchingCount: { filteredEntries.count },
+                onCategoryChanged: { seriesFilter = .all }
+            )
+        }
     }
 
     private var searchBarRow: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(Theme.textSecondary)
-                TextField("Search α7R VI, 70-200, 66.8 MP, NP-FZ100…", text: $searchText)
+                TextField("Search Sony, Tamron, Sigma, Lexar, CreateMate, iPad…", text: $searchText)
                     .font(.system(size: 13, design: .rounded))
                 if !searchText.isEmpty {
                     Button {
@@ -182,6 +317,10 @@ struct GearDatabaseSectionView: View {
             }
             .padding(10)
             .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+            GearFilterButton(activeCount: specFilter.activeFilterCount) {
+                showFilterSheet = true
+            }
 
             Button {
                 showAddEntry = true
@@ -215,7 +354,7 @@ struct GearDatabaseSectionView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 ForEach(seriesOptions) { option in
-                    filterPill(title: option.rawValue, isSelected: seriesFilter == option) {
+                    filterPill(title: option.title, isSelected: seriesFilter == option) {
                         seriesFilter = option
                     }
                 }
@@ -507,7 +646,7 @@ struct GearCatalogEntryDetailSheet: View {
             if isModified {
                 Button(role: .destructive) {
                     gearPlanner.resetBuiltInCatalogEntry(id: entry.id)
-                    statusBanner = "Restored default Sony specs"
+                    statusBanner = "Restored built-in default specs"
                 } label: {
                     Text("Reset to Built-In Defaults")
                         .font(.system(size: 13, weight: .semibold, design: .rounded))
@@ -564,7 +703,7 @@ struct GearCatalogEntryEditorSheet: View {
         NavigationStack {
             Form {
                 Section("Gear Identity") {
-                    TextField("Brand (e.g. Sony, Sigma, Anker)", text: $brand)
+                    TextField("Brand (e.g. Sony, Tamron, Sigma, Lexar, Apple, PGYTECH)", text: $brand)
                     TextField("Model name", text: $name)
                     TextField("Model code (optional, e.g. ILCE-7RM6)", text: $modelCode)
                     TextField("Series / line (optional, e.g. G Master)", text: $series)
@@ -642,6 +781,8 @@ struct GearDatabasePickerSheet: View {
 
     @State private var searchText = ""
     @State private var selectedCategory: GearCategory?
+    @State private var specFilter = GearSearchFilter()
+    @State private var showFilterSheet = false
 
     init(initialCategory: GearCategory? = nil, onSelect: @escaping (GearCatalogEntry) -> Void) {
         self.onSelect = onSelect
@@ -653,15 +794,17 @@ struct GearDatabasePickerSheet: View {
         return GearCategory.allCases.filter { present.contains($0) }
     }
 
+    private var availableFilterOptions: GearFilterAvailableOptions {
+        GearFilterAvailableOptions.from(catalogEntries: gearPlanner.catalogEntries)
+    }
+
     private var filtered: [GearCatalogEntry] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return gearPlanner.catalogEntries.filter { entry in
-            if let selectedCategory, entry.category != selectedCategory {
-                return false
-            }
-            guard !query.isEmpty else { return true }
-            let tokens = query.split(separator: " ").map(String.init)
-            return tokens.allSatisfy { entry.searchableText.localizedCaseInsensitiveContains($0) }
+        gearPlanner.catalogEntries.filter { entry in
+            specFilter.matches(
+                catalogEntry: entry,
+                selectedCategory: selectedCategory,
+                query: searchText
+            )
         }
     }
 
@@ -669,18 +812,24 @@ struct GearDatabasePickerSheet: View {
         NavigationStack {
             List {
                 Section {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            pickerFilterChip(title: "All", selected: selectedCategory == nil) {
-                                selectedCategory = nil
-                            }
-                            ForEach(availableCategories) { category in
-                                pickerFilterChip(title: category.shortTitle, selected: selectedCategory == category) {
-                                    selectedCategory = category
+                    VStack(alignment: .leading, spacing: 8) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                pickerFilterChip(title: "All", selected: selectedCategory == nil) {
+                                    selectedCategory = nil
+                                }
+                                ForEach(availableCategories) { category in
+                                    pickerFilterChip(title: category.shortTitle, selected: selectedCategory == category) {
+                                        selectedCategory = category
+                                    }
                                 }
                             }
+                            .padding(.vertical, 2)
                         }
-                        .padding(.vertical, 2)
+
+                        if specFilter.isActive {
+                            GearActiveFilterChipsBar(filter: $specFilter)
+                        }
                     }
                 }
 
@@ -718,13 +867,36 @@ struct GearDatabasePickerSheet: View {
                     }
                 }
             }
-            .searchable(text: $searchText, prompt: "Search Sony cameras, lenses, cards, batteries…")
+            .searchable(text: $searchText, prompt: "Search cameras, lenses, readers, iPads, cards…")
             .navigationTitle("Fill from Database")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
                 }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showFilterSheet = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: specFilter.isActive
+                                  ? "line.3.horizontal.decrease.circle.fill"
+                                  : "line.3.horizontal.decrease.circle")
+                            Text(specFilter.isActive ? "Filters (\(specFilter.activeFilterCount))" : "Filters")
+                        }
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    }
+                }
+            }
+            .sheet(isPresented: $showFilterSheet) {
+                GearFilterSheet(
+                    selectedCategory: $selectedCategory,
+                    filter: $specFilter,
+                    availableCategories: availableCategories,
+                    availableOptions: availableFilterOptions,
+                    showEssentialsToggle: false,
+                    matchingCount: { filtered.count }
+                )
             }
         }
     }

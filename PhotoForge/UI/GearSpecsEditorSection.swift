@@ -7,8 +7,8 @@ struct GearSpecsEditorSection: View {
     private static let mountSuggestions = ["Sony E", "Canon RF", "Nikon Z", "Leica L", "Fujifilm X", "Micro Four Thirds"]
     private static let sensorSuggestions = ["Full-Frame", "APS-C", "APS-C / Super35", "Medium Format", "Micro Four Thirds", "1-inch"]
     private static let batterySuggestions = ["NP-SA100", "NP-FZ100", "NP-FW50", "NP-BX1", "USB-C PD"]
-    private static let cardTypeSuggestions = ["CFexpress Type A", "SDXC UHS-II", "CFexpress Type B", "SDXC UHS-I", "SDHC UHS-II", "microSDXC"]
-    private static let speedClassSuggestions = ["CFexpress 4.0 · VPG400", "CFexpress 2.0 · VPG400", "CFexpress 2.0 · VPG200", "UHS-II V90", "UHS-II V60", "UHS-I V30"]
+    private static let cardTypeSuggestions = ["CFexpress Type A", "CFexpress Type B", "SDXC UHS-II", "SDXC UHS-I", "SDHC UHS-II", "microSDXC UHS-II", "microSDXC UHS-I"]
+    private static let speedClassSuggestions = ["CFexpress 4.0 · VPG400", "CFexpress 4.0 · VPG200", "CFexpress 2.0 · VPG400", "CFexpress 2.0 · VPG200", "UHS-II V90", "UHS-II V60", "UHS-I V30"]
     private static let interfaceSuggestions = ["USB4 / USB-C 40Gbps", "USB 3.2 Gen 2 (10Gbps)", "USB 3.2 Gen 2x2 (20Gbps)", "Thunderbolt 4"]
 
     var body: some View {
@@ -24,6 +24,8 @@ struct GearSpecsEditorSection: View {
                 powerSpecsSection
             case .storage:
                 storageSpecsSection
+            case .tablets:
+                tabletSpecsSection
             case .support:
                 supportSpecsSection
             case .lighting:
@@ -240,6 +242,16 @@ struct GearSpecsEditorSection: View {
 
     private var storageSpecsSection: some View {
         Section("Drive & Reader Specifications") {
+            SpecTextRowWithChips(
+                title: "Supported Cards",
+                placeholder: "e.g. CFexpress Type A + SDXC UHS-II",
+                text: $specs.cardType,
+                suggestions: [
+                    "SDXC UHS-II + microSDXC UHS-II",
+                    "CFexpress Type A + SDXC UHS-II",
+                    "CFexpress Type B + SDXC UHS-II"
+                ]
+            )
             OptionalIntSpecRow(
                 title: "Capacity (GB)",
                 placeholder: "e.g. 2000 (blank for reader)",
@@ -253,13 +265,52 @@ struct GearSpecsEditorSection: View {
             )
             OptionalIntSpecRow(
                 title: "Max Read (MB/s)",
-                placeholder: "e.g. 2000",
+                placeholder: "e.g. 1000",
                 value: $specs.readSpeedMBs
             )
             OptionalIntSpecRow(
                 title: "Max Write (MB/s)",
-                placeholder: "e.g. 1800",
+                placeholder: "e.g. 900",
                 value: $specs.writeSpeedMBs
+            )
+        }
+    }
+
+    private var tabletSpecsSection: some View {
+        Section("Tablet & iPad Specifications") {
+            SpecTextRowWithChips(
+                title: "Chip / Processor",
+                placeholder: "e.g. Apple M5",
+                text: $specs.chipset,
+                suggestions: ["Apple M5", "Apple M4", "Apple M3", "Apple M2", "Apple M1", "Apple A20 Pro", "Apple A17 Pro", "Apple A16"]
+            )
+            SpecTextRowWithChips(
+                title: "Display",
+                placeholder: "e.g. 13-inch Ultra Retina XDR OLED",
+                text: $specs.displaySize,
+                suggestions: ["13-inch OLED", "11-inch OLED", "13-inch Liquid Retina", "11-inch Liquid Retina", "8.5-inch OLED", "8.3-inch Liquid Retina"]
+            )
+            OptionalIntSpecRow(
+                title: "Storage (GB)",
+                placeholder: "e.g. 512",
+                value: $specs.capacityGB
+            )
+            SpecTextRowWithChips(
+                title: "Port / Interface",
+                placeholder: "e.g. Thunderbolt / USB 4",
+                text: $specs.interfaceType,
+                suggestions: ["Thunderbolt / USB 4", "USB-C (10Gbps)", "USB-C (5Gbps)", "USB-C (USB 2.0)", "Lightning"]
+            )
+            OptionalDoubleSpecRow(
+                title: "Battery Energy (Wh)",
+                placeholder: "e.g. 38.99",
+                value: $specs.energyCapacityWh,
+                maxFractionDigits: 2
+            )
+            OptionalIntSpecRow(
+                title: "Release Year",
+                placeholder: "e.g. 2025",
+                value: $specs.releaseYear
             )
         }
     }

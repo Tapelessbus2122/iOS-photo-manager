@@ -35,6 +35,9 @@ struct GearPlannerView: View {
 
     @State private var section: GearSectionTab = .lists
     @State private var lockerSearch = ""
+    @State private var lockerCategory: GearCategory? = nil
+    @State private var lockerFilter = GearSearchFilter()
+    @State private var showLockerFilters = false
     @State private var showNewListSheet = false
     @State private var preselectedTemplate: GearKitTemplate?
     @State private var editingLockerItem: GearItem?
@@ -140,6 +143,16 @@ struct GearPlannerView: View {
         }
         .sheet(isPresented: $showAddDatabaseEntry) {
             GearCatalogEntryEditorSheet(entry: nil)
+        }
+        .sheet(isPresented: $showLockerFilters) {
+            GearFilterSheet(
+                selectedCategory: $lockerCategory,
+                filter: $lockerFilter,
+                availableCategories: lockerAvailableCategories,
+                availableOptions: lockerFilterOptions,
+                showEssentialsToggle: true,
+                matchingCount: { filteredInventory.count }
+            )
         }
         .sheet(isPresented: $showExporter, onDismiss: {
             if let exportURL {
@@ -300,29 +313,55 @@ struct GearPlannerView: View {
 
     // MARK: - Gear Locker
 
+    private var lockerAvailableCategories: [GearCategory] {
+        let present = Set(gearPlanner.inventory.map(\.category))
+        return GearCategory.allCases.filter { present.contains($0) }
+    }
+
+    private var lockerFilterOptions: GearFilterAvailableOptions {
+        GearFilterAvailableOptions.from(inventoryItems: gearPlanner.inventory)
+    }
+
     private var filteredInventory: [GearItem] {
-        let query = lockerSearch.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return gearPlanner.inventory }
-        return gearPlanner.inventory.filter {
-            $0.name.localizedCaseInsensitiveContains(query)
-                || $0.brand.localizedCaseInsensitiveContains(query)
-                || $0.notes.localizedCaseInsensitiveContains(query)
-                || $0.category.title.localizedCaseInsensitiveContains(query)
-                || $0.specs.searchableText.localizedCaseInsensitiveContains(query)
+        gearPlanner.inventory.filter {
+            lockerFilter.matches(
+                inventoryItem: $0,
+                selectedCategory: lockerCategory,
+                query: lockerSearch
+            )
         }
+    }
+
+    private var isLockerFiltering: Bool {
+        lockerFilter.isActive
+            || lockerCategory != nil
+            || !lockerSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     @ViewBuilder
     private var lockerSection: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(Theme.textSecondary)
                 TextField("Search locker & specs", text: $lockerSearch)
                     .font(.system(size: 14, design: .rounded))
+                if !lockerSearch.isEmpty {
+                    Button {
+                        lockerSearch = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
             .padding(10)
             .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+            GearFilterButton(activeCount: lockerFilter.activeFilterCount) {
+                showLockerFilters = true
+            }
 
             Button {
                 showAddLockerItem = true
@@ -332,6 +371,37 @@ struct GearPlannerView: View {
             .buttonStyle(SecondaryButtonStyle())
         }
 
+        if !gearPlanner.inventory.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    lockerCategoryPill(
+                        title: "All (\(gearPlanner.inventory.count))",
+                        isSelected: lockerCategory == nil
+                    ) {
+                        lockerCategory = nil
+                    }
+
+                    ForEach(lockerAvailableCategories) { category in
+                        let count = gearPlanner.inventory.filter { $0.category == category }.count
+                        lockerCategoryPill(
+                            title: "\(category.shortTitle) (\(count))",
+                            isSelected: lockerCategory == category
+                        ) {
+                            lockerCategory = category
+                        }
+                    }
+                }
+            }
+
+            GearActiveFilterChipsBar(filter: $lockerFilter)
+        }
+
+        if isLockerFiltering && !filteredInventory.isEmpty {
+            Text("\(filteredInventory.count) of \(gearPlanner.inventory.count) item(s) matching")
+                .font(.system(size: 11, design: .rounded))
+                .foregroundStyle(Theme.textSecondary)
+        }
+
         if filteredInventory.isEmpty {
             Card {
                 VStack(alignment: .leading, spacing: 8) {
@@ -339,10 +409,18 @@ struct GearPlannerView: View {
                         .font(.system(size: 15, weight: .semibold, design: .rounded))
                         .foregroundStyle(Theme.textPrimary)
                     Text(gearPlanner.inventory.isEmpty
-                         ? "Save custom gear here or add Sony cameras, lenses, batteries, and cards from the Database tab."
-                         : "Try a different search term.")
+                         ? "Save custom gear here or add Sony/Tamron/Sigma lenses, cameras, CreateMate readers, iPads, batteries, and cards from the Database tab."
+                         : "Try a different search term or adjust your filters.")
                         .font(.system(size: 12, design: .rounded))
                         .foregroundStyle(Theme.textSecondary)
+                    if !gearPlanner.inventory.isEmpty && isLockerFiltering {
+                        Button("Clear Filters") {
+                            lockerSearch = ""
+                            lockerCategory = nil
+                            lockerFilter.reset()
+                        }
+                        .buttonStyle(SecondaryButtonStyle())
+                    }
                 }
             }
         } else {
@@ -420,6 +498,20 @@ struct GearPlannerView: View {
                 }
             }
         }
+    }
+
+    private func lockerCategoryPill(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(
+                    Capsule().fill(isSelected ? Theme.accentSoft : Theme.surface)
+                )
+                .foregroundStyle(isSelected ? Theme.accent : Theme.textSecondary)
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Templates

@@ -11,6 +11,7 @@ enum GearCategory: String, CaseIterable, Codable, Identifiable, Hashable, Sendab
     case audio
     case weather
     case storage
+    case tablets
     case accessories
 
     var id: String { rawValue }
@@ -26,6 +27,7 @@ enum GearCategory: String, CaseIterable, Codable, Identifiable, Hashable, Sendab
         case .audio: return "Audio"
         case .weather: return "Weather & Protection"
         case .storage: return "Drives & Readers"
+        case .tablets: return "Tablets & iPads"
         case .accessories: return "Accessories & Tools"
         }
     }
@@ -41,6 +43,7 @@ enum GearCategory: String, CaseIterable, Codable, Identifiable, Hashable, Sendab
         case .audio: return "Audio"
         case .weather: return "Weather"
         case .storage: return "Drives"
+        case .tablets: return "Tablets"
         case .accessories: return "Accessories"
         }
     }
@@ -56,6 +59,7 @@ enum GearCategory: String, CaseIterable, Codable, Identifiable, Hashable, Sendab
         case .audio: return "mic.fill"
         case .weather: return "cloud.rain.fill"
         case .storage: return "externaldrive.fill"
+        case .tablets: return "ipad.landscape"
         case .accessories: return "wrench.and.screwdriver.fill"
         }
     }
@@ -144,6 +148,10 @@ struct GearSpecs: Codable, Hashable, Sendable {
     var colorTempRange: String
     var polarPattern: String
 
+    // Tablets / Display devices
+    var chipset: String
+    var displaySize: String
+
     // User-defined custom key/value details
     var customSpecs: [GearCustomSpec]
 
@@ -181,6 +189,8 @@ struct GearSpecs: Codable, Hashable, Sendable {
         material: String = "",
         colorTempRange: String = "",
         polarPattern: String = "",
+        chipset: String = "",
+        displaySize: String = "",
         customSpecs: [GearCustomSpec] = []
     ) {
         self.megapixels = megapixels
@@ -216,6 +226,8 @@ struct GearSpecs: Codable, Hashable, Sendable {
         self.material = material
         self.colorTempRange = colorTempRange
         self.polarPattern = polarPattern
+        self.chipset = chipset
+        self.displaySize = displaySize
         self.customSpecs = customSpecs
     }
 
@@ -254,6 +266,8 @@ struct GearSpecs: Codable, Hashable, Sendable {
         material = try c.decodeIfPresent(String.self, forKey: .material) ?? ""
         colorTempRange = try c.decodeIfPresent(String.self, forKey: .colorTempRange) ?? ""
         polarPattern = try c.decodeIfPresent(String.self, forKey: .polarPattern) ?? ""
+        chipset = try c.decodeIfPresent(String.self, forKey: .chipset) ?? ""
+        displaySize = try c.decodeIfPresent(String.self, forKey: .displaySize) ?? ""
         customSpecs = try c.decodeIfPresent([GearCustomSpec].self, forKey: .customSpecs) ?? []
     }
 
@@ -295,6 +309,8 @@ struct GearSpecs: Codable, Hashable, Sendable {
             && material.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && colorTempRange.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && polarPattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && chipset.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && displaySize.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !validCustom
     }
 
@@ -421,6 +437,9 @@ struct GearSpecs: Codable, Hashable, Sendable {
             }
 
         case .storage:
+            if !cardType.isEmpty {
+                chips.append(cardType)
+            }
             if let capacityDisplay {
                 chips.append(capacityDisplay)
             }
@@ -429,6 +448,23 @@ struct GearSpecs: Codable, Hashable, Sendable {
             }
             if let readSpeedMBs, readSpeedMBs > 0 {
                 chips.append("\(readSpeedMBs) MB/s")
+            }
+
+        case .tablets:
+            if !displaySize.isEmpty {
+                chips.append(displaySize)
+            }
+            if !chipset.isEmpty {
+                chips.append(chipset)
+            }
+            if !interfaceType.isEmpty {
+                chips.append(interfaceType)
+            }
+            if let capacityDisplay {
+                chips.append(capacityDisplay)
+            }
+            if let energyCapacityWh, energyCapacityWh > 0 {
+                chips.append("\(Self.formatDecimal(energyCapacityWh, maxFractionDigits: 1)) Wh")
             }
 
         case .support:
@@ -545,10 +581,19 @@ struct GearSpecs: Codable, Hashable, Sendable {
             append("Max Output", maxOutputWatts.map { "\($0) W" }, key: "watts")
 
         case .storage:
+            append("Supported Cards", cardType, key: "cardType")
             append("Capacity", capacityDisplay, key: "capacity")
             append("Interface", interfaceType, key: "interface")
             append("Max Read Speed", readSpeedMBs.map { "\($0) MB/s" }, key: "read")
             append("Max Write Speed", writeSpeedMBs.map { "\($0) MB/s" }, key: "write")
+
+        case .tablets:
+            append("Chip", chipset, key: "chipset")
+            append("Display", displaySize, key: "displaySize")
+            append("Port / Interface", interfaceType, key: "interface")
+            append("Storage Capacity", capacityDisplay, key: "capacity")
+            append("Battery Energy", energyCapacityWh.map { "\(Self.formatDecimal($0, maxFractionDigits: 1)) Wh" }, key: "wh")
+            append("Release Year", releaseYear.map(String.init), key: "year")
 
         case .support:
             append("Material", material, key: "material")
@@ -586,6 +631,8 @@ struct GearSpecs: Codable, Hashable, Sendable {
         append("Capacity (mAh)", capacityMAh.map { "\($0) mAh" }, key: "mah")
         append("Energy Capacity", energyCapacityWh.map { "\(Self.formatDecimal($0, maxFractionDigits: 1)) Wh" }, key: "wh")
         append("Max Output", maxOutputWatts.map { "\($0) W" }, key: "watts")
+        append("Chip", chipset, key: "chipset")
+        append("Display", displaySize, key: "displaySize")
 
         for custom in customSpecs {
             let label = custom.label.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -615,7 +662,7 @@ struct GearSpecs: Codable, Hashable, Sendable {
         tokens.append(contentsOf: [
             mountSystem, sensorFormat, cardSlots, batteryModel,
             cardType, speedClass, interfaceType, batteryType,
-            material, colorTempRange, polarPattern
+            material, colorTempRange, polarPattern, chipset, displaySize
         ])
         for custom in customSpecs {
             tokens.append(custom.label)
@@ -735,6 +782,12 @@ struct GearItem: Identifiable, Codable, Hashable, Sendable {
         brand = try c.decodeIfPresent(String.self, forKey: .brand) ?? ""
         catalogID = try c.decodeIfPresent(UUID.self, forKey: .catalogID)
         specs = try c.decodeIfPresent(GearSpecs.self, forKey: .specs) ?? GearSpecs()
+    }
+
+    var searchableText: String {
+        [brand, name, category.title, notes, specs.searchableText]
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .joined(separator: " ")
     }
 }
 
@@ -1077,7 +1130,7 @@ final class GearPlannerStore: ObservableObject {
     }
 
     var catalogEntries: [GearCatalogEntry] {
-        let builtIn = SonyGearDatabase.allEntries.compactMap { base -> GearCatalogEntry? in
+        let builtIn = BuiltInGearDatabase.allEntries.compactMap { base -> GearCatalogEntry? in
             if deletedBuiltInCatalogIDs.contains(base.id) {
                 return nil
             }
@@ -1089,11 +1142,11 @@ final class GearPlannerStore: ObservableObject {
     // MARK: - Editable Gear Database
 
     func builtInCatalogEntry(id: UUID) -> GearCatalogEntry? {
-        SonyGearDatabase.byID[id]
+        BuiltInGearDatabase.byID[id]
     }
 
     func isBuiltInCatalogEntry(_ id: UUID) -> Bool {
-        SonyGearDatabase.byID[id] != nil
+        BuiltInGearDatabase.byID[id] != nil
     }
 
     func isModifiedBuiltInCatalogEntry(_ id: UUID) -> Bool {
@@ -1113,7 +1166,7 @@ final class GearPlannerStore: ObservableObject {
         normalized.defaultQuantity = max(1, entry.defaultQuantity)
         normalized.weightGrams = entry.weightGrams.flatMap { $0 > 0 ? $0 : nil }
 
-        if let base = SonyGearDatabase.byID[normalized.id] {
+        if let base = BuiltInGearDatabase.byID[normalized.id] {
             normalized.isBuiltIn = true
             deletedBuiltInCatalogIDs.remove(normalized.id)
             if normalized == base {
