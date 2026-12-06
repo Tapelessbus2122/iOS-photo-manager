@@ -19,7 +19,7 @@ permissions:
   actions: read
 
 env:
-  VERSION: "1.11.2"
+  VERSION: "1.12.0"
 
 jobs:
   check:
@@ -317,3 +317,9 @@ jobs:
             - Non-destructive quick RAW/photo adjustments (Exposure, Temp, Tint, Highlights, Shadows, Contrast, Saturation, Straighten, Crop Aspect) with Copy/Paste, XMP crs:* export, adjusted JPEG export, and an adaptive iPad Pro culling workspace with bottom filmstrip and hardware keyboard shortcuts
             - Gear Planner detailed specifications (camera MP/burst/mount/IBIS, lens focal range/aperture/filter/OSS, card type/capacity/read-write speed, battery mAh & power-bank Wh with airline limits, custom key-value specs) and an editable built-in Sony Gear Database (α7 through α7R VI & α1 II, first-party lenses, batteries, and memory cards)
             - Expanded editable Gear Database (346 items) with PGYTECH CreateMate card readers, Tamron & Sigma Sony E-mount lenses, Lexar CFexpress/SD/microSD memory cards, and Apple iPads (2019–2026) under Tablets & iPads, plus multi-attribute spec filtering in both the Database and Gear Locker (focal length, aperture, MP, burst fps, brand, mount, card type/interface/speed, storage size, battery mAh/Wh, chipset, and weight)
+            - Expanded Built-In Gear Database to 423 items (+23 Power Banks across Anker/UGREEN/Nitecore/Sharge/Baseus/INIU, +10 DJI Osmo Action 1–6 cameras/batteries/case, +44 SanDisk/ProGrade/Angelbird/Samsung/Kingston memory cards)
+            - Gear Kit Intelligence & Airline Battery Checks (battery/mount/slot/reader matching, >100/>160 Wh FAA safety alerts, burst bottleneck warnings, carry-on weight limit, RAW/HEIF/JPEG shot capacity) plus Gear Locker serial numbers, values & Insurance CSV export
+            - App-wide `.HEIF`/`.HIF` support alongside `.HEIC`, optional RAW + companion pairing (default Off, persisted) with synced ratings/tags/adjustments/renames and safe cleanup (`Rejected`, `Orphan XMP`, `Keep RAW Only`)
+            - Motorsport Grid Coverage (`Covered 4★+`, `Needs Keeper`, `Missing`, `DNS`) & async EXIF Gear Stats, Transfer Audit History (CSV/JSON), Dual-Destination Backups, Storage Breakdown with backup verification badges, and portable secret-free App Backup Snapshot JSON
+            - Trackside & Shoot Sun/Light Planner (42 offline global race circuits, Apple Maps search, optional "Use My Location", Hybrid Satellite default, live solar/sunrise/sunset/shadow/aim rays, multi-day & session time jumps, Moon rise/set/phase, Sort by Best Light, and twilight/night Kit Intelligence tips)
+            - Gear-Aware Field Calculators (Motorsport Panning & Freeze, visual 3:2 Subject Framing Simulator with 2-lens compare, Depth of Field & Hyperfocal with diffraction alerts, Stackable ND + Live Keep-Awake Bulb Timer, and IBIS / Astro NPF Rule) linked to Gear Checklists and Trackside pins

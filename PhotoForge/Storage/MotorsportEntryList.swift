@@ -6,17 +6,20 @@ struct MotorsportRosterEntry: Codable, Identifiable, Equatable, Hashable, Sendab
     var driver: String
     var team: String
     var carClass: String
+    var isWithdrawn: Bool
 
     init(id: UUID = UUID(),
          carNumber: String,
          driver: String = "",
          team: String = "",
-         carClass: String = "") {
+         carClass: String = "",
+         isWithdrawn: Bool = false) {
         self.id = id
         self.carNumber = carNumber.trimmingCharacters(in: .whitespacesAndNewlines)
         self.driver = driver.trimmingCharacters(in: .whitespacesAndNewlines)
         self.team = team.trimmingCharacters(in: .whitespacesAndNewlines)
         self.carClass = carClass.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.isWithdrawn = isWithdrawn
     }
 
     init(from decoder: Decoder) throws {
@@ -30,6 +33,7 @@ struct MotorsportRosterEntry: Codable, Identifiable, Equatable, Hashable, Sendab
             .trimmingCharacters(in: .whitespacesAndNewlines)
         carClass = (try container.decodeIfPresent(String.self, forKey: .carClass) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        isWithdrawn = try container.decodeIfPresent(Bool.self, forKey: .isWithdrawn) ?? false
     }
 
     var normalizedCarNumber: String {
@@ -115,6 +119,7 @@ enum MotorsportEntryListParser {
                 if !item.driver.isEmpty { current.driver = item.driver }
                 if !item.team.isEmpty { current.team = item.team }
                 if !item.carClass.isEmpty { current.carClass = item.carClass }
+                if item.isWithdrawn { current.isWithdrawn = true }
                 byKey[key] = current
             } else {
                 byKey[key] = MotorsportRosterEntry(
@@ -122,7 +127,8 @@ enum MotorsportEntryListParser {
                     carNumber: cleanNumber,
                     driver: item.driver,
                     team: item.team,
-                    carClass: item.carClass
+                    carClass: item.carClass,
+                    isWithdrawn: item.isWithdrawn
                 )
             }
         }

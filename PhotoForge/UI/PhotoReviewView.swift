@@ -109,7 +109,7 @@ enum PhotoAnnotationStore {
             let name = RemotePath.lastComponent(path)
             let ext = URL(fileURLWithPath: name).pathExtension.uppercased()
             guard ["DNG", "CR2", "CR3", "NEF", "ARW", "RAF", "ORF", "RW2",
-                   "TIF", "TIFF", "JPG", "JPEG", "HEIC", "PNG"].contains(ext) else { return nil }
+                   "TIF", "TIFF", "JPG", "JPEG", "HEIC", "HEIF", "HIF", "PNG"].contains(ext) else { return nil }
             return RemoteItem(name: name, path: path, isDirectory: false, size: 0, modified: nil)
         }
     }
@@ -1453,6 +1453,41 @@ struct PhotoReviewView: View {
             updated.adjustments = adjustments.isIdentity ? nil : adjustments
             try PhotoAnnotationStore.save(updated, for: item, in: location)
             annotation = updated
+            if PhotoPairingPreferences.shared.groupRawCompanionPairs,
+               location.isLocalFilesystem,
+               (PhotoFileFormat.isRAW(item.name) || PhotoFileFormat.isCompanion(item.name)),
+               let itemURL = try? LocalStore.localURL(path: item.path, in: location) {
+                let folderURL = itemURL.deletingLastPathComponent()
+                let parentRemotePath = RemotePath.parent(of: item.path)
+                let stemLower = PhotoFileFormat.stem(of: item.name).lowercased()
+                let siblings = (try? FileManager.default.contentsOfDirectory(
+                    at: folderURL,
+                    includingPropertiesForKeys: nil,
+                    options: [.skipsHiddenFiles]
+                )) ?? []
+                var siblingUpdates: [(item: RemoteItem, annotation: PhotoAnnotation)] = []
+                for url in siblings where !url.hasDirectoryPath {
+                    let name = url.lastPathComponent
+                    guard name.lowercased() != item.name.lowercased(),
+                          (PhotoFileFormat.isRAW(name) || PhotoFileFormat.isCompanion(name)),
+                          PhotoFileFormat.stem(of: name).lowercased() == stemLower else {
+                        continue
+                    }
+                    let siblingPath = RemotePath.join(parentRemotePath, name)
+                    let siblingItem = RemoteItem(name: name, path: siblingPath, isDirectory: false, size: 0, modified: nil)
+                    var siblingAnnotation = PhotoAnnotationStore.annotation(for: siblingItem, in: location)
+                    siblingAnnotation.rating = updated.rating
+                    siblingAnnotation.rejected = updated.rejected
+                    siblingAnnotation.driver = updated.driver
+                    siblingAnnotation.carNumber = updated.carNumber
+                    siblingAnnotation.corner = updated.corner
+                    siblingAnnotation.adjustments = updated.adjustments
+                    siblingUpdates.append((item: siblingItem, annotation: siblingAnnotation))
+                }
+                if !siblingUpdates.isEmpty {
+                    try PhotoAnnotationStore.save(siblingUpdates, in: location)
+                }
+            }
             if !silentMessage {
                 saveMessage = "Saved."
             }

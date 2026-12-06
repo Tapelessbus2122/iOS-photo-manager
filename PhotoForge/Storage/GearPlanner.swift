@@ -1,3 +1,4 @@
+import CoreLocation
 import Foundation
 import SwiftUI
 
@@ -747,6 +748,10 @@ struct GearItem: Identifiable, Codable, Hashable, Sendable {
     var brand: String = ""
     var catalogID: UUID? = nil
     var specs: GearSpecs = GearSpecs()
+    var serialNumber: String = ""
+    var purchaseDate: Date? = nil
+    var purchasePrice: Double? = nil
+    var currencyCode: String = "USD"
 
     init(id: UUID = UUID(),
          name: String,
@@ -757,7 +762,11 @@ struct GearItem: Identifiable, Codable, Hashable, Sendable {
          isEssential: Bool = false,
          brand: String = "",
          catalogID: UUID? = nil,
-         specs: GearSpecs = GearSpecs()) {
+         specs: GearSpecs = GearSpecs(),
+         serialNumber: String = "",
+         purchaseDate: Date? = nil,
+         purchasePrice: Double? = nil,
+         currencyCode: String = "USD") {
         self.id = id
         self.name = name
         self.category = category
@@ -768,6 +777,11 @@ struct GearItem: Identifiable, Codable, Hashable, Sendable {
         self.brand = brand
         self.catalogID = catalogID
         self.specs = specs
+        self.serialNumber = serialNumber
+        self.purchaseDate = purchaseDate
+        self.purchasePrice = purchasePrice.flatMap { $0 >= 0 ? $0 : nil }
+        let trimmedCurrency = currencyCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        self.currencyCode = trimmedCurrency.isEmpty ? "USD" : trimmedCurrency
     }
 
     init(from decoder: Decoder) throws {
@@ -782,10 +796,22 @@ struct GearItem: Identifiable, Codable, Hashable, Sendable {
         brand = try c.decodeIfPresent(String.self, forKey: .brand) ?? ""
         catalogID = try c.decodeIfPresent(UUID.self, forKey: .catalogID)
         specs = try c.decodeIfPresent(GearSpecs.self, forKey: .specs) ?? GearSpecs()
+        serialNumber = try c.decodeIfPresent(String.self, forKey: .serialNumber) ?? ""
+        purchaseDate = try c.decodeIfPresent(Date.self, forKey: .purchaseDate)
+        purchasePrice = try c.decodeIfPresent(Double.self, forKey: .purchasePrice).flatMap { $0 >= 0 ? $0 : nil }
+        let decodedCurrency = (try c.decodeIfPresent(String.self, forKey: .currencyCode) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+        currencyCode = decodedCurrency.isEmpty ? "USD" : decodedCurrency
+    }
+
+    var totalInsuredValue: Double {
+        guard let purchasePrice, purchasePrice > 0 else { return 0 }
+        return purchasePrice * Double(max(1, defaultQuantity))
     }
 
     var searchableText: String {
-        [brand, name, category.title, notes, specs.searchableText]
+        [brand, name, category.title, notes, serialNumber, specs.searchableText]
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .joined(separator: " ")
     }
@@ -954,6 +980,68 @@ struct GearPackingList: Identifiable, Codable, Hashable, Sendable {
     var entries: [GearChecklistEntry] = []
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
+    var maxBagWeightGrams: Int? = nil
+    var locationLatitude: Double? = nil
+    var locationLongitude: Double? = nil
+    var timeZoneIdentifier: String? = nil
+    var defaultAimBearingDegrees: Double? = nil
+
+    init(id: UUID = UUID(),
+         title: String,
+         shootDate: Date? = nil,
+         location: String = "",
+         linkedMotorsportEventID: UUID? = nil,
+         notes: String = "",
+         entries: [GearChecklistEntry] = [],
+         createdAt: Date = Date(),
+         updatedAt: Date = Date(),
+         maxBagWeightGrams: Int? = nil,
+         locationLatitude: Double? = nil,
+         locationLongitude: Double? = nil,
+         timeZoneIdentifier: String? = nil,
+         defaultAimBearingDegrees: Double? = nil) {
+        self.id = id
+        self.title = title
+        self.shootDate = shootDate
+        self.location = location
+        self.linkedMotorsportEventID = linkedMotorsportEventID
+        self.notes = notes
+        self.entries = entries
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.maxBagWeightGrams = maxBagWeightGrams.flatMap { $0 > 0 ? $0 : nil }
+        self.locationLatitude = locationLatitude
+        self.locationLongitude = locationLongitude
+        self.timeZoneIdentifier = timeZoneIdentifier
+        self.defaultAimBearingDegrees = defaultAimBearingDegrees.map { SolarLunarCalculator.normalizedDegrees($0) }
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        title = try c.decode(String.self, forKey: .title)
+        shootDate = try c.decodeIfPresent(Date.self, forKey: .shootDate)
+        location = try c.decodeIfPresent(String.self, forKey: .location) ?? ""
+        linkedMotorsportEventID = try c.decodeIfPresent(UUID.self, forKey: .linkedMotorsportEventID)
+        notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
+        entries = try c.decodeIfPresent([GearChecklistEntry].self, forKey: .entries) ?? []
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        maxBagWeightGrams = try c.decodeIfPresent(Int.self, forKey: .maxBagWeightGrams).flatMap { $0 > 0 ? $0 : nil }
+        locationLatitude = try c.decodeIfPresent(Double.self, forKey: .locationLatitude)
+        locationLongitude = try c.decodeIfPresent(Double.self, forKey: .locationLongitude)
+        timeZoneIdentifier = try c.decodeIfPresent(String.self, forKey: .timeZoneIdentifier)
+        defaultAimBearingDegrees = try c.decodeIfPresent(Double.self, forKey: .defaultAimBearingDegrees)
+    }
+
+    var locationCoordinate: CLLocationCoordinate2D? {
+        guard let locationLatitude, let locationLongitude,
+              (-90...90).contains(locationLatitude),
+              (-180...180).contains(locationLongitude) else {
+            return nil
+        }
+        return CLLocationCoordinate2D(latitude: locationLatitude, longitude: locationLongitude)
+    }
 
     var totalCount: Int { entries.count }
     var packedCount: Int { entries.filter(\.isPacked).count }
@@ -1254,6 +1342,10 @@ final class GearPlannerStore: ObservableObject {
         normalized.notes = item.notes.trimmingCharacters(in: .whitespacesAndNewlines)
         normalized.defaultQuantity = max(1, item.defaultQuantity)
         normalized.weightGrams = item.weightGrams.flatMap { $0 > 0 ? $0 : nil }
+        normalized.serialNumber = item.serialNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+        normalized.purchasePrice = item.purchasePrice.flatMap { $0 >= 0 ? $0 : nil }
+        let trimmedCurrency = item.currencyCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        normalized.currencyCode = trimmedCurrency.isEmpty ? "USD" : trimmedCurrency
         if let index = inventory.firstIndex(where: { $0.id == normalized.id }) {
             inventory[index] = normalized
         } else {
@@ -1268,6 +1360,70 @@ final class GearPlannerStore: ObservableObject {
         persist()
     }
 
+    var totalInsuredValueByCurrency: [(currency: String, total: Double)] {
+        var totals: [String: Double] = [:]
+        for item in inventory {
+            let value = item.totalInsuredValue
+            guard value > 0 else { continue }
+            let code = item.currencyCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            let key = code.isEmpty ? "USD" : code
+            totals[key, default: 0] += value
+        }
+        return totals
+            .map { (currency: $0.key, total: $0.value) }
+            .sorted { lhs, rhs in
+                if lhs.total != rhs.total { return lhs.total > rhs.total }
+                return lhs.currency < rhs.currency
+            }
+    }
+
+    func exportInsuranceCSV() throws -> URL {
+        let dateFormatter = DateFormatter()
+        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
+        dateFormatter.dateFormat = "yyyy-MM-dd"
+
+        var rows: [String] = [
+            "Brand,Name,Category,Quantity,Serial Number,Purchase Date,Unit Price,Total Value,Currency,Weight (g),Specs,Notes"
+        ]
+
+        for item in inventory {
+            let unitPrice = item.purchasePrice.map { String(format: "%.2f", $0) } ?? ""
+            let totalValue = item.totalInsuredValue > 0 ? String(format: "%.2f", item.totalInsuredValue) : ""
+            let purchaseDate = item.purchaseDate.map { dateFormatter.string(from: $0) } ?? ""
+            let weight = item.weightGrams.map(String.init) ?? ""
+            let specsText = item.specs.inlineSummary(for: item.category, maxItems: 8)
+            let columns: [String] = [
+                item.brand,
+                item.name,
+                item.category.title,
+                String(max(1, item.defaultQuantity)),
+                item.serialNumber,
+                purchaseDate,
+                unitPrice,
+                totalValue,
+                item.currencyCode,
+                weight,
+                specsText,
+                item.notes
+            ]
+            rows.append(columns.map(Self.escapeCSVField).joined(separator: ","))
+        }
+
+        let csv = rows.joined(separator: "\n") + "\n"
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PhotoForge-GearInsurance.csv")
+        try Data(csv.utf8).write(to: url, options: .atomic)
+        return url
+    }
+
+    private static func escapeCSVField(_ field: String) -> String {
+        if field.contains(",") || field.contains("\"") || field.contains("\n") || field.contains("\r") {
+            let doubled = field.replacingOccurrences(of: "\"", with: "\"\"")
+            return "\"\(doubled)\""
+        }
+        return field
+    }
+
     // MARK: - Packing Lists
 
     @discardableResult
@@ -1277,7 +1433,12 @@ final class GearPlannerStore: ObservableObject {
                     linkedMotorsportEventID: UUID? = nil,
                     fromTemplate template: GearKitTemplate? = nil,
                     includeAllInventory: Bool = false,
-                    essentialsOnly: Bool = false) -> GearPackingList {
+                    essentialsOnly: Bool = false,
+                    maxBagWeightGrams: Int? = nil,
+                    locationLatitude: Double? = nil,
+                    locationLongitude: Double? = nil,
+                    timeZoneIdentifier: String? = nil,
+                    defaultAimBearingDegrees: Double? = nil) -> GearPackingList {
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedTitle = trimmedTitle.isEmpty ? "Shoot Checklist" : trimmedTitle
 
@@ -1310,7 +1471,12 @@ final class GearPlannerStore: ObservableObject {
             linkedMotorsportEventID: linkedMotorsportEventID,
             entries: entries,
             createdAt: now,
-            updatedAt: now
+            updatedAt: now,
+            maxBagWeightGrams: maxBagWeightGrams,
+            locationLatitude: locationLatitude,
+            locationLongitude: locationLongitude,
+            timeZoneIdentifier: timeZoneIdentifier,
+            defaultAimBearingDegrees: defaultAimBearingDegrees
         )
         lists.insert(list, at: 0)
         persist()
@@ -1322,7 +1488,11 @@ final class GearPlannerStore: ObservableObject {
                         shootDate: Date?,
                         location: String,
                         linkedMotorsportEventID: UUID?,
-                        notes: String) {
+                        notes: String,
+                        maxBagWeightGrams: Int? = nil,
+                        locationLatitude: Double? = nil,
+                        locationLongitude: Double? = nil,
+                        timeZoneIdentifier: String? = nil) {
         guard let index = lists.firstIndex(where: { $0.id == id }) else { return }
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         lists[index].title = trimmedTitle.isEmpty ? lists[index].title : trimmedTitle
@@ -1330,6 +1500,33 @@ final class GearPlannerStore: ObservableObject {
         lists[index].location = location.trimmingCharacters(in: .whitespacesAndNewlines)
         lists[index].linkedMotorsportEventID = linkedMotorsportEventID
         lists[index].notes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        lists[index].maxBagWeightGrams = maxBagWeightGrams.flatMap { $0 > 0 ? $0 : nil }
+        if let locationLatitude, let locationLongitude {
+            lists[index].locationLatitude = locationLatitude
+            lists[index].locationLongitude = locationLongitude
+            lists[index].timeZoneIdentifier = timeZoneIdentifier
+        }
+        lists[index].updatedAt = Date()
+        persist()
+    }
+
+    func updateListLightSettings(id: UUID,
+                                 location: String? = nil,
+                                 latitude: Double?,
+                                 longitude: Double?,
+                                 timeZoneIdentifier: String?,
+                                 aimBearingDegrees: Double?) {
+        guard let index = lists.firstIndex(where: { $0.id == id }) else { return }
+        if let location {
+            let trimmed = location.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                lists[index].location = trimmed
+            }
+        }
+        lists[index].locationLatitude = latitude
+        lists[index].locationLongitude = longitude
+        lists[index].timeZoneIdentifier = timeZoneIdentifier
+        lists[index].defaultAimBearingDegrees = aimBearingDegrees.map { SolarLunarCalculator.normalizedDegrees($0) }
         lists[index].updatedAt = Date()
         persist()
     }
@@ -1367,7 +1564,12 @@ final class GearPlannerStore: ObservableObject {
             notes: existing.notes,
             entries: copiedEntries,
             createdAt: now,
-            updatedAt: now
+            updatedAt: now,
+            maxBagWeightGrams: existing.maxBagWeightGrams,
+            locationLatitude: existing.locationLatitude,
+            locationLongitude: existing.locationLongitude,
+            timeZoneIdentifier: existing.timeZoneIdentifier,
+            defaultAimBearingDegrees: existing.defaultAimBearingDegrees
         )
         lists.insert(copy, at: 0)
         persist()
@@ -1502,7 +1704,11 @@ final class GearPlannerStore: ObservableObject {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let snapshot = try decoder.decode(GearPlannerSnapshot.self, from: data)
+        return importSnapshot(snapshot)
+    }
 
+    @discardableResult
+    func importSnapshot(_ snapshot: GearPlannerSnapshot) -> GearImportSummary {
         let existingInventoryIDs = Set(inventory.map(\.id))
         var addedInventory = 0
         for item in snapshot.inventory where !existingInventoryIDs.contains(item.id) {
@@ -1556,7 +1762,7 @@ final class GearPlannerStore: ObservableObject {
 
     // MARK: - Persistence
 
-    private func currentSnapshot() -> GearPlannerSnapshot {
+    func currentSnapshot() -> GearPlannerSnapshot {
         GearPlannerSnapshot(
             version: 2,
             inventory: inventory,

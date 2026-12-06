@@ -25,7 +25,7 @@ struct RootView: View {
 
     private static let supportedImageExtensions: Set<String> = [
         "DNG", "CR2", "CR3", "NEF", "ARW", "RAF", "ORF", "RW2",
-        "TIF", "TIFF", "JPG", "JPEG", "HEIC", "PNG"
+        "TIF", "TIFF", "JPG", "JPEG", "HEIC", "HEIF", "HIF", "PNG"
     ]
 
     var body: some View {

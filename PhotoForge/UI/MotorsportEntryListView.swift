@@ -75,13 +75,19 @@ struct MotorsportEntryListView: View {
                                         .foregroundStyle(Color.black.opacity(0.86))
                                         .padding(.horizontal, 9)
                                         .padding(.vertical, 5)
-                                        .background(Capsule().fill(Theme.accent))
+                                        .background(Capsule().fill(entry.isWithdrawn ? Theme.textSecondary : Theme.accent))
 
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(entry.driver.isEmpty ? "Driver not set" : entry.driver)
-                                            .font(.system(size: 14, weight: .semibold, design: .rounded))
-                                            .foregroundStyle(entry.driver.isEmpty ? Theme.textSecondary : Theme.textPrimary)
-                                            .lineLimit(1)
+                                        HStack(spacing: 6) {
+                                            Text(entry.driver.isEmpty ? "Driver not set" : entry.driver)
+                                                .font(.system(size: 14, weight: .semibold, design: .rounded))
+                                                .foregroundStyle(entry.isWithdrawn || entry.driver.isEmpty ? Theme.textSecondary : Theme.textPrimary)
+                                                .strikethrough(entry.isWithdrawn, color: Theme.textSecondary)
+                                                .lineLimit(1)
+                                            if entry.isWithdrawn {
+                                                Pill(text: "DNS", tone: Theme.danger)
+                                            }
+                                        }
 
                                         let subtitle = [entry.carClass, entry.team]
                                             .filter { !$0.isEmpty }
@@ -109,6 +115,13 @@ struct MotorsportEntryListView: View {
                                 } label: {
                                     Label("Delete", systemImage: "trash")
                                 }
+                                Button {
+                                    toggleWithdrawn(entry)
+                                } label: {
+                                    Label(entry.isWithdrawn ? "Restore" : "DNS",
+                                          systemImage: entry.isWithdrawn ? "checkmark.circle" : "nosign")
+                                }
+                                .tint(entry.isWithdrawn ? Theme.success : .orange)
                             }
                         }
                     } header: {
@@ -233,6 +246,14 @@ struct MotorsportEntryListView: View {
         }
     }
 
+    private func toggleWithdrawn(_ entry: MotorsportRosterEntry) {
+        do {
+            try library.setRosterEntryWithdrawn(!entry.isWithdrawn, id: entry.id)
+        } catch {
+            alertMessage = error.localizedDescription
+        }
+    }
+
     private func deleteEntry(_ entry: MotorsportRosterEntry) {
         do {
             try library.deleteRosterEntry(id: entry.id)
@@ -249,6 +270,7 @@ private struct RosterEntryEditorSheet: View {
     @State private var driver: String
     @State private var carClass: String
     @State private var team: String
+    @State private var isWithdrawn: Bool
 
     private let existingID: UUID?
     let onSave: (MotorsportRosterEntry) -> Void
@@ -259,6 +281,7 @@ private struct RosterEntryEditorSheet: View {
         _driver = State(initialValue: entry?.driver ?? "")
         _carClass = State(initialValue: entry?.carClass ?? "")
         _team = State(initialValue: entry?.team ?? "")
+        _isWithdrawn = State(initialValue: entry?.isWithdrawn ?? false)
         self.onSave = onSave
     }
 
@@ -279,6 +302,7 @@ private struct RosterEntryEditorSheet: View {
                         .textInputAutocapitalization(.characters)
                     TextField("Team / Entrant", text: $team)
                         .textInputAutocapitalization(.words)
+                    Toggle("DNS / Withdrawn", isOn: $isWithdrawn)
                 }
             }
             .scrollContentBackground(.hidden)
@@ -296,7 +320,8 @@ private struct RosterEntryEditorSheet: View {
                             carNumber: cleanedNumber,
                             driver: driver,
                             team: team,
-                            carClass: carClass
+                            carClass: carClass,
+                            isWithdrawn: isWithdrawn
                         )
                         onSave(entry)
                         dismiss()

@@ -1,0 +1,249 @@
+import Foundation
+
+struct PhotoForgeAppSnapshot: Codable {
+    static let formatIdentifier = "com.tapelessbus.photoforge.app-snapshot"
+    static let currentSchemaVersion = 1
+
+    var format: String = Self.formatIdentifier
+    var schemaVersion: Int = Self.currentSchemaVersion
+    var exportedAt: Date = Date()
+    var appVersion: String = "1.11.2"
+    var gearPlanner: GearPlannerSnapshot? = nil
+    var motorsportProfile: MotorsportProfile? = nil
+    var motorsportMetadataPresets: [MotorsportMetadataPreset] = []
+    var backupPresets: [BackupPreset] = []
+    var transferHistory: [TransferHistoryEntry] = []
+    var serverProfiles: [ServerProfile] = []
+    var appearance: AppearancePreferencesSnapshot? = nil
+    var groupRawCompanionPairs: Bool? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case format, schemaVersion, exportedAt, appVersion
+        case gearPlanner, motorsportProfile, motorsportMetadataPresets
+        case backupPresets, transferHistory, serverProfiles
+        case appearance, groupRawCompanionPairs
+    }
+
+    init(
+        format: String = Self.formatIdentifier,
+        schemaVersion: Int = Self.currentSchemaVersion,
+        exportedAt: Date = Date(),
+        appVersion: String = "1.11.2",
+        gearPlanner: GearPlannerSnapshot? = nil,
+        motorsportProfile: MotorsportProfile? = nil,
+        motorsportMetadataPresets: [MotorsportMetadataPreset] = [],
+        backupPresets: [BackupPreset] = [],
+        transferHistory: [TransferHistoryEntry] = [],
+        serverProfiles: [ServerProfile] = [],
+        appearance: AppearancePreferencesSnapshot? = nil,
+        groupRawCompanionPairs: Bool? = nil
+    ) {
+        self.format = format
+        self.schemaVersion = schemaVersion
+        self.exportedAt = exportedAt
+        self.appVersion = appVersion
+        self.gearPlanner = gearPlanner
+        self.motorsportProfile = motorsportProfile
+        self.motorsportMetadataPresets = motorsportMetadataPresets
+        self.backupPresets = backupPresets
+        self.transferHistory = transferHistory
+        self.serverProfiles = serverProfiles
+        self.appearance = appearance
+        self.groupRawCompanionPairs = groupRawCompanionPairs
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        format = try container.decodeIfPresent(String.self, forKey: .format) ?? Self.formatIdentifier
+        schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? Self.currentSchemaVersion
+        exportedAt = try container.decodeIfPresent(Date.self, forKey: .exportedAt) ?? Date()
+        appVersion = try container.decodeIfPresent(String.self, forKey: .appVersion) ?? "1.11.2"
+        gearPlanner = try container.decodeIfPresent(GearPlannerSnapshot.self, forKey: .gearPlanner)
+        motorsportProfile = try container.decodeIfPresent(MotorsportProfile.self, forKey: .motorsportProfile)
+        motorsportMetadataPresets = try container.decodeIfPresent([MotorsportMetadataPreset].self, forKey: .motorsportMetadataPresets) ?? []
+        backupPresets = try container.decodeIfPresent([BackupPreset].self, forKey: .backupPresets) ?? []
+        transferHistory = try container.decodeIfPresent([TransferHistoryEntry].self, forKey: .transferHistory) ?? []
+        serverProfiles = try container.decodeIfPresent([ServerProfile].self, forKey: .serverProfiles) ?? []
+        appearance = try container.decodeIfPresent(AppearancePreferencesSnapshot.self, forKey: .appearance)
+        groupRawCompanionPairs = try container.decodeIfPresent(Bool.self, forKey: .groupRawCompanionPairs)
+    }
+
+    func validate() throws {
+        guard format == Self.formatIdentifier else {
+            throw RemoteError.protocolError("This file is not a PhotoForge App Backup Snapshot.")
+        }
+        guard (1...Self.currentSchemaVersion).contains(schemaVersion) else {
+            throw RemoteError.protocolError("This PhotoForge App Backup Snapshot version (\(schemaVersion)) is newer than this app supports.")
+        }
+        if let motorsportProfile {
+            try motorsportProfile.validate()
+        }
+    }
+}
+
+struct AppBackupSnapshotImportSummary: Equatable, Sendable {
+    var gearSummary: GearImportSummary = GearImportSummary(
+        addedInventory: 0,
+        addedTemplates: 0,
+        addedLists: 0,
+        addedCatalogEntries: 0
+    )
+    var motorsportSummary: MotorsportProfileImportSummary? = nil
+    var metadataPresetsMerged: Int = 0
+    var backupPresetsMerged: Int = 0
+    var transferHistoryMerged: Int = 0
+    var serverProfilesMerged: Int = 0
+    var appliedAppearance: Bool = false
+    var appliedPairingPreference: Bool = false
+
+    var message: String {
+        var parts: [String] = []
+        let gearTotal = gearSummary.addedInventory + gearSummary.addedTemplates + gearSummary.addedLists + gearSummary.addedCatalogEntries
+        if gearTotal > 0 {
+            parts.append("Gear Planner (+\(gearSummary.addedInventory) items, +\(gearSummary.addedLists) kits, +\(gearSummary.addedCatalogEntries) catalog)")
+        }
+        if let ms = motorsportSummary {
+            parts.append("Motorsport (+\(ms.addedEvents) new events, \(ms.mergedEvents) merged)")
+        }
+        if metadataPresetsMerged > 0 {
+            parts.append("\(metadataPresetsMerged) tag preset\(metadataPresetsMerged == 1 ? "" : "s")")
+        }
+        if backupPresetsMerged > 0 {
+            parts.append("\(backupPresetsMerged) backup preset\(backupPresetsMerged == 1 ? "" : "s")")
+        }
+        if transferHistoryMerged > 0 {
+            parts.append("\(transferHistoryMerged) transfer record\(transferHistoryMerged == 1 ? "" : "s")")
+        }
+        if serverProfilesMerged > 0 {
+            parts.append("\(serverProfilesMerged) server profile\(serverProfilesMerged == 1 ? "" : "s")")
+        }
+        if appliedAppearance {
+            parts.append("theme/appearance")
+        }
+        if appliedPairingPreference {
+            parts.append("RAW+companion preference")
+        }
+        let body = parts.isEmpty
+            ? "Everything in this snapshot was already present."
+            : "Imported: " + parts.joined(separator: ", ") + "."
+        return "\(body)\n\nNote: Server passwords and SSH private keys live in Keychain only and are never stored in snapshots—re-enter credentials on a new device."
+    }
+}
+
+@MainActor
+enum AppBackupSnapshotManager {
+    static func exportSnapshot(
+        gearPlanner: GearPlannerStore,
+        motorsport: MotorsportLibrary,
+        backupPresets: BackupPresetStore,
+        transferHistory: TransferHistoryStore,
+        servers: ServerStore,
+        appearance: AppearanceSettings,
+        pairingPreferences: PhotoPairingPreferences
+    ) throws -> PhotoForgeAppSnapshot {
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.11.2"
+        return PhotoForgeAppSnapshot(
+            exportedAt: Date(),
+            appVersion: appVersion,
+            gearPlanner: gearPlanner.currentSnapshot(),
+            motorsportProfile: try motorsport.makeProfileSnapshot(),
+            motorsportMetadataPresets: motorsport.metadataPresets,
+            backupPresets: backupPresets.presets,
+            transferHistory: transferHistory.entries,
+            serverProfiles: servers.profiles,
+            appearance: appearance.makeSnapshot(),
+            groupRawCompanionPairs: pairingPreferences.groupRawCompanionPairs
+        )
+    }
+
+    static func encodeSnapshot(_ snapshot: PhotoForgeAppSnapshot) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return try encoder.encode(snapshot)
+    }
+
+    static func exportSnapshotFile(
+        gearPlanner: GearPlannerStore = .shared,
+        motorsport: MotorsportLibrary = .shared,
+        backupPresets: BackupPresetStore = .shared,
+        transferHistory: TransferHistoryStore = .shared,
+        servers: ServerStore = .shared,
+        appearance: AppearanceSettings = .shared,
+        pairingPreferences: PhotoPairingPreferences = .shared
+    ) throws -> URL {
+        let snapshot = try exportSnapshot(
+            gearPlanner: gearPlanner,
+            motorsport: motorsport,
+            backupPresets: backupPresets,
+            transferHistory: transferHistory,
+            servers: servers,
+            appearance: appearance,
+            pairingPreferences: pairingPreferences
+        )
+        let data = try encodeSnapshot(snapshot)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PhotoForge-App-Snapshot-\(UUID().uuidString.prefix(6)).json")
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+
+    static func loadSnapshot(from url: URL) throws -> PhotoForgeAppSnapshot {
+        let data = try Data(contentsOf: url)
+        let isoDecoder = JSONDecoder()
+        isoDecoder.dateDecodingStrategy = .iso8601
+        let snapshot: PhotoForgeAppSnapshot
+        if let decoded = try? isoDecoder.decode(PhotoForgeAppSnapshot.self, from: data) {
+            snapshot = decoded
+        } else {
+            snapshot = try JSONDecoder().decode(PhotoForgeAppSnapshot.self, from: data)
+        }
+        try snapshot.validate()
+        return snapshot
+    }
+
+    @discardableResult
+    static func importSnapshot(
+        _ snapshot: PhotoForgeAppSnapshot,
+        gearPlanner: GearPlannerStore,
+        motorsport: MotorsportLibrary,
+        backupPresets: BackupPresetStore,
+        transferHistory: TransferHistoryStore,
+        servers: ServerStore,
+        appearance: AppearanceSettings,
+        pairingPreferences: PhotoPairingPreferences
+    ) throws -> AppBackupSnapshotImportSummary {
+        try snapshot.validate()
+
+        var summary = AppBackupSnapshotImportSummary()
+
+        if let gearSnapshot = snapshot.gearPlanner {
+            summary.gearSummary = gearPlanner.importSnapshot(gearSnapshot)
+        }
+        if let profile = snapshot.motorsportProfile, !profile.events.isEmpty {
+            summary.motorsportSummary = try motorsport.importProfile(profile)
+        }
+        if !snapshot.motorsportMetadataPresets.isEmpty {
+            summary.metadataPresetsMerged = try motorsport.mergeImportedMetadataPresets(snapshot.motorsportMetadataPresets)
+        }
+        if !snapshot.backupPresets.isEmpty {
+            summary.backupPresetsMerged = backupPresets.mergeImported(snapshot.backupPresets)
+        }
+        if !snapshot.transferHistory.isEmpty {
+            summary.transferHistoryMerged = transferHistory.mergeImported(snapshot.transferHistory)
+        }
+        if !snapshot.serverProfiles.isEmpty {
+            summary.serverProfilesMerged = servers.mergeImportedProfiles(snapshot.serverProfiles)
+        }
+        if let appearanceSnapshot = snapshot.appearance {
+            appearance.applySnapshot(appearanceSnapshot)
+            summary.appliedAppearance = true
+        }
+        if let groupPairs = snapshot.groupRawCompanionPairs {
+            pairingPreferences.groupRawCompanionPairs = groupPairs
+            summary.appliedPairingPreference = true
+        }
+
+        return summary
+    }
+}

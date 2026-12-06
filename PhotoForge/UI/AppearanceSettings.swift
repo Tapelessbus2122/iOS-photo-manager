@@ -59,6 +59,37 @@ enum ThemePreset: String, CaseIterable, Identifiable {
     var textSecondary: Color { Color(white: 0.62) }
 }
 
+struct AppearancePreferencesSnapshot: Codable, Equatable, Sendable {
+    var themePreset: ThemePreset
+    var customAccentHex: String?
+    var backgroundOpacity: Double
+    var backgroundBlur: Double
+
+    enum CodingKeys: String, CodingKey {
+        case themePreset, customAccentHex, backgroundOpacity, backgroundBlur
+    }
+
+    init(
+        themePreset: ThemePreset = .carbon,
+        customAccentHex: String? = nil,
+        backgroundOpacity: Double = 0.85,
+        backgroundBlur: Double = 0
+    ) {
+        self.themePreset = themePreset
+        self.customAccentHex = customAccentHex
+        self.backgroundOpacity = backgroundOpacity
+        self.backgroundBlur = backgroundBlur
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        themePreset = try container.decodeIfPresent(ThemePreset.self, forKey: .themePreset) ?? .carbon
+        customAccentHex = try container.decodeIfPresent(String.self, forKey: .customAccentHex)
+        backgroundOpacity = try container.decodeIfPresent(Double.self, forKey: .backgroundOpacity) ?? 0.85
+        backgroundBlur = try container.decodeIfPresent(Double.self, forKey: .backgroundBlur) ?? 0
+    }
+}
+
 final class AppearanceSettings: ObservableObject {
     static let shared = AppearanceSettings()
 
@@ -119,6 +150,22 @@ final class AppearanceSettings: ObservableObject {
 
     func resetAccentColor() {
         customAccentHex = nil
+    }
+
+    func makeSnapshot() -> AppearancePreferencesSnapshot {
+        AppearancePreferencesSnapshot(
+            themePreset: themePreset,
+            customAccentHex: customAccentHex,
+            backgroundOpacity: backgroundOpacity,
+            backgroundBlur: backgroundBlur
+        )
+    }
+
+    func applySnapshot(_ snapshot: AppearancePreferencesSnapshot) {
+        themePreset = snapshot.themePreset
+        customAccentHex = snapshot.customAccentHex
+        backgroundOpacity = min(max(snapshot.backgroundOpacity, 0), 1)
+        backgroundBlur = min(max(snapshot.backgroundBlur, 0), 16)
     }
 
     func setBackgroundImage(data: Data) throws {

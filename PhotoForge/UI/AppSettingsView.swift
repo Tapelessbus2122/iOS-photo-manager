@@ -4,9 +4,21 @@ import UIKit
 
 struct AppSettingsView: View {
     @EnvironmentObject private var appearance: AppearanceSettings
+    @EnvironmentObject private var gearPlanner: GearPlannerStore
+    @EnvironmentObject private var motorsport: MotorsportLibrary
+    @EnvironmentObject private var servers: ServerStore
+    @ObservedObject private var pairingPrefs = PhotoPairingPreferences.shared
+    @ObservedObject private var presetStore = BackupPresetStore.shared
+    @ObservedObject private var transferHistory = TransferHistoryStore.shared
+
     @State private var selectedBackground: PhotosPickerItem?
     @State private var showingClearConfirmation = false
     @State private var showingClearExportsConfirmation = false
+    @State private var snapshotExportURL: URL?
+    @State private var showSnapshotExporter = false
+    @State private var showSnapshotImporter = false
+    @State private var pendingSnapshot: PhotoForgeAppSnapshot?
+    @State private var showSnapshotImportConfirmation = false
     @State private var alertTitle = "App Settings"
     @State private var alertMessage: String?
 
@@ -70,7 +82,21 @@ struct AppSettingsView: View {
                 }
             }
 
+            Section {
+                Toggle("Group RAW + JPEG/HEIF Pairs", isOn: $pairingPrefs.groupRawCompanionPairs)
+            } header: {
+                Text("Photo Browsing")
+            } footer: {
+                Text("Defaults to Off and persists across launches. When enabled, matching RAW + JPEG / HEIF / HEIC / HIF shots collapse into one item in Browser and Motorsport and sync ratings, rejects, tags, renames, and deletes.")
+            }
+
             Section("Storage") {
+                NavigationLink {
+                    StorageBreakdownView()
+                } label: {
+                    Label("Storage Breakdown", systemImage: "internaldrive")
+                }
+
                 Button(role: .destructive) {
                     showingClearConfirmation = true
                 } label: {
@@ -99,6 +125,26 @@ struct AppSettingsView: View {
                     .font(.system(size: 12, design: .rounded))
                     .foregroundStyle(Theme.textSecondary)
             }
+
+            Section {
+                Button {
+                    exportAppSnapshot()
+                } label: {
+                    Label("Export App Snapshot (JSON)", systemImage: "square.and.arrow.up")
+                }
+
+                Button {
+                    showSnapshotImporter = true
+                } label: {
+                    Label("Import App Snapshot…", systemImage: "square.and.arrow.down")
+                }
+
+                Text("Bundles Gear Planner items and packing lists, Motorsport events, routes, pins, and tag presets, Backup presets, transfer audit history, non-secret server profiles, appearance settings, and pairing preferences into one portable JSON file. Keychain passwords and SSH private keys are never exported.")
+                    .font(.system(size: 12, design: .rounded))
+                    .foregroundStyle(Theme.textSecondary)
+            } header: {
+                Text("App Backup Snapshot")
+            }
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
@@ -109,6 +155,40 @@ struct AppSettingsView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Cached data will be rebuilt as needed. Your photos and app data will not be deleted.")
+        }
+        .confirmationDialog("Import App Snapshot?",
+                            isPresented: $showSnapshotImportConfirmation,
+                            titleVisibility: .visible) {
+            Button("Merge Snapshot") {
+                applyPendingSnapshot()
+            }
+            Button("Cancel", role: .cancel) {
+                pendingSnapshot = nil
+            }
+        } message: {
+            Text(snapshotConfirmationMessage)
+        }
+        .sheet(isPresented: $showSnapshotExporter, onDismiss: {
+            if let snapshotExportURL {
+                try? FileManager.default.removeItem(at: snapshotExportURL)
+            }
+            snapshotExportURL = nil
+        }) {
+            if let snapshotExportURL {
+                DocumentExporter(documentURL: snapshotExportURL) {
+                    showSnapshotExporter = false
+                }
+            }
+        }
+        .sheet(isPresented: $showSnapshotImporter) {
+            DocumentPicker(multiple: false, onPick: { urls in
+                showSnapshotImporter = false
+                if let url = urls.first {
+                    loadPendingSnapshot(from: url)
+                }
+            }, onCancel: {
+                showSnapshotImporter = false
+            })
         }
         .onChange(of: selectedBackground) { _, item in
             guard let item else { return }
@@ -129,6 +209,70 @@ struct AppSettingsView: View {
             get: { appearance.accentColor },
             set: { appearance.setAccentColor($0) }
         )
+    }
+
+    private var snapshotConfirmationMessage: String {
+        guard let snapshot = pendingSnapshot else {
+            return "Merges snapshot data into your current PhotoForge library."
+        }
+        let gearItems = snapshot.gearPlanner?.inventory.count ?? 0
+        let gearLists = snapshot.gearPlanner?.lists.count ?? 0
+        let events = snapshot.motorsportProfile?.events.count ?? 0
+        let backups = snapshot.backupPresets.count
+        let historyCount = snapshot.transferHistory.count
+        let serverCount = snapshot.serverProfiles.count
+        return "Merges \(gearItems) gear items, \(gearLists) packing lists, \(events) Motorsport event\(events == 1 ? "" : "s"), \(backups) backup preset\(backups == 1 ? "" : "s"), \(historyCount) history record\(historyCount == 1 ? "" : "s"), and \(serverCount) server profile\(serverCount == 1 ? "" : "s"). Existing local data is kept."
+    }
+
+    private func exportAppSnapshot() {
+        alertTitle = "App Backup Snapshot"
+        do {
+            snapshotExportURL = try AppBackupSnapshotManager.exportSnapshotFile(
+                gearPlanner: gearPlanner,
+                motorsport: motorsport,
+                backupPresets: presetStore,
+                transferHistory: transferHistory,
+                servers: servers,
+                appearance: appearance,
+                pairingPreferences: pairingPrefs
+            )
+            showSnapshotExporter = true
+        } catch {
+            alertMessage = "Could not export app snapshot: \(error.localizedDescription)"
+        }
+    }
+
+    private func loadPendingSnapshot(from url: URL) {
+        alertTitle = "App Backup Snapshot"
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        do {
+            pendingSnapshot = try AppBackupSnapshotManager.loadSnapshot(from: url)
+            showSnapshotImportConfirmation = true
+        } catch {
+            alertMessage = "Could not open snapshot file: \(error.localizedDescription)"
+        }
+    }
+
+    private func applyPendingSnapshot() {
+        guard let snapshot = pendingSnapshot else { return }
+        pendingSnapshot = nil
+        alertTitle = "App Backup Snapshot"
+        do {
+            let summary = try AppBackupSnapshotManager.importSnapshot(
+                snapshot,
+                gearPlanner: gearPlanner,
+                motorsport: motorsport,
+                backupPresets: presetStore,
+                transferHistory: transferHistory,
+                servers: servers,
+                appearance: appearance,
+                pairingPreferences: pairingPrefs
+            )
+            alertMessage = summary.message
+        } catch {
+            alertMessage = "Could not import snapshot: \(error.localizedDescription)"
+        }
     }
 
     private func loadBackground(_ item: PhotosPickerItem) async {

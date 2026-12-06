@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import CoreLocation
 
 private enum GearSectionTab: String, CaseIterable, Identifiable {
     case lists = "Lists"
@@ -43,6 +44,7 @@ struct GearPlannerView: View {
     @State private var editingLockerItem: GearItem?
     @State private var showAddLockerItem = false
     @State private var showAddDatabaseEntry = false
+    @State private var showFieldCalculators = false
     @State private var activeListID: UUID?
     @State private var showExporter = false
     @State private var exportURL: URL?
@@ -79,7 +81,14 @@ struct GearPlannerView: View {
         .tint(appearance.accentColor)
         .toolbar {
             AppSettingsToolbar()
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    showFieldCalculators = true
+                } label: {
+                    Image(systemName: "function")
+                }
+                .accessibilityLabel("Field Calculators")
+
                 Menu {
                     Button {
                         preselectedTemplate = nil
@@ -97,12 +106,23 @@ struct GearPlannerView: View {
                     } label: {
                         Label("Add to Gear Database", systemImage: "tray.full")
                     }
+                    Button {
+                        showFieldCalculators = true
+                    } label: {
+                        Label("Field Calculators", systemImage: "camera.aperture")
+                    }
                     Divider()
                     Button {
                         exportPlanner()
                     } label: {
                         Label("Export Gear & Lists", systemImage: "square.and.arrow.up")
                     }
+                    Button {
+                        exportInsuranceCSV()
+                    } label: {
+                        Label("Export Insurance CSV", systemImage: "tablecells")
+                    }
+                    .disabled(gearPlanner.inventory.isEmpty)
                     Button {
                         showImporter = true
                     } label: {
@@ -134,6 +154,9 @@ struct GearPlannerView: View {
             NewPackingListSheet(initialTemplate: preselectedTemplate) { created in
                 activeListID = created.id
             }
+        }
+        .sheet(isPresented: $showFieldCalculators) {
+            FieldCalculatorsSheet()
         }
         .sheet(isPresented: $showAddLockerItem) {
             GearLockerItemEditorSheet(item: nil)
@@ -394,6 +417,19 @@ struct GearPlannerView: View {
             }
 
             GearActiveFilterChipsBar(filter: $lockerFilter)
+
+            if !gearPlanner.totalInsuredValueByCurrency.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(gearPlanner.totalInsuredValueByCurrency, id: \.currency) { entry in
+                            Pill(
+                                text: "Insured Value: \(Self.formattedCurrency(entry.total, code: entry.currency))",
+                                tone: Theme.success
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         if isLockerFiltering && !filteredInventory.isEmpty {
@@ -465,6 +501,12 @@ struct GearPlannerView: View {
                                                     }
                                                     if let weight = item.weightGrams {
                                                         Text(GearPackingList.formattedWeight(weight))
+                                                    }
+                                                    if !item.serialNumber.isEmpty {
+                                                        Text("S/N \(item.serialNumber)")
+                                                    }
+                                                    if item.totalInsuredValue > 0 {
+                                                        Text(Self.formattedCurrency(item.totalInsuredValue, code: item.currencyCode))
                                                     }
                                                     if !item.notes.isEmpty {
                                                         Text(item.notes)
@@ -576,6 +618,23 @@ struct GearPlannerView: View {
             statusAlertMessage = error.localizedDescription
         }
     }
+
+    private func exportInsuranceCSV() {
+        do {
+            exportURL = try gearPlanner.exportInsuranceCSV()
+            showExporter = true
+        } catch {
+            statusAlertTitle = "CSV Export Failed"
+            statusAlertMessage = error.localizedDescription
+        }
+    }
+
+    private static func formattedCurrency(_ amount: Double, code: String) -> String {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .currency
+        formatter.currencyCode = code
+        return formatter.string(from: NSNumber(value: amount)) ?? "\(code) \(String(format: "%.2f", amount))"
+    }
 }
 
 // MARK: - Checklist Detail View
@@ -596,6 +655,9 @@ struct GearPackingChecklistDetailView: View {
     @State private var showShare = false
     @State private var editingEntry: GearChecklistEntry?
     @State private var confirmDeleteList = false
+    @State private var showKitIntelligence = true
+    @State private var showSunLightPlanner = false
+    @State private var showFieldCalculators = false
 
     private var list: GearPackingList? {
         gearPlanner.lists.first { $0.id == listID }
@@ -607,6 +669,27 @@ struct GearPackingChecklistDetailView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         summaryCard(list)
+                        sunAndLightCard(list)
+                        Button {
+                            showFieldCalculators = true
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "camera.aperture")
+                                    .foregroundStyle(Theme.accent)
+                                Text("Field Calculators (Panning, Framing, DoF, ND, Astro)")
+                                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(Theme.textPrimary)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(Theme.textSecondary)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
+                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
+                        }
+                        .buttonStyle(.plain)
+                        kitIntelligenceCard(list)
 
                         Picker("Filter", selection: $filter) {
                             ForEach(ChecklistFilter.allCases) { item in
@@ -694,6 +777,16 @@ struct GearPackingChecklistDetailView: View {
                                 Label("Edit Shoot Details", systemImage: "pencil")
                             }
                             Button {
+                                showSunLightPlanner = true
+                            } label: {
+                                Label("Sun & Light Planner", systemImage: "sun.horizon")
+                            }
+                            Button {
+                                showFieldCalculators = true
+                            } label: {
+                                Label("Field Calculators", systemImage: "camera.aperture")
+                            }
+                            Button {
                                 showShare = true
                             } label: {
                                 Label("Share Checklist", systemImage: "square.and.arrow.up")
@@ -737,6 +830,32 @@ struct GearPackingChecklistDetailView: View {
                 .sheet(isPresented: $showEditDetails) {
                     EditPackingListDetailsSheet(list: list)
                 }
+                .sheet(isPresented: $showSunLightPlanner) {
+                    let meta = resolvedLightMetadata(for: list)
+                    SunLightPlannerSheet(
+                        title: list.title,
+                        initialLocationName: meta.locationName,
+                        initialCoordinate: meta.coordinate,
+                        initialTimeZoneID: meta.timeZoneID,
+                        initialDate: meta.date,
+                        initialAimBearing: list.defaultAimBearingDegrees
+                    ) { selection, aimBearing in
+                        gearPlanner.updateListLightSettings(
+                            id: list.id,
+                            location: selection.name,
+                            latitude: selection.latitude,
+                            longitude: selection.longitude,
+                            timeZoneIdentifier: selection.timeZoneIdentifier,
+                            aimBearingDegrees: aimBearing
+                        )
+                    }
+                }
+                .sheet(isPresented: $showFieldCalculators) {
+                    FieldCalculatorsSheet(
+                        checklist: list,
+                        contextTitle: list.title
+                    )
+                }
                 .sheet(isPresented: $showShare) {
                     ShareSheet(items: [list.formattedPlainTextSummary()])
                 }
@@ -760,6 +879,259 @@ struct GearPackingChecklistDetailView: View {
                 ContentUnavailableView("Checklist removed", systemImage: "checklist")
             }
         }
+    }
+
+    private struct ResolvedLightMetadata {
+        let linkedEvent: MotorsportEvent?
+        let locationName: String
+        let coordinate: CLLocationCoordinate2D?
+        let timeZoneID: String?
+        let timeZone: TimeZone
+        let date: Date
+        let sourceNote: String?
+    }
+
+    private func resolvedLightMetadata(for list: GearPackingList) -> ResolvedLightMetadata {
+        let linkedEvent = list.linkedMotorsportEventID.flatMap { id in
+            motorsport.events.first { $0.id == id }
+        }
+        let trimmedListLocation = list.location.trimmingCharacters(in: .whitespacesAndNewlines)
+        let eventTrack = linkedEvent?.track.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedName = !trimmedListLocation.isEmpty ? trimmedListLocation : eventTrack
+        let matchedPreset = resolvedName.isEmpty ? nil : RaceCircuitDatabase.match(trackName: resolvedName)
+        let coordinate = list.locationCoordinate ?? linkedEvent?.coordinate ?? matchedPreset?.coordinate
+        let timeZoneID = list.timeZoneIdentifier ?? linkedEvent?.timeZoneIdentifier ?? matchedPreset?.timeZoneIdentifier
+        let timeZone: TimeZone = if let coordinate {
+            SolarLunarCalculator.resolvedTimeZone(identifier: timeZoneID, longitude: coordinate.longitude)
+        } else if let timeZoneID, let explicitTZ = TimeZone(identifier: timeZoneID) {
+            explicitTZ
+        } else {
+            .current
+        }
+        let date = list.shootDate ?? linkedEvent?.date ?? Date()
+        let sourceNote: String?
+        if list.locationCoordinate != nil {
+            sourceNote = nil
+        } else if linkedEvent?.coordinate != nil {
+            sourceNote = "Inherited from linked event"
+        } else if let matchedPreset {
+            sourceNote = "Matched \(matchedPreset.shortName)"
+        } else {
+            sourceNote = nil
+        }
+        return ResolvedLightMetadata(
+            linkedEvent: linkedEvent,
+            locationName: resolvedName,
+            coordinate: coordinate,
+            timeZoneID: timeZoneID,
+            timeZone: timeZone,
+            date: date,
+            sourceNote: sourceNote
+        )
+    }
+
+    private func lightContext(for list: GearPackingList) -> GearKitLightContext? {
+        let meta = resolvedLightMetadata(for: list)
+        guard let coordinate = meta.coordinate else { return nil }
+
+        if let linkedEvent = meta.linkedEvent {
+            let scheduledSessions = linkedEvent.sessions.filter { $0.scheduledStart != nil }
+            if !scheduledSessions.isEmpty {
+                var overlapsNight = false
+                var overlapsGolden = false
+                var minElevation: Double?
+                var flaggedSessionName: String?
+
+                for session in scheduledSessions {
+                    guard let start = session.scheduledStart else { continue }
+                    let end = max(start, session.scheduledEnd ?? start.addingTimeInterval(3600))
+                    let summary = SolarLunarCalculator.assessSessionWindow(
+                        start: start,
+                        end: end,
+                        coordinate: coordinate,
+                        aimBearingDegrees: list.defaultAimBearingDegrees
+                    )
+                    if summary.overlapsTwilightOrNight {
+                        overlapsNight = true
+                        if flaggedSessionName == nil {
+                            flaggedSessionName = session.name
+                        }
+                    }
+                    if summary.overlapsGoldenHour {
+                        overlapsGolden = true
+                    }
+                    if let currentMin = minElevation {
+                        minElevation = min(currentMin, summary.minElevationDegrees)
+                    } else {
+                        minElevation = summary.minElevationDegrees
+                    }
+                }
+
+                let label = flaggedSessionName.map { "\($0) overlaps twilight/night" }
+                return GearKitLightContext(
+                    overlapsTwilightOrNight: overlapsNight,
+                    overlapsGoldenHour: overlapsGolden,
+                    minElevationDegrees: minElevation,
+                    summaryLabel: label
+                )
+            }
+        }
+
+        if let shootDate = list.shootDate {
+            let minutes = SolarLunarCalculator.minutesFromMidnight(for: shootDate, in: meta.timeZone)
+            if minutes != 0 {
+                let sun = SolarLunarCalculator.solarPosition(at: shootDate, coordinate: coordinate)
+                return GearKitLightContext(
+                    overlapsTwilightOrNight: sun.elevationDegrees < -0.833,
+                    overlapsGoldenHour: sun.phase == .goldenHour || sun.phase == .blueHour,
+                    minElevationDegrees: sun.elevationDegrees,
+                    summaryLabel: sun.elevationDegrees < -0.833 ? "Scheduled shoot time is in \(sun.phase.title.lowercased())" : nil
+                )
+            }
+        }
+
+        return GearKitLightContext(
+            overlapsTwilightOrNight: false,
+            overlapsGoldenHour: false,
+            minElevationDegrees: nil,
+            summaryLabel: nil
+        )
+    }
+
+    private func sunAndLightCard(_ list: GearPackingList) -> some View {
+        let meta = resolvedLightMetadata(for: list)
+        return Card {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "sun.horizon.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Theme.accent)
+                    SectionLabel(text: "Sun & Light Plan")
+                    Spacer()
+                    Button(meta.coordinate == nil ? "Set Location" : "Open Planner") {
+                        showSunLightPlanner = true
+                    }
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Theme.accent)
+                }
+
+                if let coordinate = meta.coordinate {
+                    let schedule = SolarLunarCalculator.dailySolarSchedule(
+                        for: meta.date,
+                        coordinate: coordinate,
+                        timeZone: meta.timeZone
+                    )
+                    let lunar = SolarLunarCalculator.lunarSnapshot(
+                        at: meta.date,
+                        coordinate: coordinate,
+                        timeZone: meta.timeZone
+                    )
+                    let lightCtx = lightContext(for: list)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Text(meta.locationName.isEmpty ? "Pinned Shoot Coordinate" : meta.locationName)
+                                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                                .foregroundStyle(Theme.textPrimary)
+                                .lineLimit(1)
+                            if let tzAbbrev = meta.timeZone.abbreviation(for: meta.date) {
+                                Text("· \(tzAbbrev)")
+                                    .font(.system(size: 11, design: .rounded))
+                                    .foregroundStyle(Theme.textSecondary)
+                            }
+                            Spacer()
+                            Text(meta.date.formatted(date: .abbreviated, time: .omitted))
+                                .font(.system(size: 11, design: .rounded))
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+
+                        if let sourceNote = meta.sourceNote {
+                            Text(sourceNote)
+                                .font(.system(size: 11, design: .rounded))
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+
+                        HStack(spacing: 8) {
+                            lightMetricTile(title: "Sunrise", value: formatSolarTime(schedule.sunrise, in: meta.timeZone))
+                            lightMetricTile(title: "Golden PM", value: formatSolarTime(schedule.afternoonGoldenHourStart, in: meta.timeZone))
+                            lightMetricTile(title: "Sunset", value: formatSolarTime(schedule.sunset, in: meta.timeZone))
+                            lightMetricTile(title: "Moon", value: "\(lunar.illuminationPercent)%")
+                        }
+
+                        HStack(spacing: 8) {
+                            Label(lunar.phaseName, systemImage: lunar.phaseSymbol)
+                                .font(.system(size: 11, design: .rounded))
+                                .foregroundStyle(Theme.textSecondary)
+                            if let aim = list.defaultAimBearingDegrees {
+                                Spacer()
+                                Label(
+                                    "Aim \(Int(aim.rounded()))° \(SolarLunarCalculator.cardinalDirection(for: aim))",
+                                    systemImage: "safari"
+                                )
+                                .font(.system(size: 11, weight: .medium, design: .rounded).monospacedDigit())
+                                .foregroundStyle(Theme.accent)
+                            }
+                        }
+
+                        if let lightCtx, lightCtx.overlapsTwilightOrNight {
+                            HStack(spacing: 6) {
+                                Image(systemName: "moon.stars.fill")
+                                    .font(.system(size: 11))
+                                Text(lightCtx.summaryLabel ?? "Includes twilight or night hours — check low-light gear tips below.")
+                                    .font(.system(size: 11, design: .rounded))
+                            }
+                            .foregroundStyle(Theme.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Theme.accentSoft, in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+
+                    Button {
+                        showSunLightPlanner = true
+                    } label: {
+                        Label("Interactive Sun & Light Planner", systemImage: "map")
+                    }
+                    .buttonStyle(SecondaryButtonStyle())
+                } else {
+                    Text("Choose a circuit preset or pick a shoot location to view sunrise, golden hour, sunset, solar azimuth rays, and moon phase.")
+                        .font(.system(size: 12, design: .rounded))
+                        .foregroundStyle(Theme.textSecondary)
+                    Button {
+                        showSunLightPlanner = true
+                    } label: {
+                        Label("Pick Shoot Location & Light Planner", systemImage: "mappin.and.ellipse")
+                    }
+                    .buttonStyle(SecondaryButtonStyle())
+                }
+            }
+        }
+    }
+
+    private func lightMetricTile(title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.system(size: 10, weight: .medium, design: .rounded))
+                .foregroundStyle(Theme.textSecondary)
+            Text(value)
+                .font(.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit())
+                .foregroundStyle(Theme.textPrimary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func formatSolarTime(_ date: Date?, in timeZone: TimeZone) -> String {
+        guard let date else { return "—" }
+        let formatter = DateFormatter()
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "HH:mm"
+        return formatter.string(from: date)
     }
 
     private func summaryCard(_ list: GearPackingList) -> some View {
@@ -813,6 +1185,13 @@ struct GearPackingChecklistDetailView: View {
                         if list.totalEnergyWh > 0 {
                             Pill(text: "Power: \(GearSpecs.formatDecimal(list.totalEnergyWh, maxFractionDigits: 1)) Wh")
                         }
+                        if let maxWeight = list.maxBagWeightGrams, maxWeight > 0 {
+                            let over = list.totalWeightGrams > maxWeight
+                            Pill(
+                                text: "Limit: \(GearPackingList.formattedWeight(maxWeight))",
+                                tone: over ? Theme.danger : Theme.textSecondary
+                            )
+                        }
                         if let linkedEvent {
                             Pill(text: "Event: \(linkedEvent.name)", tone: Theme.accent)
                         }
@@ -824,6 +1203,99 @@ struct GearPackingChecklistDetailView: View {
                         .foregroundStyle(Theme.textSecondary)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func kitIntelligenceCard(_ list: GearPackingList) -> some View {
+        let report = GearKitAnalyzer.analyze(list: list, lightContext: lightContext(for: list))
+        if !list.entries.isEmpty && (!report.issues.isEmpty || !report.capacityEstimates.isEmpty) {
+            Card(padding: 14) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            showKitIntelligence.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: report.criticalCount > 0
+                                  ? "exclamationmark.octagon.fill"
+                                  : (report.warningCount > 0 ? "exclamationmark.triangle.fill" : "checkmark.shield.fill"))
+                                .foregroundStyle(report.criticalCount > 0
+                                                 ? Theme.danger
+                                                 : (report.warningCount > 0 ? Theme.accent : Theme.success))
+                            Text("Kit Intelligence")
+                                .font(.system(size: 14, weight: .semibold, design: .rounded))
+                                .foregroundStyle(Theme.textPrimary)
+                            Spacer()
+                            if report.criticalCount > 0 {
+                                Pill(text: "\(report.criticalCount) critical", tone: Theme.danger)
+                            } else if report.warningCount > 0 {
+                                Pill(text: "\(report.warningCount) warning\(report.warningCount == 1 ? "" : "s")", tone: Theme.accent)
+                            } else if !report.issues.isEmpty {
+                                Pill(text: "\(report.issues.count) note\(report.issues.count == 1 ? "" : "s")", tone: Theme.textSecondary)
+                            } else {
+                                Pill(text: "Compatible", tone: Theme.success)
+                            }
+                            Image(systemName: showKitIntelligence ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if showKitIntelligence {
+                        if !report.issues.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                ForEach(report.issues) { issue in
+                                    HStack(alignment: .top, spacing: 8) {
+                                        Image(systemName: issue.severity.symbol)
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(color(for: issue.severity))
+                                            .padding(.top, 2)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(issue.title)
+                                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                                .foregroundStyle(Theme.textPrimary)
+                                            Text(issue.detail)
+                                                .font(.system(size: 11, design: .rounded))
+                                                .foregroundStyle(Theme.textSecondary)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if !report.capacityEstimates.isEmpty {
+                            if !report.issues.isEmpty {
+                                Divider().background(Theme.divider)
+                            }
+                            VStack(alignment: .leading, spacing: 6) {
+                                SectionLabel(text: "Estimated Media Capacity")
+                                ForEach(report.capacityEstimates) { estimate in
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text("\(estimate.cameraName) · \(GearSpecs.formatDecimal(estimate.megapixels, maxFractionDigits: 1)) MP (\(GearSpecs.formatCapacityGB(estimate.totalCardCapacityGB)))")
+                                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                            .foregroundStyle(Theme.textPrimary)
+                                        Text("Lossless RAW ~\(estimate.losslessCompressedRAWShots) · Uncompressed ~\(estimate.uncompressedRAWShots) · HEIF ~\(estimate.heifShots) · JPEG ~\(estimate.fineJPEGShots)")
+                                            .font(.system(size: 11, design: .rounded).monospacedDigit())
+                                            .foregroundStyle(Theme.textSecondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func color(for severity: GearKitIssueSeverity) -> Color {
+        switch severity {
+        case .critical: return Theme.danger
+        case .warning: return Theme.accent
+        case .info: return Theme.textSecondary
         }
     }
 
@@ -944,11 +1416,16 @@ private struct NewPackingListSheet: View {
 
     @State private var title: String = ""
     @State private var location: String = ""
+    @State private var locationLatitude: Double?
+    @State private var locationLongitude: Double?
+    @State private var timeZoneIdentifier: String?
+    @State private var showLocationPicker: Bool = false
     @State private var hasShootDate: Bool = true
     @State private var shootDate: Date = Date()
     @State private var linkedEventID: UUID?
     @State private var sourceKind: NewListSourceKind
     @State private var selectedTemplateID: UUID
+    @State private var maxWeightKgText: String = ""
 
     init(initialTemplate: GearKitTemplate?, onCreate: @escaping (GearPackingList) -> Void) {
         self.onCreate = onCreate
@@ -966,10 +1443,32 @@ private struct NewPackingListSheet: View {
                 Section("Shoot Details") {
                     TextField("Checklist title", text: $title)
                     TextField("Location / track (optional)", text: $location)
+                    Button {
+                        showLocationPicker = true
+                    } label: {
+                        HStack {
+                            Label(locationLatitude == nil ? "Pick Circuit Preset / Map Spot" : "Change Map Coordinates", systemImage: "mappin.and.ellipse")
+                            Spacer()
+                            if let lat = locationLatitude, let lon = locationLongitude {
+                                Text(String(format: "%.3f, %.3f", lat, lon))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    if locationLatitude != nil {
+                        Button("Clear Map Coordinates", role: .destructive) {
+                            locationLatitude = nil
+                            locationLongitude = nil
+                            timeZoneIdentifier = nil
+                        }
+                    }
                     Toggle("Include shoot date", isOn: $hasShootDate)
                     if hasShootDate {
                         DatePicker("Shoot date", selection: $shootDate, displayedComponents: .date)
                     }
+                    TextField("Carry-on weight limit in kg (optional)", text: $maxWeightKgText)
+                        .keyboardType(.decimalPad)
                 }
 
                 if !motorsport.events.isEmpty {
@@ -988,6 +1487,17 @@ private struct NewPackingListSheet: View {
                             }
                             if location.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                 location = event.track
+                            }
+                            if locationLatitude == nil {
+                                if let coord = event.coordinate {
+                                    locationLatitude = coord.latitude
+                                    locationLongitude = coord.longitude
+                                    timeZoneIdentifier = event.timeZoneIdentifier
+                                } else if let preset = RaceCircuitDatabase.match(trackName: event.track) {
+                                    locationLatitude = preset.latitude
+                                    locationLongitude = preset.longitude
+                                    timeZoneIdentifier = preset.timeZoneIdentifier
+                                }
                             }
                             shootDate = event.date
                             hasShootDate = true
@@ -1021,6 +1531,8 @@ private struct NewPackingListSheet: View {
                         let template = sourceKind == .template
                             ? gearPlanner.allTemplates.first(where: { $0.id == selectedTemplateID })
                             : nil
+                        let maxGrams = Double(maxWeightKgText.replacingOccurrences(of: ",", with: ".").trimmingCharacters(in: .whitespacesAndNewlines))
+                            .flatMap { $0 > 0 ? Int(($0 * 1000).rounded()) : nil }
                         let list = gearPlanner.createList(
                             title: title,
                             shootDate: hasShootDate ? shootDate : nil,
@@ -1028,11 +1540,29 @@ private struct NewPackingListSheet: View {
                             linkedMotorsportEventID: linkedEventID,
                             fromTemplate: template,
                             includeAllInventory: sourceKind == .allLocker || sourceKind == .essentialLocker,
-                            essentialsOnly: sourceKind == .essentialLocker
+                            essentialsOnly: sourceKind == .essentialLocker,
+                            maxBagWeightGrams: maxGrams,
+                            locationLatitude: locationLatitude,
+                            locationLongitude: locationLongitude,
+                            timeZoneIdentifier: timeZoneIdentifier
                         )
                         dismiss()
                         onCreate(list)
                     }
+                }
+            }
+            .sheet(isPresented: $showLocationPicker) {
+                ShootLocationPickerSheet(
+                    title: "Choose Shoot Location",
+                    initialName: location,
+                    initialCoordinate: (locationLatitude != nil && locationLongitude != nil)
+                        ? CLLocationCoordinate2D(latitude: locationLatitude!, longitude: locationLongitude!)
+                        : nil
+                ) { selection in
+                    location = selection.name
+                    locationLatitude = selection.latitude
+                    locationLongitude = selection.longitude
+                    timeZoneIdentifier = selection.timeZoneIdentifier
                 }
             }
         }
@@ -1048,19 +1578,32 @@ private struct EditPackingListDetailsSheet: View {
 
     @State private var title: String
     @State private var location: String
+    @State private var locationLatitude: Double?
+    @State private var locationLongitude: Double?
+    @State private var timeZoneIdentifier: String?
+    @State private var showLocationPicker: Bool = false
     @State private var hasShootDate: Bool
     @State private var shootDate: Date
     @State private var linkedEventID: UUID?
     @State private var notes: String
+    @State private var maxWeightKgText: String
 
     init(list: GearPackingList) {
         self.list = list
         _title = State(initialValue: list.title)
         _location = State(initialValue: list.location)
+        _locationLatitude = State(initialValue: list.locationLatitude)
+        _locationLongitude = State(initialValue: list.locationLongitude)
+        _timeZoneIdentifier = State(initialValue: list.timeZoneIdentifier)
         _hasShootDate = State(initialValue: list.shootDate != nil)
         _shootDate = State(initialValue: list.shootDate ?? Date())
         _linkedEventID = State(initialValue: list.linkedMotorsportEventID)
         _notes = State(initialValue: list.notes)
+        if let maxGrams = list.maxBagWeightGrams, maxGrams > 0 {
+            _maxWeightKgText = State(initialValue: GearSpecs.formatDecimal(Double(maxGrams) / 1000.0, maxFractionDigits: 2))
+        } else {
+            _maxWeightKgText = State(initialValue: "")
+        }
     }
 
     var body: some View {
@@ -1069,10 +1612,32 @@ private struct EditPackingListDetailsSheet: View {
                 Section("Shoot Details") {
                     TextField("Title", text: $title)
                     TextField("Location", text: $location)
+                    Button {
+                        showLocationPicker = true
+                    } label: {
+                        HStack {
+                            Label(locationLatitude == nil ? "Pick Circuit Preset / Map Spot" : "Change Map Coordinates", systemImage: "mappin.and.ellipse")
+                            Spacer()
+                            if let lat = locationLatitude, let lon = locationLongitude {
+                                Text(String(format: "%.3f, %.3f", lat, lon))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    if locationLatitude != nil {
+                        Button("Clear Map Coordinates", role: .destructive) {
+                            locationLatitude = nil
+                            locationLongitude = nil
+                            timeZoneIdentifier = nil
+                        }
+                    }
                     Toggle("Shoot date", isOn: $hasShootDate)
                     if hasShootDate {
                         DatePicker("Date", selection: $shootDate, displayedComponents: .date)
                     }
+                    TextField("Carry-on weight limit in kg (optional)", text: $maxWeightKgText)
+                        .keyboardType(.decimalPad)
                 }
                 if !motorsport.events.isEmpty {
                     Section("Motorsport Event") {
@@ -1080,6 +1645,24 @@ private struct EditPackingListDetailsSheet: View {
                             Text("None").tag(Optional<UUID>.none)
                             ForEach(motorsport.events) { event in
                                 Text(event.name).tag(Optional(event.id))
+                            }
+                        }
+                        .onChange(of: linkedEventID) { _, eventID in
+                            guard let eventID,
+                                  let event = motorsport.events.first(where: { $0.id == eventID }) else { return }
+                            if location.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                location = event.track
+                            }
+                            if locationLatitude == nil {
+                                if let coord = event.coordinate {
+                                    locationLatitude = coord.latitude
+                                    locationLongitude = coord.longitude
+                                    timeZoneIdentifier = event.timeZoneIdentifier
+                                } else if let preset = RaceCircuitDatabase.match(trackName: event.track) {
+                                    locationLatitude = preset.latitude
+                                    locationLongitude = preset.longitude
+                                    timeZoneIdentifier = preset.timeZoneIdentifier
+                                }
                             }
                         }
                     }
@@ -1097,17 +1680,47 @@ private struct EditPackingListDetailsSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
+                        let maxGrams = Double(maxWeightKgText.replacingOccurrences(of: ",", with: ".").trimmingCharacters(in: .whitespacesAndNewlines))
+                            .flatMap { $0 > 0 ? Int(($0 * 1000).rounded()) : nil }
                         gearPlanner.updateListMeta(
                             id: list.id,
                             title: title,
                             shootDate: hasShootDate ? shootDate : nil,
                             location: location,
                             linkedMotorsportEventID: linkedEventID,
-                            notes: notes
+                            notes: notes,
+                            maxBagWeightGrams: maxGrams,
+                            locationLatitude: locationLatitude,
+                            locationLongitude: locationLongitude,
+                            timeZoneIdentifier: timeZoneIdentifier
                         )
+                        if list.locationCoordinate != nil && locationLatitude == nil {
+                            gearPlanner.updateListLightSettings(
+                                id: list.id,
+                                location: nil,
+                                latitude: nil,
+                                longitude: nil,
+                                timeZoneIdentifier: nil,
+                                aimBearingDegrees: list.defaultAimBearingDegrees
+                            )
+                        }
                         dismiss()
                     }
                     .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .sheet(isPresented: $showLocationPicker) {
+                ShootLocationPickerSheet(
+                    title: "Choose Shoot Location",
+                    initialName: location,
+                    initialCoordinate: (locationLatitude != nil && locationLongitude != nil)
+                        ? CLLocationCoordinate2D(latitude: locationLatitude!, longitude: locationLongitude!)
+                        : nil
+                ) { selection in
+                    location = selection.name
+                    locationLatitude = selection.latitude
+                    locationLongitude = selection.longitude
+                    timeZoneIdentifier = selection.timeZoneIdentifier
                 }
             }
         }
@@ -1120,6 +1733,8 @@ private struct GearLockerItemEditorSheet: View {
 
     let item: GearItem?
 
+    private static let supportedCurrencies = ["USD", "EUR", "GBP", "CAD", "AUD", "JPY"]
+
     @State private var brand: String
     @State private var name: String
     @State private var category: GearCategory
@@ -1129,6 +1744,11 @@ private struct GearLockerItemEditorSheet: View {
     @State private var isEssential: Bool
     @State private var catalogID: UUID?
     @State private var specs: GearSpecs
+    @State private var serialNumber: String
+    @State private var priceText: String
+    @State private var currencyCode: String
+    @State private var hasPurchaseDate: Bool
+    @State private var purchaseDate: Date
     @State private var showDatabasePicker = false
 
     init(item: GearItem?) {
@@ -1142,6 +1762,11 @@ private struct GearLockerItemEditorSheet: View {
         _isEssential = State(initialValue: item?.isEssential ?? false)
         _catalogID = State(initialValue: item?.catalogID)
         _specs = State(initialValue: item?.specs ?? GearSpecs())
+        _serialNumber = State(initialValue: item?.serialNumber ?? "")
+        _priceText = State(initialValue: item?.purchasePrice.map { String(format: "%.2f", $0) } ?? "")
+        _currencyCode = State(initialValue: item?.currencyCode ?? "USD")
+        _hasPurchaseDate = State(initialValue: item?.purchaseDate != nil)
+        _purchaseDate = State(initialValue: item?.purchaseDate ?? Date())
     }
 
     var body: some View {
@@ -1172,8 +1797,28 @@ private struct GearLockerItemEditorSheet: View {
 
                 GearSpecsEditorSection(category: category, specs: $specs)
 
+                Section("Ownership & Insurance (Optional)") {
+                    TextField("Serial number", text: $serialNumber)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                    HStack {
+                        TextField("Unit value / price", text: $priceText)
+                            .keyboardType(.decimalPad)
+                        Picker("Currency", selection: $currencyCode) {
+                            ForEach(Self.supportedCurrencies, id: \.self) { code in
+                                Text(code).tag(code)
+                            }
+                        }
+                        .labelsHidden()
+                    }
+                    Toggle("Record purchase date", isOn: $hasPurchaseDate)
+                    if hasPurchaseDate {
+                        DatePicker("Purchase date", selection: $purchaseDate, displayedComponents: .date)
+                    }
+                }
+
                 Section("Notes") {
-                    TextField("Serial, battery slot, rain hood…", text: $notes, axis: .vertical)
+                    TextField("Battery slot, rain hood, mount note…", text: $notes, axis: .vertical)
                         .lineLimit(2...4)
                 }
                 if let item {
@@ -1194,6 +1839,7 @@ private struct GearLockerItemEditorSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
                         let weight = Int(weightText.trimmingCharacters(in: .whitespacesAndNewlines))
+                        let price = Double(priceText.replacingOccurrences(of: ",", with: ".").trimmingCharacters(in: .whitespacesAndNewlines))
                         let updated = GearItem(
                             id: item?.id ?? UUID(),
                             name: name,
@@ -1204,7 +1850,11 @@ private struct GearLockerItemEditorSheet: View {
                             isEssential: isEssential,
                             brand: brand,
                             catalogID: catalogID,
-                            specs: specs
+                            specs: specs,
+                            serialNumber: serialNumber,
+                            purchaseDate: hasPurchaseDate ? purchaseDate : nil,
+                            purchasePrice: price,
+                            currencyCode: currencyCode
                         )
                         gearPlanner.upsertInventoryItem(updated)
                         dismiss()

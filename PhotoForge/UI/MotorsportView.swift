@@ -103,6 +103,7 @@ struct MotorsportView: View {
     @EnvironmentObject private var gearPlanner: GearPlannerStore
     @EnvironmentObject private var navigation: AppNavigationState
     @EnvironmentObject private var appearance: AppearanceSettings
+    @ObservedObject private var pairingPrefs = PhotoPairingPreferences.shared
     @State private var showEventEditor = false
     @State private var showEditEventEditor = false
     @State private var showSessionEditor = false
@@ -126,6 +127,9 @@ struct MotorsportView: View {
     @State private var showSettingsExplorer = false
     @State private var showCarNumberSuggestions = false
     @State private var showEntryList = false
+    @State private var showGridCoverage = false
+    @State private var showGearStats = false
+    @State private var showCleanupSheet = false
     @State private var denoiseQueueMessage: String?
     @State private var previewPhoto: MotorsportPhoto?
     @State private var destinationSlot: BackupDestinationSlot?
@@ -170,6 +174,50 @@ struct MotorsportView: View {
             case .unrated:
                 return photo.metadata.rating == 0 && !photo.metadata.rejected
             }
+        }
+    }
+
+    private var displayedPhotoGroups: [PairedPhotoGroup<MotorsportPhoto>] {
+        RawCompanionPairer.group(
+            filteredPhotos,
+            enabled: pairingPrefs.groupRawCompanionPairs,
+            folderPath: { $0.url.deletingLastPathComponent().path },
+            filename: { $0.url.lastPathComponent },
+            isDirectory: { _ in false }
+        )
+    }
+
+    private var sessionCleanupEntries: [CleanupFileEntry] {
+        guard let folder = library.sessionFolder else { return [] }
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: folder,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+
+        let rejectedStems: Set<String> = {
+            var stems = Set<String>()
+            for photo in library.photos where photo.metadata.rejected {
+                let key = "\(photo.url.deletingLastPathComponent().path.lowercased())|\(PhotoFileFormat.stem(of: photo.url.lastPathComponent).lowercased())"
+                stems.insert(key)
+            }
+            return stems
+        }()
+        let rejectedFilenames = Set(library.photos.filter { $0.metadata.rejected }.map { $0.url.lastPathComponent.lowercased() })
+
+        return urls.compactMap { url -> CleanupFileEntry? in
+            guard !url.hasDirectoryPath else { return nil }
+            let name = url.lastPathComponent
+            let size = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            let pairKey = "\(url.deletingLastPathComponent().path.lowercased())|\(PhotoFileFormat.stem(of: name).lowercased())"
+            let isRejected = rejectedFilenames.contains(name.lowercased())
+                || (pairingPrefs.groupRawCompanionPairs && rejectedStems.contains(pairKey))
+            return CleanupFileEntry(
+                url: url,
+                folderPath: url.deletingLastPathComponent().path,
+                sizeBytes: size,
+                isRejected: isRejected
+            )
         }
     }
 
@@ -262,6 +310,18 @@ struct MotorsportView: View {
                         Label("Entry List (\(library.currentRoster.count))", systemImage: "list.bullet.rectangle")
                     }
                     .disabled(library.selectedEvent == nil)
+                    Button {
+                        showGridCoverage = true
+                    } label: {
+                        Label("Grid Coverage", systemImage: "checklist.checked")
+                    }
+                    .disabled(library.selectedEvent == nil)
+                    Button {
+                        showGearStats = true
+                    } label: {
+                        Label("Gear Usage Stats", systemImage: "chart.bar.xaxis")
+                    }
+                    .disabled(library.events.isEmpty)
                     Divider()
                     Button {
                         showSettingsExplorer = true
@@ -282,6 +342,15 @@ struct MotorsportView: View {
                     }
                     .disabled(keeperRawPhotos.isEmpty)
                     Divider()
+                    Toggle(isOn: $pairingPrefs.groupRawCompanionPairs) {
+                        Label("Group RAW + JPEG/HEIF", systemImage: "square.stack")
+                    }
+                    Button {
+                        showCleanupSheet = true
+                    } label: {
+                        Label("Clean Up Session…", systemImage: "sparkles")
+                    }
+                    .disabled(library.selectedSession == nil || library.photos.isEmpty)
                     Button {
                         selectionMode.toggle()
                         if !selectionMode { selectedPhotoIDs.removeAll() }
@@ -301,9 +370,15 @@ struct MotorsportView: View {
             }
         }
         .sheet(isPresented: $showEventEditor) {
-            MotorsportEventEditor { name, track, startDate, endDate in
+            MotorsportEventEditor { name, track, startDate, endDate, latitude, longitude, timeZoneIdentifier in
                 do {
-                    try library.addEvent(name: name, track: track, startDate: startDate, endDate: endDate)
+                    try library.addEvent(name: name,
+                                         track: track,
+                                         startDate: startDate,
+                                         endDate: endDate,
+                                         latitude: latitude,
+                                         longitude: longitude,
+                                         timeZoneIdentifier: timeZoneIdentifier)
                 } catch {
                     library.errorMessage = error.localizedDescription
                 }
@@ -311,13 +386,16 @@ struct MotorsportView: View {
         }
         .sheet(isPresented: $showEditEventEditor) {
             if let event = library.selectedEvent {
-                MotorsportEventEditor(event: event) { name, track, startDate, endDate in
+                MotorsportEventEditor(event: event) { name, track, startDate, endDate, latitude, longitude, timeZoneIdentifier in
                     do {
                         try library.updateEvent(id: event.id,
                                                 name: name,
                                                 track: track,
                                                 startDate: startDate,
-                                                endDate: endDate)
+                                                endDate: endDate,
+                                                latitude: latitude,
+                                                longitude: longitude,
+                                                timeZoneIdentifier: timeZoneIdentifier)
                     } catch {
                         library.errorMessage = error.localizedDescription
                     }
@@ -325,9 +403,11 @@ struct MotorsportView: View {
             }
         }
         .sheet(isPresented: $showSessionEditor) {
-            MotorsportSessionEditor { name in
+            MotorsportSessionEditor(defaultDate: library.selectedEvent?.date ?? Date()) { name, scheduledStart, scheduledEnd in
                 do {
-                    try library.addSession(name: name)
+                    try library.addSession(name: name,
+                                           scheduledStart: scheduledStart,
+                                           scheduledEnd: scheduledEnd)
                     selectedPhotoIDs.removeAll()
                 } catch {
                     library.errorMessage = error.localizedDescription
@@ -336,9 +416,13 @@ struct MotorsportView: View {
         }
         .sheet(isPresented: $showEditSessionEditor) {
             if let session = library.selectedSession {
-                MotorsportSessionEditor(session: session) { name in
+                MotorsportSessionEditor(session: session,
+                                        defaultDate: library.selectedEvent?.date ?? Date()) { name, scheduledStart, scheduledEnd in
                     do {
-                        try library.updateSession(id: session.id, name: name)
+                        try library.updateSession(id: session.id,
+                                                  name: name,
+                                                  scheduledStart: scheduledStart,
+                                                  scheduledEnd: scheduledEnd)
                     } catch {
                         library.errorMessage = error.localizedDescription
                     }
@@ -403,6 +487,22 @@ struct MotorsportView: View {
         }
         .sheet(isPresented: $showEntryList) {
             MotorsportEntryListView()
+        }
+        .sheet(isPresented: $showGridCoverage) {
+            MotorsportGridCoverageSheet { carNumber in
+                searchText = carNumber
+                filter = .all
+            }
+        }
+        .sheet(isPresented: $showGearStats) {
+            MotorsportGearStatsSheet()
+        }
+        .sheet(isPresented: $showCleanupSheet) {
+            PhotoCleanupSheet(title: "Session Cleanup", entries: sessionCleanupEntries) { plan in
+                let deleted = try library.deletePhotos(at: plan.candidates.map(\.url))
+                selectedPhotoIDs.removeAll()
+                return "Removed \(deleted) file\(deleted == 1 ? "" : "s") (\(plan.totalBytes.byteString))."
+            }
         }
         .sheet(item: $previewPhoto, onDismiss: refreshPhotosAfterReview) { photo in
             MotorsportSinglePhotoView(photoIDs: library.photos.map(\.id),
@@ -664,6 +764,12 @@ struct MotorsportView: View {
                                 .font(.system(size: 14, weight: .semibold, design: .rounded))
                                 .foregroundStyle(Theme.textPrimary)
                                 .lineLimit(1)
+                            if let session = library.selectedSession,
+                               let scheduleText = session.scheduleSummary(in: library.selectedEvent?.resolvedTimeZone ?? .current) {
+                                Text(scheduleText)
+                                    .font(.system(size: 10, design: .rounded).monospacedDigit())
+                                    .foregroundStyle(Theme.accent)
+                            }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -717,12 +823,16 @@ struct MotorsportView: View {
                             let tracksideTemplate = gearPlanner.allTemplates.first {
                                 $0.id == GearKitTemplate.motorsportTracksideID
                             } ?? gearPlanner.allTemplates.first
+                            let matchedCircuit = RaceCircuitDatabase.match(trackName: event.track)
                             targetList = gearPlanner.createList(
                                 title: event.name,
                                 shootDate: event.date,
                                 location: event.track,
                                 linkedMotorsportEventID: event.id,
-                                fromTemplate: tracksideTemplate
+                                fromTemplate: tracksideTemplate,
+                                locationLatitude: event.latitude ?? matchedCircuit?.latitude,
+                                locationLongitude: event.longitude ?? matchedCircuit?.longitude,
+                                timeZoneIdentifier: event.timeZoneIdentifier ?? matchedCircuit?.timeZoneIdentifier
                             )
                         }
                         navigation.selectedGearListID = targetList.id
@@ -978,14 +1088,14 @@ struct MotorsportView: View {
             .font(.system(size: 12, weight: .semibold, design: .rounded))
             .tint(Theme.accent)
             HStack(spacing: 8) {
-                Pill(text: "\(filteredPhotos.count) shown")
+                Pill(text: "\(displayedPhotoGroups.count) shown")
                 if selectionMode {
                     Pill(text: "\(selectedPhotoIDs.count) selected", tone: Theme.accent)
                 }
                 Spacer()
                 if selectionMode {
                     Button("Select Visible") {
-                        selectedPhotoIDs.formUnion(filteredPhotos.map(\.id))
+                        selectedPhotoIDs.formUnion(displayedPhotoGroups.map(\.primary.id))
                     }
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
                     .foregroundStyle(Theme.accent)
@@ -1031,15 +1141,17 @@ struct MotorsportView: View {
     private var photoSection: some View {
         if library.selectedSession != nil {
             Section {
-                if filteredPhotos.isEmpty {
+                if displayedPhotoGroups.isEmpty {
                     ContentUnavailableView("No photos in this session",
                                            systemImage: "camera",
-                                           description: Text("Import RAW or JPEG files to start reviewing."))
+                                           description: Text("Import RAW or JPEG/HEIF files to start reviewing."))
                         .listRowBackground(Theme.surface)
                 } else if gridMode {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 125), spacing: 8)], spacing: 8) {
-                        ForEach(filteredPhotos) { photo in
+                        ForEach(displayedPhotoGroups) { group in
+                            let photo = group.primary
                             MotorsportGridTile(photo: photo,
+                                               pairBadge: group.badgeText,
                                                selectionMode: selectionMode,
                                                selected: selectedPhotoIDs.contains(photo.id),
                                                onSelect: {
@@ -1058,8 +1170,10 @@ struct MotorsportView: View {
                     .listRowBackground(Theme.background)
                     .listRowInsets(EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8))
                 } else {
-                    ForEach(filteredPhotos) { photo in
+                    ForEach(displayedPhotoGroups) { group in
+                        let photo = group.primary
                         MotorsportPhotoRow(photo: photo,
+                                           pairBadge: group.badgeText,
                                            selectionMode: selectionMode,
                                            selected: selectedPhotoIDs.contains(photo.id),
                                            onSelect: {
@@ -1232,6 +1346,7 @@ struct MotorsportView: View {
 
 private struct MotorsportGridTile: View {
     let photo: MotorsportPhoto
+    var pairBadge: String? = nil
     let selectionMode: Bool
     let selected: Bool
     let onSelect: () -> Void
@@ -1259,6 +1374,16 @@ private struct MotorsportGridTile: View {
                     .frame(height: 100)
                     .frame(maxWidth: .infinity)
                     .clipped()
+                    if let pairBadge {
+                        Text(pairBadge)
+                            .font(.system(size: 9, weight: .bold, design: .rounded))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(.black.opacity(0.68), in: Capsule())
+                            .foregroundStyle(Theme.accent)
+                            .padding(5)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    }
                     if selectionMode {
                         Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                             .font(.system(size: 21))
@@ -1320,6 +1445,7 @@ private struct MotorsportGridTile: View {
 
 private struct MotorsportPhotoRow: View {
     let photo: MotorsportPhoto
+    var pairBadge: String? = nil
     let selectionMode: Bool
     let selected: Bool
     let onSelect: () -> Void
@@ -1359,10 +1485,15 @@ private struct MotorsportPhotoRow: View {
             .buttonStyle(.plain)
 
             VStack(alignment: .leading, spacing: 4) {
-                Text(photo.url.lastPathComponent)
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
-                    .foregroundStyle(photo.metadata.rejected ? Theme.textSecondary : Theme.textPrimary)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(photo.url.lastPathComponent)
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .foregroundStyle(photo.metadata.rejected ? Theme.textSecondary : Theme.textPrimary)
+                        .lineLimit(1)
+                    if let pairBadge {
+                        Pill(text: pairBadge, tone: Theme.accent)
+                    }
+                }
                 HStack(spacing: 5) {
                     Text(photo.url.pathExtension.uppercased())
                     Text("·")
@@ -1438,15 +1569,22 @@ private struct MotorsportEventEditor: View {
     let event: MotorsportEvent?
     @State private var name = ""
     @State private var track = ""
+    @State private var latitude: Double?
+    @State private var longitude: Double?
+    @State private var timeZoneIdentifier: String?
     @State private var startDate = Date()
     @State private var endDate = Date()
-    let onSave: (String, String, Date, Date) -> Void
+    @State private var showTrackPicker = false
+    let onSave: (String, String, Date, Date, Double?, Double?, String?) -> Void
 
     init(event: MotorsportEvent? = nil,
-         onSave: @escaping (String, String, Date, Date) -> Void) {
+         onSave: @escaping (String, String, Date, Date, Double?, Double?, String?) -> Void) {
         self.event = event
         _name = State(initialValue: event?.name ?? "")
         _track = State(initialValue: event?.track ?? "")
+        _latitude = State(initialValue: event?.latitude)
+        _longitude = State(initialValue: event?.longitude)
+        _timeZoneIdentifier = State(initialValue: event?.timeZoneIdentifier)
         _startDate = State(initialValue: event?.date ?? Date())
         _endDate = State(initialValue: event?.endDate ?? event?.date ?? Date())
         self.onSave = onSave
@@ -1455,16 +1593,59 @@ private struct MotorsportEventEditor: View {
     var body: some View {
         NavigationStack {
             Form {
-                TextField("Event name", text: $name)
-                TextField("Track / venue", text: $track)
-                DatePicker("Start date", selection: $startDate, displayedComponents: .date)
-                    .onChange(of: startDate) { _, newStartDate in
-                        let calendar = Calendar.current
-                        if calendar.startOfDay(for: endDate) < calendar.startOfDay(for: newStartDate) {
-                            endDate = newStartDate
+                Section("Event") {
+                    TextField("Event name", text: $name)
+                    TextField("Track / venue", text: $track)
+                    Button {
+                        showTrackPicker = true
+                    } label: {
+                        HStack {
+                            Label(latitude == nil ? "Choose Race Circuit / Location" : "Change Circuit / Coordinates", systemImage: "mappin.and.ellipse")
+                            Spacer()
+                            if let latitude, let longitude {
+                                Text(String(format: "%.3f, %.3f", latitude, longitude))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
-                DatePicker("End date", selection: $endDate, in: startDate..., displayedComponents: .date)
+                    if latitude == nil,
+                       let preset = RaceCircuitDatabase.match(trackName: track) {
+                        Button {
+                            track = preset.name
+                            latitude = preset.latitude
+                            longitude = preset.longitude
+                            timeZoneIdentifier = preset.timeZoneIdentifier
+                        } label: {
+                            Label("Use circuit match: \(preset.shortName)", systemImage: "flag.checkered")
+                                .font(.caption)
+                        }
+                    }
+                    if let timeZoneIdentifier, latitude != nil {
+                        HStack {
+                            Text("Track Time Zone")
+                            Spacer()
+                            Text(timeZoneIdentifier)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Button("Clear Track Coordinates", role: .destructive) {
+                            latitude = nil
+                            longitude = nil
+                            self.timeZoneIdentifier = nil
+                        }
+                    }
+                }
+                Section("Dates") {
+                    DatePicker("Start date", selection: $startDate, displayedComponents: .date)
+                        .onChange(of: startDate) { _, newStartDate in
+                            let calendar = Calendar.current
+                            if calendar.startOfDay(for: endDate) < calendar.startOfDay(for: newStartDate) {
+                                endDate = newStartDate
+                            }
+                        }
+                    DatePicker("End date", selection: $endDate, in: startDate..., displayedComponents: .date)
+                }
             }
             .navigationTitle(event == nil ? "New Race Event" : "Edit Race Event")
             .navigationBarTitleDisplayMode(.inline)
@@ -1474,10 +1655,24 @@ private struct MotorsportEventEditor: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(event == nil ? "Create" : "Save") {
-                        onSave(name, track, startDate, endDate)
+                        onSave(name, track, startDate, endDate, latitude, longitude, timeZoneIdentifier)
                         dismiss()
                     }
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .sheet(isPresented: $showTrackPicker) {
+                ShootLocationPickerSheet(
+                    title: "Choose Race Circuit / Venue",
+                    initialName: track,
+                    initialCoordinate: (latitude != nil && longitude != nil)
+                        ? CLLocationCoordinate2D(latitude: latitude!, longitude: longitude!)
+                        : nil
+                ) { selection in
+                    track = selection.name
+                    latitude = selection.latitude
+                    longitude = selection.longitude
+                    timeZoneIdentifier = selection.timeZoneIdentifier
                 }
             }
         }
@@ -1488,18 +1683,42 @@ private struct MotorsportSessionEditor: View {
     @Environment(\.dismiss) private var dismiss
     let session: MotorsportSession?
     @State private var name = ""
-    let onSave: (String) -> Void
+    @State private var hasSchedule = false
+    @State private var scheduledStart = Date()
+    @State private var scheduledEnd = Date()
+    let onSave: (String, Date?, Date?) -> Void
 
-    init(session: MotorsportSession? = nil, onSave: @escaping (String) -> Void) {
+    init(session: MotorsportSession? = nil,
+         defaultDate: Date = Date(),
+         onSave: @escaping (String, Date?, Date?) -> Void) {
         self.session = session
+        let fallbackStart = Calendar.current.date(bySettingHour: 9, minute: 0, second: 0, of: defaultDate) ?? defaultDate
         _name = State(initialValue: session?.name ?? "")
+        _hasSchedule = State(initialValue: session?.scheduledStart != nil)
+        let start = session?.scheduledStart ?? fallbackStart
+        _scheduledStart = State(initialValue: start)
+        _scheduledEnd = State(initialValue: session?.scheduledEnd ?? start.addingTimeInterval(3600))
         self.onSave = onSave
     }
 
     var body: some View {
         NavigationStack {
             Form {
-                TextField("Session name (e.g. Practice 1, Qualifying, Race)", text: $name)
+                Section("Session") {
+                    TextField("Session name (e.g. Practice 1, Qualifying, Race)", text: $name)
+                }
+                Section("Schedule (for Light Planner)") {
+                    Toggle("Schedule time window", isOn: $hasSchedule)
+                    if hasSchedule {
+                        DatePicker("Starts", selection: $scheduledStart, displayedComponents: [.date, .hourAndMinute])
+                            .onChange(of: scheduledStart) { _, newStart in
+                                if scheduledEnd < newStart {
+                                    scheduledEnd = newStart.addingTimeInterval(3600)
+                                }
+                            }
+                        DatePicker("Ends", selection: $scheduledEnd, in: scheduledStart..., displayedComponents: [.date, .hourAndMinute])
+                    }
+                }
             }
             .navigationTitle(session == nil ? "New Session" : "Edit Session")
             .navigationBarTitleDisplayMode(.inline)
@@ -1509,7 +1728,11 @@ private struct MotorsportSessionEditor: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(session == nil ? "Create" : "Save") {
-                        onSave(name)
+                        onSave(
+                            name,
+                            hasSchedule ? scheduledStart : nil,
+                            hasSchedule ? scheduledEnd : nil
+                        )
                         dismiss()
                     }
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -1890,14 +2113,67 @@ private struct MotorsportSinglePhotoView: View {
 private struct MotorsportTracksideMapView: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var library: MotorsportLibrary
+    @EnvironmentObject private var gearPlanner: GearPlannerStore
     let photoIDs: Set<String>
 
     @State private var selectedPinID: UUID?
     @State private var pendingCoordinate: CLLocationCoordinate2D?
     @State private var pinName = ""
     @State private var showPinEditor = false
+    @State private var editingPin: MotorsportPositionPin?
+    @State private var isPickingAimForPinID: UUID?
     @State private var showTrackImporter = false
+    @State private var showLocationPicker = false
+    @State private var showFieldCalculators = false
+    @State private var fieldCalcDistanceMeters: Double?
+    @State private var fieldCalcTitle: String?
     @State private var coveragePin: MotorsportPositionPin?
+
+    @State private var mapStyleOption: PlannerMapStyleOption = .hybrid
+    @State private var cameraPosition: MapCameraPosition = .automatic
+    @State private var dayDate: Date = Date()
+    @State private var minutesFromMidnight: Int = 12 * 60
+    @State private var showTimetable = false
+    @State private var sortByBestLight = false
+    @State private var hasInitializedPlanner = false
+
+    private var event: MotorsportEvent? {
+        library.selectedEvent
+    }
+
+    private var matchedPreset: RaceCircuitPreset? {
+        guard let event, !event.track.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return RaceCircuitDatabase.match(trackName: event.track)
+    }
+
+    private var referenceCoordinate: CLLocationCoordinate2D? {
+        event?.coordinate
+            ?? library.tracksidePins.first?.coordinate
+            ?? library.trackPoints.first?.coordinate
+            ?? matchedPreset?.coordinate
+    }
+
+    private var selectedPin: MotorsportPositionPin? {
+        library.tracksidePins.first { $0.id == selectedPinID }
+    }
+
+    private var solarAnchorCoordinate: CLLocationCoordinate2D? {
+        selectedPin?.coordinate ?? referenceCoordinate
+    }
+
+    private var resolvedTimeZone: TimeZone {
+        if let tzID = event?.timeZoneIdentifier, let tz = TimeZone(identifier: tzID) {
+            return tz
+        }
+        if let ref = solarAnchorCoordinate {
+            return SolarLunarCalculator.resolvedTimeZone(identifier: matchedPreset?.timeZoneIdentifier, longitude: ref.longitude)
+        }
+        return matchedPreset?.timeZone ?? .current
+    }
+
+    private var selectedTimestamp: Date {
+        SolarLunarCalculator.date(on: dayDate, minutesFromMidnight: minutesFromMidnight, in: resolvedTimeZone)
+    }
 
     private func photos(for pin: MotorsportPositionPin) -> [MotorsportPhoto] {
         photosInScope.filter { photo in
@@ -1929,179 +2205,69 @@ private struct MotorsportTracksideMapView: View {
         })
     }
 
+    private func displayedPins(sun: SolarPosition?) -> [MotorsportPositionPin] {
+        guard sortByBestLight, let sun else {
+            return library.tracksidePins
+        }
+        return library.tracksidePins.sorted { lhs, rhs in
+            let leftScore = SolarLunarCalculator.assessLighting(sun: sun, aimBearingDegrees: lhs.effectiveAimBearingDegrees).quality.score
+            let rightScore = SolarLunarCalculator.assessLighting(sun: sun, aimBearingDegrees: rhs.effectiveAimBearingDegrees).quality.score
+            if leftScore != rightScore {
+                return leftScore > rightScore
+            }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+    }
+
     var body: some View {
-        NavigationStack {
+        let activeSun: SolarPosition? = solarAnchorCoordinate.map {
+            SolarLunarCalculator.solarPosition(at: selectedTimestamp, coordinate: $0)
+        }
+        let activeSchedule: DailySolarSchedule? = solarAnchorCoordinate.map {
+            SolarLunarCalculator.dailySolarSchedule(for: dayDate, coordinate: $0, timeZone: resolvedTimeZone)
+        }
+        let activeLunar: LunarSnapshot? = solarAnchorCoordinate.map {
+            SolarLunarCalculator.lunarSnapshot(at: selectedTimestamp, coordinate: $0, timeZone: resolvedTimeZone)
+        }
+
+        return NavigationStack {
             List {
-                Section {
-                    MapReader { proxy in
-                        Map(initialPosition: .automatic) {
-                            if library.trackPoints.count > 1 {
-                                MapPolyline(coordinates: simplifiedTrack.map(\.coordinate))
-                                    .stroke(Theme.accent, lineWidth: 3)
-                            }
-                            ForEach(library.tracksidePins) { pin in
-                                let coveredPhotos = photos(for: pin)
-                                Annotation(pin.name, coordinate: pin.coordinate) {
-                                    Button {
-                                        selectedPinID = pin.id
-                                    } label: {
-                                        VStack(spacing: 1) {
-                                            Text("\(coveredPhotos.count)")
-                                                .font(.system(size: 9, weight: .bold, design: .rounded).monospacedDigit())
-                                                .padding(.horizontal, 4)
-                                                .background(.regularMaterial, in: Capsule())
-                                            Image(systemName: selectedPinID == pin.id ? "mappin.circle.fill" : "mappin.circle")
-                                                .font(.system(size: 25))
-                                                .foregroundStyle(selectedPinID == pin.id ? Theme.accent : Theme.danger)
-                                        }
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            ForEach(photosInScope.prefix(80)) { photo in
-                                if let coordinate = photo.coordinate {
-                                    Marker(photo.url.lastPathComponent, coordinate: coordinate)
-                                        .tint(.orange)
-                                }
-                            }
-                        }
-                        .mapControls {
-                            MapCompass()
-                            MapScaleView()
-                        }
-                        .frame(height: 340)
-                        .onTapGesture { point in
-                            guard let coordinate = proxy.convert(point, from: .local) else { return }
-                            pendingCoordinate = coordinate
-                            pinName = ""
-                            showPinEditor = true
-                        }
-                    }
-                    .listRowInsets(EdgeInsets())
-
-                    HStack {
-                        Label("\(library.trackPoints.count) GPX points", systemImage: "point.topleft.down.curvedto.point.bottomright.up")
-                            .font(.system(size: 11, design: .rounded))
-                            .foregroundStyle(Theme.textSecondary)
-                        Spacer()
-                        Button(library.trackPoints.isEmpty ? "Import GPX" : "Replace GPX") {
-                            showTrackImporter = true
-                        }
-                        .font(.system(size: 12, weight: .semibold, design: .rounded))
-                    }
-                    Text(photoIDs.isEmpty
-                         ? "Coverage shows photos in this session. Counts include position tags and GPS/GPX locations within 250 meters."
-                         : "Coverage is limited to selected photos. Counts include position tags and nearby GPS/GPX locations.")
-                        .font(.system(size: 11, design: .rounded))
-                        .foregroundStyle(Theme.textSecondary)
-                }
-
-                Section("Saved positions") {
-                    if library.tracksidePins.isEmpty {
-                        Text("No named positions yet. Add one by tapping its location on the map.")
-                            .font(.system(size: 12, design: .rounded))
-                            .foregroundStyle(Theme.textSecondary)
-                    }
-                    ForEach(library.tracksidePins) { pin in
-                        let coveredPhotos = photos(for: pin)
-                        HStack {
-                            Button {
-                                selectedPinID = pin.id
-                            } label: {
-                                HStack {
-                                    Image(systemName: selectedPinID == pin.id ? "checkmark.circle.fill" : "mappin")
-                                        .foregroundStyle(selectedPinID == pin.id ? Theme.accent : Theme.textSecondary)
-                                    Text(pin.name)
-                                        .foregroundStyle(Theme.textPrimary)
-                                    Spacer()
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            Button {
-                                coveragePin = pin
-                            } label: {
-                                Label("\(coveredPhotos.count)",
-                                      systemImage: coveredPhotos.isEmpty ? "photo" : "photo.stack")
-                                    .font(.system(size: 11, weight: .semibold, design: .rounded))
-                                    .foregroundStyle(coveredPhotos.isEmpty ? Theme.textSecondary : Theme.accent)
-                            }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel(coveredPhotos.isEmpty
-                                                ? "\(pin.name), uncovered"
-                                                : "\(pin.name), \(coveredPhotos.count) photos")
-                            Button(role: .destructive) {
-                                do {
-                                    try library.removeTracksidePin(pin.id)
-                                    if selectedPinID == pin.id { selectedPinID = nil }
-                                } catch {
-                                    library.errorMessage = error.localizedDescription
-                                }
-                            } label: {
-                                Image(systemName: "trash")
-                            }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel("Delete \(pin.name)")
-                        }
-                    }
-                }
+                mapSection(anchor: solarAnchorCoordinate, schedule: activeSchedule, sun: activeSun)
+                lightPlannerSection(anchor: solarAnchorCoordinate, schedule: activeSchedule, sun: activeSun, lunar: activeLunar)
+                savedPositionsSection(sun: activeSun)
 
                 if !photoIDs.isEmpty {
-                    Section("Apply to selected photos") {
-                        Text("\(photosInScope.count) selected in \(library.selectedSession?.name ?? "this session").")
-                            .font(.system(size: 11, design: .rounded))
-                            .foregroundStyle(Theme.textSecondary)
-                        Button {
-                            guard let selectedPinID else { return }
-                            do {
-                                try library.applyTracksidePin(selectedPinID, to: Set(photosInScope.map(\.id)))
-                                library.statusMessage = "Applied the selected trackside position to \(photosInScope.count) photos."
-                            } catch {
-                                library.errorMessage = error.localizedDescription
-                            }
-                        } label: {
-                            Label("Apply Selected Pin", systemImage: "tag")
-                        }
-                        .disabled(selectedPinID == nil || photosInScope.isEmpty)
-
-                        Button {
-                            do {
-                                let applied = try library.applySuggestedTracksidePositions(to: photoIDs)
-                                library.statusMessage = "Applied \(applied) GPS/GPX position suggestions."
-                            } catch {
-                                library.errorMessage = error.localizedDescription
-                            }
-                        } label: {
-                            Label("Apply GPS/GPX Suggestions (\(suggestionCount))", systemImage: "location")
-                        }
-                        .disabled(suggestionCount == 0)
-
-                        ForEach(photosInScope) { photo in
-                            HStack {
-                                Text(photo.url.lastPathComponent)
-                                    .lineLimit(1)
-                                Spacer()
-                                if let suggestion = library.suggestedTracksidePosition(for: photo.id) {
-                                    Text("\(suggestion.pin.name) · \(Int(suggestion.distanceMeters.rounded())) m")
-                                        .font(.system(size: 10, design: .rounded))
-                                        .foregroundStyle(Theme.accent)
-                                } else {
-                                    Text("No nearby match")
-                                        .font(.system(size: 10, design: .rounded))
-                                        .foregroundStyle(Theme.textSecondary)
-                                }
-                            }
-                        }
-                    }
+                    selectionApplySection
                 }
             }
-            .navigationTitle("Trackside Map")
+            .navigationTitle("Trackside & Light Map")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        showLocationPicker = true
+                    } label: {
+                        Label("Track", systemImage: "location.magnifyingglass")
+                    }
+                    .disabled(event == nil)
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        fieldCalcDistanceMeters = selectedPin?.aimTargetDistanceMeters
+                        fieldCalcTitle = selectedPin?.name ?? event?.track
+                        showFieldCalculators = true
+                    } label: {
+                        Label("Optics", systemImage: "camera.aperture")
+                    }
+                    .accessibilityLabel("Field Calculators")
+
                     Button("Done") { dismiss() }
+                        .fontWeight(.semibold)
                 }
             }
+        }
+        .onAppear {
+            initializePlannerIfNeeded()
         }
         .alert("Add Trackside Position", isPresented: $showPinEditor) {
             TextField("Position name (e.g. Turn 1)", text: $pinName)
@@ -2116,7 +2282,63 @@ private struct MotorsportTracksideMapView: View {
                 self.pendingCoordinate = nil
             }
         } message: {
-            Text("Name this photographer position for the selected race event.")
+            Text("Name this photographer position for the selected race event. Use Aim / Edit later to set camera direction.")
+        }
+        .sheet(item: $editingPin) { pin in
+            MotorsportPinEditorSheet(
+                pin: pin,
+                sun: activeSun,
+                onTapMapToAim: {
+                    editingPin = nil
+                    selectedPinID = pin.id
+                    isPickingAimForPinID = pin.id
+                },
+                onSave: { updated in
+                    do {
+                        try library.updateTracksidePin(updated)
+                        editingPin = nil
+                    } catch {
+                        library.errorMessage = error.localizedDescription
+                    }
+                }
+            )
+        }
+        .sheet(isPresented: $showFieldCalculators) {
+            FieldCalculatorsSheet(
+                checklist: event.flatMap { gearPlanner.list(linkedToMotorsportEventID: $0.id) },
+                initialTab: .framing,
+                initialDistanceMeters: fieldCalcDistanceMeters,
+                contextTitle: fieldCalcTitle
+            )
+        }
+        .sheet(isPresented: $showLocationPicker) {
+            ShootLocationPickerSheet(
+                title: "Set Track Location",
+                initialName: event?.track ?? "",
+                initialCoordinate: referenceCoordinate
+            ) { selection in
+                guard let event else { return }
+                do {
+                    try library.updateEventLocation(
+                        id: event.id,
+                        trackName: event.track.isEmpty ? selection.name : nil,
+                        latitude: selection.latitude,
+                        longitude: selection.longitude,
+                        timeZoneIdentifier: selection.timeZoneIdentifier
+                    )
+                    let newTZ = SolarLunarCalculator.resolvedTimeZone(
+                        identifier: selection.timeZoneIdentifier,
+                        longitude: selection.longitude
+                    )
+                    dayDate = SolarLunarCalculator.startOfDay(for: dayDate, in: newTZ)
+                    cameraPosition = .region(MKCoordinateRegion(
+                        center: selection.coordinate,
+                        span: MKCoordinateSpan(latitudeDelta: 0.02, longitudeDelta: 0.02)
+                    ))
+                } catch {
+                    library.errorMessage = error.localizedDescription
+                }
+            }
         }
         .sheet(isPresented: $showTrackImporter) {
             DocumentPicker(multiple: false, onPick: { urls in
@@ -2132,6 +2354,684 @@ private struct MotorsportTracksideMapView: View {
         }
         .sheet(item: $coveragePin) { pin in
             MotorsportPositionCoverageView(pin: pin, photos: photos(for: pin))
+        }
+    }
+
+    @ViewBuilder
+    private func mapSection(
+        anchor: CLLocationCoordinate2D?,
+        schedule: DailySolarSchedule?,
+        sun: SolarPosition?
+    ) -> some View {
+        Section {
+            if let aimPinID = isPickingAimForPinID,
+               let aimPin = library.tracksidePins.first(where: { $0.id == aimPinID }) {
+                HStack(spacing: 8) {
+                    Label("Tap map toward subject from “\(aimPin.name)”", systemImage: "viewfinder")
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Theme.accent)
+                    Spacer()
+                    Button("Cancel") {
+                        isPickingAimForPinID = nil
+                    }
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                }
+            }
+
+            MapReader { proxy in
+                Map(position: $cameraPosition) {
+                    if library.trackPoints.count > 1 {
+                        MapPolyline(coordinates: simplifiedTrack.map(\.coordinate))
+                            .stroke(Theme.accent, lineWidth: 3)
+                    }
+
+                    if let anchor, let schedule, let sun {
+                        let rayMeters = 650.0
+                        if let sunriseAz = schedule.sunriseAzimuthDegrees {
+                            let tip = SolarLunarCalculator.destinationCoordinate(from: anchor, bearingDegrees: sunriseAz, distanceMeters: rayMeters)
+                            MapPolyline(coordinates: [anchor, tip])
+                                .stroke(.orange.opacity(0.85), style: StrokeStyle(lineWidth: 2.5, dash: [6, 4]))
+                        }
+                        if let sunsetAz = schedule.sunsetAzimuthDegrees {
+                            let tip = SolarLunarCalculator.destinationCoordinate(from: anchor, bearingDegrees: sunsetAz, distanceMeters: rayMeters)
+                            MapPolyline(coordinates: [anchor, tip])
+                                .stroke(.pink.opacity(0.85), style: StrokeStyle(lineWidth: 2.5, dash: [6, 4]))
+                        }
+                        if sun.elevationDegrees > -6.0 {
+                            let sunTip = SolarLunarCalculator.destinationCoordinate(from: anchor, bearingDegrees: sun.azimuthDegrees, distanceMeters: rayMeters)
+                            MapPolyline(coordinates: [anchor, sunTip])
+                                .stroke(.yellow, lineWidth: 3.5)
+                            Annotation("Sun", coordinate: sunTip) {
+                                Image(systemName: sun.phase.symbol)
+                                    .font(.system(size: 15, weight: .bold))
+                                    .foregroundStyle(.yellow)
+                                    .padding(5)
+                                    .background(.black.opacity(0.75), in: Circle())
+                            }
+                        }
+                        if sun.elevationDegrees > 0.5 {
+                            let shadowTip = SolarLunarCalculator.destinationCoordinate(from: anchor, bearingDegrees: sun.shadowAzimuthDegrees, distanceMeters: rayMeters * 0.6)
+                            MapPolyline(coordinates: [anchor, shadowTip])
+                                .stroke(.white.opacity(0.6), style: StrokeStyle(lineWidth: 2, dash: [3, 3]))
+                        }
+                    }
+
+                    ForEach(library.tracksidePins) { pin in
+                        if let aim = pin.effectiveAimBearingDegrees {
+                            let isSelected = selectedPinID == pin.id
+                            let aimTip = SolarLunarCalculator.destinationCoordinate(
+                                from: pin.coordinate,
+                                bearingDegrees: aim,
+                                distanceMeters: isSelected ? 420 : 280
+                            )
+                            MapPolyline(coordinates: [pin.coordinate, aimTip])
+                                .stroke(isSelected ? Theme.accent : .cyan.opacity(0.75), lineWidth: isSelected ? 3.5 : 2)
+                            if isSelected {
+                                Annotation("Aim", coordinate: aimTip) {
+                                    Image(systemName: "camera.viewfinder")
+                                        .font(.system(size: 13, weight: .bold))
+                                        .foregroundStyle(Theme.accent)
+                                        .padding(4)
+                                        .background(.black.opacity(0.75), in: Circle())
+                                }
+                            }
+                        }
+                    }
+
+                    ForEach(library.tracksidePins) { pin in
+                        let coveredPhotos = photos(for: pin)
+                        Annotation(pin.name, coordinate: pin.coordinate) {
+                            Button {
+                                selectedPinID = pin.id
+                            } label: {
+                                VStack(spacing: 1) {
+                                    Text("\(coveredPhotos.count)")
+                                        .font(.system(size: 9, weight: .bold, design: .rounded).monospacedDigit())
+                                        .padding(.horizontal, 4)
+                                        .background(.regularMaterial, in: Capsule())
+                                    Image(systemName: selectedPinID == pin.id ? "mappin.circle.fill" : "mappin.circle")
+                                        .font(.system(size: 25))
+                                        .foregroundStyle(selectedPinID == pin.id ? Theme.accent : Theme.danger)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    ForEach(photosInScope.prefix(80)) { photo in
+                        if let coordinate = photo.coordinate {
+                            Marker(photo.url.lastPathComponent, coordinate: coordinate)
+                                .tint(.orange)
+                        }
+                    }
+                }
+                .mapStyle(mapStyleOption.mapStyle)
+                .mapControls {
+                    MapCompass()
+                    MapScaleView()
+                }
+                .frame(height: 340)
+                .onTapGesture { point in
+                    guard let coordinate = proxy.convert(point, from: .local) else { return }
+                    if let aimPinID = isPickingAimForPinID,
+                       var targetPin = library.tracksidePins.first(where: { $0.id == aimPinID }) {
+                        targetPin.aimTargetLatitude = coordinate.latitude
+                        targetPin.aimTargetLongitude = coordinate.longitude
+                        targetPin.aimBearingDegrees = SolarLunarCalculator.initialBearing(from: targetPin.coordinate, to: coordinate)
+                        do {
+                            try library.updateTracksidePin(targetPin)
+                            isPickingAimForPinID = nil
+                        } catch {
+                            library.errorMessage = error.localizedDescription
+                        }
+                    } else {
+                        pendingCoordinate = coordinate
+                        pinName = ""
+                        showPinEditor = true
+                    }
+                }
+            }
+            .listRowInsets(EdgeInsets())
+
+            Picker("Map Style", selection: $mapStyleOption) {
+                ForEach(PlannerMapStyleOption.allCases) { option in
+                    Text(option.rawValue).tag(option)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            HStack {
+                Label("\(library.trackPoints.count) GPX points", systemImage: "point.topleft.down.curvedto.point.bottomright.up")
+                    .font(.system(size: 11, design: .rounded))
+                    .foregroundStyle(Theme.textSecondary)
+                Spacer()
+                Button(library.trackPoints.isEmpty ? "Import GPX" : "Replace GPX") {
+                    showTrackImporter = true
+                }
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+            }
+            Text(photoIDs.isEmpty
+                 ? "Tap map to add a pin, or use Aim / Edit on a saved pin to check sun angles against your lens direction."
+                 : "Coverage is limited to selected photos. Counts include position tags and nearby GPS/GPX locations.")
+                .font(.system(size: 11, design: .rounded))
+                .foregroundStyle(Theme.textSecondary)
+        }
+    }
+
+    @ViewBuilder
+    private func lightPlannerSection(
+        anchor: CLLocationCoordinate2D?,
+        schedule: DailySolarSchedule?,
+        sun: SolarPosition?,
+        lunar: LunarSnapshot?
+    ) -> some View {
+        Section("Sun, Light & Moon Planner") {
+            if let event, event.eventDays.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(event.eventDays, id: \.self) { day in
+                            let isSelected = isSameTrackDay(day, dayDate)
+                            Button {
+                                dayDate = day
+                            } label: {
+                                Text(formatDayLabel(day))
+                                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(isSelected ? Theme.background : Theme.textPrimary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(isSelected ? Theme.accent : Theme.surfaceRaised, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+
+            if let event {
+                let scheduledSessions = event.sessions.filter { $0.scheduledStart != nil }
+                if !scheduledSessions.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(scheduledSessions) { session in
+                                if let start = session.scheduledStart {
+                                    let isSelectedSession = library.selectedSessionID == session.id
+                                    Button {
+                                        dayDate = SolarLunarCalculator.startOfDay(for: start, in: resolvedTimeZone)
+                                        minutesFromMidnight = SolarLunarCalculator.minutesFromMidnight(for: start, in: resolvedTimeZone)
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(session.name)
+                                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                            if let summary = session.scheduleSummary(in: resolvedTimeZone) {
+                                                Text(summary)
+                                                    .font(.system(size: 10, design: .rounded).monospacedDigit())
+                                            }
+                                        }
+                                        .foregroundStyle(isSelectedSession ? Theme.background : Theme.textPrimary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(isSelectedSession ? Theme.accent : Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: 8))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+
+            if let anchor, let schedule, let sun, let lunar {
+                let assessment = SolarLunarCalculator.assessLighting(
+                    sun: sun,
+                    aimBearingDegrees: selectedPin?.effectiveAimBearingDegrees
+                )
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(selectedPin.map { "Centering light on \($0.name)" } ?? (event?.track.isEmpty == false ? event!.track : "Track Coordinate"))
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .foregroundStyle(Theme.textPrimary)
+                            Text(String(format: "%.4f, %.4f · %@", anchor.latitude, anchor.longitude, resolvedTimeZone.abbreviation(for: selectedTimestamp) ?? resolvedTimeZone.identifier))
+                                .font(.system(size: 10, design: .rounded).monospacedDigit())
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                        Spacer()
+                        Text(formatTime(selectedTimestamp))
+                            .font(.system(size: 18, weight: .bold, design: .rounded).monospacedDigit())
+                            .foregroundStyle(Theme.accent)
+                    }
+
+                    Slider(
+                        value: Binding(
+                            get: { Double(minutesFromMidnight) },
+                            set: { minutesFromMidnight = Int($0.rounded()) }
+                        ),
+                        in: 0...1439,
+                        step: 5
+                    )
+                    .tint(Theme.accent)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(schedule.quickJumpEvents) { event in
+                                Button {
+                                    minutesFromMidnight = SolarLunarCalculator.minutesFromMidnight(for: event.date, in: resolvedTimeZone)
+                                } label: {
+                                    Label(event.shortLabel, systemImage: event.symbol)
+                                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                                        .foregroundStyle(Theme.textPrimary)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 5)
+                                        .background(Theme.surfaceRaised, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    HStack(spacing: 8) {
+                        Image(systemName: sun.phase.symbol)
+                            .foregroundStyle(.yellow)
+                        Text(sun.phase.title)
+                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        Text(String(format: "· El %.0f° · Az %d° %@", sun.elevationDegrees, Int(sun.azimuthDegrees.rounded()), sun.cardinalAzimuth))
+                            .font(.system(size: 11, design: .rounded).monospacedDigit())
+                            .foregroundStyle(Theme.textSecondary)
+                        Spacer()
+                        Pill(text: assessment.quality.shortLabel, tone: lightingColor(for: assessment.quality))
+                    }
+
+                    Text("\(assessment.headline): \(assessment.detail)")
+                        .font(.system(size: 11, design: .rounded))
+                        .foregroundStyle(Theme.textSecondary)
+
+                    HStack(spacing: 8) {
+                        Label("\(lunar.phaseName) (\(lunar.illuminationPercent)%)", systemImage: lunar.phaseSymbol)
+                            .font(.system(size: 11, weight: .medium, design: .rounded))
+                            .foregroundStyle(Theme.textPrimary)
+                        Spacer()
+                        Text(moonRiseSetText(lunar))
+                            .font(.system(size: 10, design: .rounded).monospacedDigit())
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
+
+                DisclosureGroup("Full Sun & Twilight Timetable", isExpanded: $showTimetable) {
+                    VStack(spacing: 5) {
+                        timetableRow("Astronomical Dawn", schedule.astronomicalDawn)
+                        timetableRow("Nautical Dawn", schedule.nauticalDawn)
+                        timetableRow("Blue Hour AM (Civil Dawn)", schedule.civilDawn)
+                        timetableRow("Sunrise", schedule.sunrise, azimuth: schedule.sunriseAzimuthDegrees)
+                        timetableRow("Morning Golden Hour Ends", schedule.morningGoldenHourEnd)
+                        timetableRow("Solar Noon", schedule.solarNoon, extra: String(format: "Max %.0f°", schedule.solarNoonElevationDegrees))
+                        timetableRow("Evening Golden Hour Starts", schedule.afternoonGoldenHourStart)
+                        timetableRow("Sunset", schedule.sunset, azimuth: schedule.sunsetAzimuthDegrees)
+                        timetableRow("Blue Hour PM (Civil Dusk)", schedule.civilDusk)
+                        timetableRow("Nautical Dusk", schedule.nauticalDusk)
+                        timetableRow("Astronomical Dusk", schedule.astronomicalDusk)
+                    }
+                    .padding(.vertical, 4)
+                }
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Set this event's circuit or map coordinate to calculate sun rays, golden hour, azimuths, and moon phase.")
+                        .font(.system(size: 12, design: .rounded))
+                        .foregroundStyle(Theme.textSecondary)
+                    Button {
+                        showLocationPicker = true
+                    } label: {
+                        Label("Pick Circuit Preset or Track Coordinate", systemImage: "mappin.and.ellipse")
+                    }
+                    .disabled(event == nil)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func savedPositionsSection(sun: SolarPosition?) -> some View {
+        let pins = displayedPins(sun: sun)
+        Section {
+            if !library.tracksidePins.isEmpty && sun != nil {
+                Toggle("Sort by Best Light", isOn: $sortByBestLight)
+                    .font(.system(size: 12, weight: .medium, design: .rounded))
+            }
+            if pins.isEmpty {
+                Text("No named positions yet. Add one by tapping its location on the map.")
+                    .font(.system(size: 12, design: .rounded))
+                    .foregroundStyle(Theme.textSecondary)
+            }
+            ForEach(pins) { pin in
+                let coveredPhotos = photos(for: pin)
+                let pinAssessment = sun.map {
+                    SolarLunarCalculator.assessLighting(sun: $0, aimBearingDegrees: pin.effectiveAimBearingDegrees)
+                }
+                HStack(spacing: 8) {
+                    Button {
+                        selectedPinID = pin.id
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: selectedPinID == pin.id ? "checkmark.circle.fill" : "mappin")
+                                .foregroundStyle(selectedPinID == pin.id ? Theme.accent : Theme.textSecondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(pin.name)
+                                        .foregroundStyle(Theme.textPrimary)
+                                    if let pinAssessment {
+                                        Pill(
+                                            text: pin.effectiveAimBearingDegrees == nil ? pinAssessment.sun.phase.title : pinAssessment.quality.shortLabel,
+                                            tone: pin.effectiveAimBearingDegrees == nil ? Theme.textSecondary : lightingColor(for: pinAssessment.quality)
+                                        )
+                                    }
+                                }
+                                if let aim = pin.effectiveAimBearingDegrees {
+                                    let distanceSuffix = pin.aimTargetDistanceMeters.map { " · \(Int($0.rounded())) m" } ?? ""
+                                    Text("Aim \(Int(aim.rounded()))° \(SolarLunarCalculator.cardinalDirection(for: aim))\(distanceSuffix)")
+                                        .font(.system(size: 10, design: .rounded).monospacedDigit())
+                                        .foregroundStyle(Theme.textSecondary)
+                                }
+                            }
+                            Spacer()
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if let distanceMeters = pin.aimTargetDistanceMeters {
+                        Button {
+                            selectedPinID = pin.id
+                            fieldCalcDistanceMeters = distanceMeters
+                            fieldCalcTitle = pin.name
+                            showFieldCalculators = true
+                        } label: {
+                            Image(systemName: "viewfinder")
+                                .foregroundStyle(Theme.accent)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Open Optics Calculators for \(pin.name)")
+                    }
+
+                    Button {
+                        editingPin = pin
+                    } label: {
+                        Image(systemName: pin.effectiveAimBearingDegrees == nil ? "safari" : "safari.fill")
+                            .foregroundStyle(pin.effectiveAimBearingDegrees == nil ? Theme.textSecondary : Theme.accent)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Set camera aim or rename \(pin.name)")
+
+                    Button {
+                        coveragePin = pin
+                    } label: {
+                        Label("\(coveredPhotos.count)",
+                              systemImage: coveredPhotos.isEmpty ? "photo" : "photo.stack")
+                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+                            .foregroundStyle(coveredPhotos.isEmpty ? Theme.textSecondary : Theme.accent)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel(coveredPhotos.isEmpty
+                                        ? "\(pin.name), uncovered"
+                                        : "\(pin.name), \(coveredPhotos.count) photos")
+
+                    Button(role: .destructive) {
+                        do {
+                            try library.removeTracksidePin(pin.id)
+                            if selectedPinID == pin.id { selectedPinID = nil }
+                        } catch {
+                            library.errorMessage = error.localizedDescription
+                        }
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Delete \(pin.name)")
+                }
+            }
+        } header: {
+            Text("Saved positions")
+        }
+    }
+
+    private var selectionApplySection: some View {
+        Section("Apply to selected photos") {
+            Text("\(photosInScope.count) selected in \(library.selectedSession?.name ?? "this session").")
+                .font(.system(size: 11, design: .rounded))
+                .foregroundStyle(Theme.textSecondary)
+            Button {
+                guard let selectedPinID else { return }
+                do {
+                    try library.applyTracksidePin(selectedPinID, to: Set(photosInScope.map(\.id)))
+                    library.statusMessage = "Applied the selected trackside position to \(photosInScope.count) photos."
+                } catch {
+                    library.errorMessage = error.localizedDescription
+                }
+            } label: {
+                Label("Apply Selected Pin", systemImage: "tag")
+            }
+            .disabled(selectedPinID == nil || photosInScope.isEmpty)
+
+            Button {
+                do {
+                    let applied = try library.applySuggestedTracksidePositions(to: photoIDs)
+                    library.statusMessage = "Applied \(applied) GPS/GPX position suggestions."
+                } catch {
+                    library.errorMessage = error.localizedDescription
+                }
+            } label: {
+                Label("Apply GPS/GPX Suggestions (\(suggestionCount))", systemImage: "location")
+            }
+            .disabled(suggestionCount == 0)
+
+            ForEach(photosInScope) { photo in
+                HStack {
+                    Text(photo.url.lastPathComponent)
+                        .lineLimit(1)
+                    Spacer()
+                    if let suggestion = library.suggestedTracksidePosition(for: photo.id) {
+                        Text("\(suggestion.pin.name) · \(Int(suggestion.distanceMeters.rounded())) m")
+                            .font(.system(size: 10, design: .rounded))
+                            .foregroundStyle(Theme.accent)
+                    } else {
+                        Text("No nearby match")
+                            .font(.system(size: 10, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
+            }
+        }
+    }
+
+    private func initializePlannerIfNeeded() {
+        guard !hasInitializedPlanner else { return }
+        hasInitializedPlanner = true
+        let tz = resolvedTimeZone
+        if let selectedSession = library.selectedSession, let start = selectedSession.scheduledStart {
+            dayDate = SolarLunarCalculator.startOfDay(for: start, in: tz)
+            minutesFromMidnight = SolarLunarCalculator.minutesFromMidnight(for: start, in: tz)
+        } else if let event {
+            dayDate = SolarLunarCalculator.startOfDay(for: event.date, in: tz)
+            minutesFromMidnight = 14 * 60
+        }
+        if library.trackPoints.isEmpty && library.tracksidePins.isEmpty,
+           let ref = referenceCoordinate {
+            cameraPosition = .region(MKCoordinateRegion(
+                center: ref,
+                span: MKCoordinateSpan(latitudeDelta: 0.02, longitudeDelta: 0.02)
+            ))
+        }
+    }
+
+    private func isSameTrackDay(_ lhs: Date, _ rhs: Date) -> Bool {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = resolvedTimeZone
+        return calendar.isDate(lhs, inSameDayAs: rhs)
+    }
+
+    private func formatDayLabel(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.timeZone = resolvedTimeZone
+        formatter.dateFormat = "E MMM d"
+        return formatter.string(from: date)
+    }
+
+    private func formatTime(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.timeZone = resolvedTimeZone
+        formatter.dateFormat = "HH:mm"
+        return formatter.string(from: date)
+    }
+
+    private func moonRiseSetText(_ lunar: LunarSnapshot) -> String {
+        var parts: [String] = []
+        if let rise = lunar.moonrise { parts.append("Rise \(formatTime(rise))") }
+        if let set = lunar.moonset { parts.append("Set \(formatTime(set))") }
+        if parts.isEmpty {
+            return String(format: "El %.0f°", lunar.elevationDegrees)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    @ViewBuilder
+    private func timetableRow(_ title: String, _ date: Date?, azimuth: Double? = nil, extra: String? = nil) -> some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 11, design: .rounded))
+                .foregroundStyle(Theme.textPrimary)
+            Spacer()
+            if let azimuth {
+                Text("\(Int(azimuth.rounded()))° \(SolarLunarCalculator.cardinalDirection(for: azimuth))")
+                    .font(.system(size: 10, design: .rounded).monospacedDigit())
+                    .foregroundStyle(Theme.textSecondary)
+            } else if let extra {
+                Text(extra)
+                    .font(.system(size: 10, design: .rounded).monospacedDigit())
+                    .foregroundStyle(Theme.textSecondary)
+            }
+            Text(date.map { formatTime($0) } ?? "—")
+                .font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
+                .foregroundStyle(date == nil ? Theme.textSecondary : Theme.accent)
+        }
+    }
+
+    private func lightingColor(for quality: LightingQuality) -> Color {
+        switch quality {
+        case .threeQuarterFrontlit, .frontlit: return Theme.success
+        case .sidelit, .blueHour: return Theme.accent
+        case .threeQuarterBacklit, .overhead: return .orange
+        case .backlit, .flareRisk: return Theme.danger
+        case .night: return Theme.textSecondary
+        }
+    }
+}
+
+private struct MotorsportPinEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let pin: MotorsportPositionPin
+    let sun: SolarPosition?
+    let onTapMapToAim: () -> Void
+    let onSave: (MotorsportPositionPin) -> Void
+
+    @State private var name: String
+    @State private var aimEnabled: Bool
+    @State private var bearingDegrees: Double
+    @State private var clearedTargetCoordinate = false
+
+    init(
+        pin: MotorsportPositionPin,
+        sun: SolarPosition?,
+        onTapMapToAim: @escaping () -> Void,
+        onSave: @escaping (MotorsportPositionPin) -> Void
+    ) {
+        self.pin = pin
+        self.sun = sun
+        self.onTapMapToAim = onTapMapToAim
+        self.onSave = onSave
+        _name = State(initialValue: pin.name)
+        _aimEnabled = State(initialValue: pin.effectiveAimBearingDegrees != nil)
+        _bearingDegrees = State(initialValue: pin.effectiveAimBearingDegrees ?? 90)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Position Name") {
+                    TextField("Position name", text: $name)
+                }
+
+                Section("Camera Aim Direction") {
+                    Toggle("Enable Aim Bearing", isOn: $aimEnabled)
+                    if aimEnabled {
+                        HStack {
+                            Text("Compass Bearing")
+                            Spacer()
+                            Text("\(Int(bearingDegrees.rounded()))° \(SolarLunarCalculator.cardinalDirection(for: bearingDegrees))")
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $bearingDegrees, in: 0...359, step: 1) {
+                            Text("Aim Bearing")
+                        } onEditingChanged: { _ in
+                            clearedTargetCoordinate = true
+                        }
+                    }
+                    Button {
+                        onTapMapToAim()
+                    } label: {
+                        Label("Tap Map Toward Subject", systemImage: "viewfinder")
+                    }
+                    if pin.effectiveAimBearingDegrees != nil || aimEnabled {
+                        Button("Clear Aim Direction", role: .destructive) {
+                            aimEnabled = false
+                            clearedTargetCoordinate = true
+                        }
+                    }
+                }
+
+                if let sun {
+                    let assessment = SolarLunarCalculator.assessLighting(
+                        sun: sun,
+                        aimBearingDegrees: aimEnabled ? bearingDegrees : nil
+                    )
+                    Section("Lighting Preview") {
+                        Text("\(assessment.quality.title) — \(assessment.headline)")
+                            .font(.subheadline.weight(.semibold))
+                        Text(assessment.detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .navigationTitle("Edit Position")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        var updated = pin
+                        updated.name = name
+                        if aimEnabled {
+                            updated.aimBearingDegrees = bearingDegrees
+                            if clearedTargetCoordinate {
+                                updated.aimTargetLatitude = nil
+                                updated.aimTargetLongitude = nil
+                            }
+                        } else {
+                            updated.aimBearingDegrees = nil
+                            updated.aimTargetLatitude = nil
+                            updated.aimTargetLongitude = nil
+                        }
+                        onSave(updated)
+                    }
+                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
         }
     }
 }

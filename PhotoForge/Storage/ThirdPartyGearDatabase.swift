@@ -1,7 +1,11 @@
 import Foundation
 
 enum BuiltInGearDatabase {
-    static let allEntries: [GearCatalogEntry] = SonyGearDatabase.allEntries + ThirdPartyGearDatabase.allEntries
+    static let allEntries: [GearCatalogEntry] = (
+        SonyGearDatabase.allEntries
+        + ThirdPartyGearDatabase.allEntries
+        + ExtendedGearDatabase.allEntries
+    )
 
     static let byID: [UUID: GearCatalogEntry] = Dictionary(
         uniqueKeysWithValues: allEntries.map { ($0.id, $0) }

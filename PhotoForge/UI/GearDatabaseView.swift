@@ -11,6 +11,7 @@ private enum DatabaseSeriesFilter: Identifiable {
     case fullFrame
     case apsc
     case cinemaVlog
+    case actionCameras
 
     // Lens sub-filters
     case sonyLenses
@@ -25,11 +26,27 @@ private enum DatabaseSeriesFilter: Identifiable {
     // Memory card sub-filters
     case sonyCards
     case lexarCards
+    case sandiskCards
+    case progradeCards
+    case angelbirdCards
+    case samsungCards
+    case kingstonCards
     case cfexpressA
     case cfexpressB
     case sdUHSII
     case sdUHSI
     case microSD
+
+    // Power sub-filters
+    case powerBanks
+    case cameraBatteries
+    case chargers
+    case ankerPower
+    case ugreenPower
+    case nitecorePower
+    case shargePower
+    case djiPower
+    case sonyPower
 
     // Drive & Reader sub-filters
     case pgytechReaders
@@ -47,6 +64,7 @@ private enum DatabaseSeriesFilter: Identifiable {
         case .fullFrame: return "fullFrame"
         case .apsc: return "apsc"
         case .cinemaVlog: return "cinemaVlog"
+        case .actionCameras: return "actionCameras"
         case .sonyLenses: return "sonyLenses"
         case .tamronLenses: return "tamronLenses"
         case .sigmaLenses: return "sigmaLenses"
@@ -57,11 +75,25 @@ private enum DatabaseSeriesFilter: Identifiable {
         case .apscMount: return "apscMount"
         case .sonyCards: return "sonyCards"
         case .lexarCards: return "lexarCards"
+        case .sandiskCards: return "sandiskCards"
+        case .progradeCards: return "progradeCards"
+        case .angelbirdCards: return "angelbirdCards"
+        case .samsungCards: return "samsungCards"
+        case .kingstonCards: return "kingstonCards"
         case .cfexpressA: return "cfexpressA"
         case .cfexpressB: return "cfexpressB"
         case .sdUHSII: return "sdUHSII"
         case .sdUHSI: return "sdUHSI"
         case .microSD: return "microSD"
+        case .powerBanks: return "powerBanks"
+        case .cameraBatteries: return "cameraBatteries"
+        case .chargers: return "chargers"
+        case .ankerPower: return "ankerPower"
+        case .ugreenPower: return "ugreenPower"
+        case .nitecorePower: return "nitecorePower"
+        case .shargePower: return "shargePower"
+        case .djiPower: return "djiPower"
+        case .sonyPower: return "sonyPower"
         case .pgytechReaders: return "pgytechReaders"
         case .sonyReaders: return "sonyReaders"
         case .ipadPro: return "ipadPro"
@@ -77,6 +109,7 @@ private enum DatabaseSeriesFilter: Identifiable {
         case .fullFrame: return "Full-Frame"
         case .apsc: return "APS-C"
         case .cinemaVlog: return "Cinema / Vlog"
+        case .actionCameras: return "Action Cameras"
         case .sonyLenses: return "Sony"
         case .tamronLenses: return "Tamron"
         case .sigmaLenses: return "Sigma"
@@ -87,11 +120,25 @@ private enum DatabaseSeriesFilter: Identifiable {
         case .apscMount: return "APS-C"
         case .sonyCards: return "Sony"
         case .lexarCards: return "Lexar"
+        case .sandiskCards: return "SanDisk"
+        case .progradeCards: return "ProGrade"
+        case .angelbirdCards: return "Angelbird"
+        case .samsungCards: return "Samsung"
+        case .kingstonCards: return "Kingston"
         case .cfexpressA: return "CFexpress A"
         case .cfexpressB: return "CFexpress B"
         case .sdUHSII: return "SD UHS-II"
         case .sdUHSI: return "SD UHS-I"
         case .microSD: return "microSD"
+        case .powerBanks: return "Power Banks"
+        case .cameraBatteries: return "Batteries"
+        case .chargers: return "Chargers"
+        case .ankerPower: return "Anker"
+        case .ugreenPower: return "UGREEN"
+        case .nitecorePower: return "Nitecore"
+        case .shargePower: return "Sharge"
+        case .djiPower: return "DJI"
+        case .sonyPower: return "Sony"
         case .pgytechReaders: return "PGYTECH"
         case .sonyReaders: return "Sony"
         case .ipadPro: return "iPad Pro"
@@ -104,11 +151,20 @@ private enum DatabaseSeriesFilter: Identifiable {
     static func options(for category: GearCategory?) -> [DatabaseSeriesFilter] {
         switch category {
         case .cameraBody:
-            return [.all, .fullFrame, .apsc, .cinemaVlog]
+            return [.all, .fullFrame, .apsc, .cinemaVlog, .actionCameras]
         case .lens:
             return [.all, .sonyLenses, .tamronLenses, .sigmaLenses, .gMaster, .gSeries, .feStandard, .zeiss, .apscMount]
         case .memoryCards:
-            return [.all, .sonyCards, .lexarCards, .cfexpressA, .cfexpressB, .sdUHSII, .sdUHSI, .microSD]
+            return [
+                .all,
+                .sonyCards, .lexarCards, .sandiskCards, .progradeCards, .angelbirdCards, .samsungCards, .kingstonCards,
+                .cfexpressA, .cfexpressB, .sdUHSII, .sdUHSI, .microSD
+            ]
+        case .power:
+            return [
+                .all, .powerBanks, .cameraBatteries, .chargers,
+                .ankerPower, .ugreenPower, .nitecorePower, .shargePower, .djiPower, .sonyPower
+            ]
         case .storage:
             return [.all, .pgytechReaders, .sonyReaders]
         case .tablets:
@@ -128,6 +184,8 @@ private enum DatabaseSeriesFilter: Identifiable {
             return entry.series == "APS-C"
         case .cinemaVlog:
             return entry.series == "Cinema / Vlog"
+        case .actionCameras:
+            return entry.series == "Action Camera"
         case .sonyLenses:
             return entry.brand == "Sony"
         case .tamronLenses:
@@ -149,6 +207,16 @@ private enum DatabaseSeriesFilter: Identifiable {
             return entry.brand == "Sony"
         case .lexarCards:
             return entry.brand == "Lexar"
+        case .sandiskCards:
+            return entry.brand == "SanDisk"
+        case .progradeCards:
+            return entry.brand == "ProGrade Digital"
+        case .angelbirdCards:
+            return entry.brand == "Angelbird"
+        case .samsungCards:
+            return entry.brand == "Samsung"
+        case .kingstonCards:
+            return entry.brand == "Kingston"
         case .cfexpressA:
             return entry.series == "CFexpress A"
         case .cfexpressB:
@@ -159,6 +227,24 @@ private enum DatabaseSeriesFilter: Identifiable {
             return entry.series == "SD UHS-I"
         case .microSD:
             return entry.series == "microSD"
+        case .powerBanks:
+            return entry.specs.powerKind == .powerBank
+        case .cameraBatteries:
+            return entry.specs.powerKind == .cameraBattery
+        case .chargers:
+            return entry.specs.powerKind == .charger
+        case .ankerPower:
+            return entry.brand == "Anker"
+        case .ugreenPower:
+            return entry.brand == "UGREEN"
+        case .nitecorePower:
+            return entry.brand == "Nitecore"
+        case .shargePower:
+            return entry.brand == "Sharge"
+        case .djiPower:
+            return entry.brand == "DJI"
+        case .sonyPower:
+            return entry.brand == "Sony"
         case .pgytechReaders:
             return entry.brand == "PGYTECH"
         case .sonyReaders:
@@ -303,7 +389,7 @@ struct GearDatabaseSectionView: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(Theme.textSecondary)
-                TextField("Search Sony, Tamron, Sigma, Lexar, CreateMate, iPad…", text: $searchText)
+                TextField("Search Sony, DJI, Anker, Tamron, Sigma, SanDisk, Lexar…", text: $searchText)
                     .font(.system(size: 13, design: .rounded))
                 if !searchText.isEmpty {
                     Button {

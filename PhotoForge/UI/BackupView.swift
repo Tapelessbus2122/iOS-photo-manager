@@ -10,6 +10,8 @@ struct BackupView: View {
     @ObservedObject private var presetStore = BackupPresetStore.shared
 
     @State private var showDestinationPicker = false
+    @State private var showSecondaryDestinationPicker = false
+    @State private var showTransferHistory = false
     @State private var confirmMove = false
     @State private var showSavePresetPrompt = false
     @State private var newPresetName = ""
@@ -33,13 +35,34 @@ struct BackupView: View {
         .background { AppAppearanceBackground(appearance: .shared) }
         .navigationTitle(backup.mode.title)
         .tint(appearance.accentColor)
-        .toolbar { AppSettingsToolbar() }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showTransferHistory = true
+                } label: {
+                    Image(systemName: "clock.arrow.circlepath")
+                }
+                .accessibilityLabel("Transfer history")
+            }
+            AppSettingsToolbar()
+        }
+        .sheet(isPresented: $showTransferHistory) {
+            TransferHistoryView()
+        }
         .sheet(isPresented: $showDestinationPicker) {
             DestinationPicker(initial: backup.destination ?? .local,
                               initialPath: backup.destination == nil ? "/" : backup.destinationPath,
                               isMove: isMove,
                               title: isMove ? "Move To" : "Back Up To") { location, path in
                 backup.setDestination(location, path: path)
+            }
+        }
+        .sheet(isPresented: $showSecondaryDestinationPicker) {
+            DestinationPicker(initial: backup.secondaryDestination ?? .local,
+                              initialPath: backup.secondaryDestination == nil ? "/" : backup.secondaryDestinationPath,
+                              isMove: false,
+                              title: "Secondary Destination (Dual Copy)") { location, path in
+                backup.setSecondaryDestination(location, path: path)
             }
         }
         .alert("Save Backup Preset", isPresented: $showSavePresetPrompt) {
@@ -71,7 +94,7 @@ struct BackupView: View {
     }
 
     private var moveConfirmationTitle: String {
-        let count = backup.plan?.files.count ?? 0
+        let count = backup.totalPlannedTransferFiles
         return "Move \(count) File\(count == 1 ? "" : "s")?"
     }
 
@@ -283,10 +306,50 @@ struct BackupView: View {
                 }
             }
             .disabled(backup.isBusy)
+
+            if !isMove {
+                if let secondary = backup.secondaryDestination {
+                    HStack(spacing: 10) {
+                        Button {
+                            showSecondaryDestinationPicker = true
+                        } label: {
+                            LocationRow(
+                                title: secondary.title,
+                                subtitle: backup.secondaryDestinationDisplayPath == "/"
+                                    ? "Dual copy · Top level"
+                                    : "Dual copy · \(backup.secondaryDestinationDisplayPath)",
+                                symbol: secondary.symbol,
+                                tint: Theme.success
+                            )
+                        }
+                        .disabled(backup.isBusy)
+
+                        Button(role: .destructive) {
+                            backup.clearSecondaryDestination()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(backup.isBusy)
+                        .accessibilityLabel("Remove secondary destination")
+                    }
+                } else {
+                    Button {
+                        showSecondaryDestinationPicker = true
+                    } label: {
+                        Label("Add Secondary Destination (Dual Copy)", systemImage: "externaldrive.badge.checkmark")
+                            .foregroundStyle(Theme.accent)
+                    }
+                    .disabled(backup.isBusy)
+                }
+            }
         } header: {
             SectionLabel(text: isMove ? "Move to" : "Back up to")
         } footer: {
-            Text("Each selected item goes into this folder under its own name. A file counts as already there when a file with the same name is in the same place.")
+            Text(isMove
+                 ? "Each selected item goes into this folder under its own name. A file counts as already there when a file with the same name is in the same place."
+                 : "Optionally add a second destination to write redundant copies in one run and log SHA-256 verification to Transfer History.")
         }
     }
 
@@ -313,7 +376,7 @@ struct BackupView: View {
             case .scanned:
                 if let plan = backup.plan {
                     planSummary(plan)
-                    if !plan.files.isEmpty {
+                    if backup.totalPlannedTransferFiles > 0 {
                         Button {
                             if isMove {
                                 confirmMove = true
@@ -321,7 +384,7 @@ struct BackupView: View {
                                 backup.startBackup()
                             }
                         } label: {
-                            Text("\(backup.mode.title) \(plan.files.count) File\(plan.files.count == 1 ? "" : "s")")
+                            Text("\(backup.mode.title) \(backup.totalPlannedTransferFiles) File\(backup.totalPlannedTransferFiles == 1 ? "" : "s")")
                         }
                         .buttonStyle(PrimaryButtonStyle())
                     }
@@ -391,13 +454,14 @@ struct BackupView: View {
     @ViewBuilder
     private func planSummary(_ plan: BackupPlan) -> some View {
         let destinationTitle = backup.destination?.title ?? "the destination"
-        if plan.files.isEmpty {
+        let secondaryFiles = backup.secondaryPlan?.files.count ?? 0
+        if backup.totalPlannedTransferFiles == 0 {
             VStack(alignment: .leading, spacing: 4) {
                 Label(isMove ? "Nothing to move" : "Everything is up to date",
                       systemImage: "checkmark.circle.fill")
                     .font(.system(size: 14, weight: .semibold, design: .rounded))
                     .foregroundStyle(Theme.success)
-                Text("All \(plan.checkedCount) file\(plan.checkedCount == 1 ? " is" : "s are") already in \(destinationTitle).")
+                Text("All \(plan.checkedCount) file\(plan.checkedCount == 1 ? " is" : "s are") already in place.")
                     .font(.system(size: 12, design: .rounded))
                     .foregroundStyle(Theme.textSecondary)
             }
@@ -407,17 +471,22 @@ struct BackupView: View {
                 if plan.updatedCount > 0 {
                     Text(isMove
                          ? "\(plan.files.count) of \(plan.checkedCount) files will be moved (\(plan.newCount) new, \(plan.updatedCount) updated)"
-                         : "\(plan.newCount) missing, \(plan.updatedCount) updated (of \(plan.checkedCount) checked)")
+                         : "\(plan.newCount) missing, \(plan.updatedCount) updated in \(destinationTitle) (of \(plan.checkedCount) checked)")
                         .font(.system(size: 14, weight: .semibold, design: .rounded))
                         .foregroundStyle(Theme.textPrimary)
                 } else {
                     Text(isMove
                          ? "\(plan.files.count) of \(plan.checkedCount) files will be moved"
-                         : "\(plan.files.count) of \(plan.checkedCount) files are missing")
+                         : "\(plan.files.count) of \(plan.checkedCount) files missing in \(destinationTitle)")
                         .font(.system(size: 14, weight: .semibold, design: .rounded))
                         .foregroundStyle(Theme.textPrimary)
                 }
-                Text("\(plan.totalBytes.byteString) to \(isMove ? "move" : "copy") to \(destinationTitle)")
+                if let secDest = backup.secondaryDestination, let secPlan = backup.secondaryPlan {
+                    Text("Secondary (\(secDest.title)): \(secPlan.files.count) file\(secPlan.files.count == 1 ? "" : "s") queued (\(secPlan.totalBytes.byteString))")
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .foregroundStyle(Theme.accent)
+                }
+                Text("\(backup.totalPlannedTransferBytes.byteString) total to \(isMove ? "move" : "copy")\(secondaryFiles > 0 ? " across 2 destinations" : " to \(destinationTitle)")")
                     .font(.system(size: 12, design: .rounded))
                     .foregroundStyle(Theme.textSecondary)
                 if isMove && plan.presentCount > 0 {
@@ -474,31 +543,57 @@ struct BackupView: View {
 
     @ViewBuilder
     private var missingFilesSection: some View {
-        if backup.phase == .scanned, let plan = backup.plan, !plan.files.isEmpty {
-            Section {
-                ForEach(plan.files.prefix(missingListLimit)) { file in
-                    HStack(spacing: 8) {
-                        Text(file.relativePath)
-                            .font(.system(size: 12, design: .rounded))
-                            .foregroundStyle(Theme.textPrimary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        if file.isUpdate {
-                            Pill(text: "Update", tone: Theme.accent)
+        if backup.phase == .scanned, backup.totalPlannedTransferFiles > 0 {
+            if let plan = backup.plan, !plan.files.isEmpty {
+                Section {
+                    ForEach(plan.files.prefix(missingListLimit)) { file in
+                        HStack(spacing: 8) {
+                            Text(file.relativePath)
+                                .font(.system(size: 12, design: .rounded))
+                                .foregroundStyle(Theme.textPrimary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            if file.isUpdate {
+                                Pill(text: "Update", tone: Theme.accent)
+                            }
+                            Spacer(minLength: 8)
+                            Text(file.size.byteString)
+                                .font(.system(size: 11, design: .rounded).monospacedDigit())
+                                .foregroundStyle(Theme.textSecondary)
                         }
-                        Spacer(minLength: 8)
-                        Text(file.size.byteString)
-                            .font(.system(size: 11, design: .rounded).monospacedDigit())
+                    }
+                    if plan.files.count > missingListLimit {
+                        Text("And \(plan.files.count - missingListLimit) more")
+                            .font(.system(size: 12, design: .rounded))
                             .foregroundStyle(Theme.textSecondary)
                     }
+                } header: {
+                    SectionLabel(text: isMove ? "To move" : (plan.updatedCount > 0 ? "To transfer (Primary)" : "Missing at primary destination"))
                 }
-                if plan.files.count > missingListLimit {
-                    Text("And \(plan.files.count - missingListLimit) more")
-                        .font(.system(size: 12, design: .rounded))
-                        .foregroundStyle(Theme.textSecondary)
+            }
+            if let secDest = backup.secondaryDestination, let secPlan = backup.secondaryPlan, !secPlan.files.isEmpty {
+                Section {
+                    ForEach(secPlan.files.prefix(missingListLimit)) { file in
+                        HStack(spacing: 8) {
+                            Text(file.relativePath)
+                                .font(.system(size: 12, design: .rounded))
+                                .foregroundStyle(Theme.textPrimary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 8)
+                            Text(file.size.byteString)
+                                .font(.system(size: 11, design: .rounded).monospacedDigit())
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                    }
+                    if secPlan.files.count > missingListLimit {
+                        Text("And \(secPlan.files.count - missingListLimit) more")
+                            .font(.system(size: 12, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                } header: {
+                    SectionLabel(text: "Secondary: \(secDest.title) (\(secPlan.files.count))")
                 }
-            } header: {
-                SectionLabel(text: isMove ? "To move" : (plan.updatedCount > 0 ? "To transfer" : "Missing at destination"))
             }
         }
     }

@@ -251,6 +251,28 @@ final class ServerStore: ObservableObject {
         disconnect(profile.id)
     }
 
+    /// Merges server profiles from an app backup snapshot without reading or modifying Keychain secrets.
+    @discardableResult
+    func mergeImportedProfiles(_ incoming: [ServerProfile]) -> Int {
+        var changed = 0
+        for profile in incoming {
+            if let index = profiles.firstIndex(where: { $0.id == profile.id }) {
+                if profiles[index] != profile {
+                    profiles[index] = profile
+                    disconnect(profile.id)
+                    changed += 1
+                }
+            } else {
+                profiles.append(profile)
+                changed += 1
+            }
+        }
+        if changed > 0 {
+            persist()
+        }
+        return changed
+    }
+
     func delete(_ profile: ServerProfile) {
         profiles.removeAll { $0.id == profile.id }
         Keychain.remove(account: profile.id.uuidString)

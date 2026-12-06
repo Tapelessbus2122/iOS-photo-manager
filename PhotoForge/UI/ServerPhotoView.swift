@@ -28,7 +28,7 @@ struct ServerPhotoView: View {
 
     private static let supportedExtensions: Set<String> = [
         "DNG", "CR2", "CR3", "NEF", "ARW", "RAF", "ORF", "RW2",
-        "TIF", "TIFF", "JPG", "JPEG", "HEIC", "PNG"
+        "TIF", "TIFF", "JPG", "JPEG", "HEIC", "HEIF", "HIF", "PNG"
     ]
 
     private var filteredPhotos: [RemoteItem] {

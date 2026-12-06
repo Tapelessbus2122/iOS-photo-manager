@@ -358,8 +358,12 @@ final class GearPlannerTests: XCTestCase {
     @MainActor
     func testThirdPartyReadersLensesAndIPadsDatabase() throws {
         let entries = BuiltInGearDatabase.allEntries
-        XCTAssertEqual(entries.count, SonyGearDatabase.allEntries.count + ThirdPartyGearDatabase.allEntries.count)
-        XCTAssertEqual(entries.count, 346)
+        XCTAssertEqual(
+            entries.count,
+            SonyGearDatabase.allEntries.count + ThirdPartyGearDatabase.allEntries.count + ExtendedGearDatabase.allEntries.count
+        )
+        XCTAssertEqual(ExtendedGearDatabase.allEntries.count, 77)
+        XCTAssertEqual(entries.count, 423)
         XCTAssertEqual(BuiltInGearDatabase.byID.count, entries.count)
         XCTAssertEqual(Set(entries.map(\.id)).count, entries.count)
 
@@ -447,6 +451,26 @@ final class GearPlannerTests: XCTestCase {
         }
         XCTAssertEqual(byModelCode["LEX-CFEA4G-2T"]?.specs.capacityDisplay, "2 TB")
         XCTAssertEqual(byModelCode["LEX-CFEB4G-4T"]?.specs.capacityDisplay, "4 TB")
+
+        // 6. Extended Gear Database: Power banks, DJI Osmo Action 1–6, and additional memory cards
+        XCTAssertEqual(ExtendedGearDatabase.powerBanks.count, 23)
+        for bank in ExtendedGearDatabase.powerBanks {
+            XCTAssertEqual(bank.category, .power)
+            XCTAssertEqual(bank.specs.powerKind, .powerBank)
+            XCTAssertGreaterThan(bank.specs.energyCapacityWh ?? 0, 0)
+            XCTAssertGreaterThan(bank.specs.maxOutputWatts ?? 0, 0)
+        }
+        XCTAssertEqual(Set(ExtendedGearDatabase.powerBanks.map(\.brand)), Set(["Anker", "UGREEN", "Nitecore", "Sharge", "Baseus", "INIU"]))
+
+        XCTAssertEqual(ExtendedGearDatabase.djiOsmoActionGear.count, 10)
+        for modelCode in ["DJI-OA1", "DJI-OA2", "DJI-OA3", "DJI-OA4", "DJI-OA5PRO", "DJI-OA6", "DJI-OA-CASE2"] {
+            XCTAssertNotNil(byModelCode[modelCode], "Missing DJI Osmo Action gear \(modelCode)")
+        }
+
+        XCTAssertEqual(ExtendedGearDatabase.additionalMemoryCards.count, 44)
+        for brand in ["SanDisk", "ProGrade Digital", "Angelbird", "Samsung", "Kingston"] {
+            XCTAssertTrue(ExtendedGearDatabase.additionalMemoryCards.contains { $0.brand == brand }, "Missing memory card brand \(brand)")
+        }
 
         let m5Pro = try XCTUnwrap(byModelCode["IPAD-PRO-13-M5"])
         let tabletChips = m5Pro.specs.summaryChips(for: .tablets)

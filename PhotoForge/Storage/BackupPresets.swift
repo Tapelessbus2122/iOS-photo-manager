@@ -105,10 +105,64 @@ struct BackupPreset: Identifiable, Codable, Hashable, Sendable {
     var selection: [BackupPresetItem]
     var destination: StorageLocationRef
     var destinationPath: String
+    var secondaryDestination: StorageLocationRef? = nil
+    var secondaryDestinationPath: String? = nil
     var verifyCopies: Bool
     var syncMode: BackupSyncMode
     var lastRunAt: Date? = nil
     var lastSummary: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, mode, source, selection, destination, destinationPath
+        case secondaryDestination, secondaryDestinationPath, verifyCopies, syncMode, lastRunAt, lastSummary
+    }
+
+    init(
+        id: UUID = UUID(),
+        name: String,
+        mode: BackupModel.Mode,
+        source: StorageLocationRef,
+        selection: [BackupPresetItem],
+        destination: StorageLocationRef,
+        destinationPath: String,
+        secondaryDestination: StorageLocationRef? = nil,
+        secondaryDestinationPath: String? = nil,
+        verifyCopies: Bool,
+        syncMode: BackupSyncMode,
+        lastRunAt: Date? = nil,
+        lastSummary: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.mode = mode
+        self.source = source
+        self.selection = selection
+        self.destination = destination
+        self.destinationPath = destinationPath
+        self.secondaryDestination = secondaryDestination
+        self.secondaryDestinationPath = secondaryDestinationPath
+        self.verifyCopies = verifyCopies
+        self.syncMode = syncMode
+        self.lastRunAt = lastRunAt
+        self.lastSummary = lastSummary
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try container.decode(String.self, forKey: .name)
+        mode = try container.decode(BackupModel.Mode.self, forKey: .mode)
+        source = try container.decode(StorageLocationRef.self, forKey: .source)
+        selection = try container.decodeIfPresent([BackupPresetItem].self, forKey: .selection) ?? []
+        destination = try container.decode(StorageLocationRef.self, forKey: .destination)
+        destinationPath = try container.decodeIfPresent(String.self, forKey: .destinationPath) ?? "/"
+        secondaryDestination = try container.decodeIfPresent(StorageLocationRef.self, forKey: .secondaryDestination)
+        secondaryDestinationPath = try container.decodeIfPresent(String.self, forKey: .secondaryDestinationPath)
+        verifyCopies = try container.decodeIfPresent(Bool.self, forKey: .verifyCopies) ?? false
+        syncMode = try container.decodeIfPresent(BackupSyncMode.self, forKey: .syncMode) ?? .missingOnly
+        lastRunAt = try container.decodeIfPresent(Date.self, forKey: .lastRunAt)
+        lastSummary = try container.decodeIfPresent(String.self, forKey: .lastSummary)
+    }
 }
 
 @MainActor
@@ -154,6 +208,35 @@ final class BackupPresetStore: ObservableObject {
         presets[index].lastRunAt = date
         presets[index].lastSummary = summary
         persist()
+    }
+
+    @discardableResult
+    func mergeImported(_ incoming: [BackupPreset]) -> Int {
+        var changed = 0
+        for preset in incoming {
+            let trimmed = preset.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            var normalized = preset
+            normalized.name = trimmed
+            if let idx = presets.firstIndex(where: { $0.id == normalized.id }) {
+                if presets[idx] != normalized {
+                    presets[idx] = normalized
+                    changed += 1
+                }
+            } else if let idx = presets.firstIndex(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                if presets[idx] != normalized {
+                    presets[idx] = normalized
+                    changed += 1
+                }
+            } else {
+                presets.append(normalized)
+                changed += 1
+            }
+        }
+        if changed > 0 {
+            persist()
+        }
+        return changed
     }
 
     private func load() {

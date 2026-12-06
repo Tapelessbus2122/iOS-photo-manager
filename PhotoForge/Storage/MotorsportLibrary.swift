@@ -11,6 +11,9 @@ struct MotorsportEvent: Codable, Identifiable, Equatable {
     var track: String
     var date: Date
     var endDate: Date? = nil
+    var latitude: Double? = nil
+    var longitude: Double? = nil
+    var timeZoneIdentifier: String? = nil
     var sessions: [MotorsportSession] = []
     var roster: [MotorsportRosterEntry] = []
 
@@ -20,6 +23,9 @@ struct MotorsportEvent: Codable, Identifiable, Equatable {
         case track
         case date
         case endDate
+        case latitude
+        case longitude
+        case timeZoneIdentifier
         case sessions
         case roster
     }
@@ -29,6 +35,9 @@ struct MotorsportEvent: Codable, Identifiable, Equatable {
          track: String,
          date: Date,
          endDate: Date? = nil,
+         latitude: Double? = nil,
+         longitude: Double? = nil,
+         timeZoneIdentifier: String? = nil,
          sessions: [MotorsportSession] = [],
          roster: [MotorsportRosterEntry] = []) {
         self.id = id
@@ -36,6 +45,9 @@ struct MotorsportEvent: Codable, Identifiable, Equatable {
         self.track = track
         self.date = date
         self.endDate = endDate
+        self.latitude = latitude
+        self.longitude = longitude
+        self.timeZoneIdentifier = timeZoneIdentifier
         self.sessions = sessions
         self.roster = roster
     }
@@ -47,8 +59,48 @@ struct MotorsportEvent: Codable, Identifiable, Equatable {
         track = try container.decode(String.self, forKey: .track)
         date = try container.decode(Date.self, forKey: .date)
         endDate = try container.decodeIfPresent(Date.self, forKey: .endDate)
+        latitude = try container.decodeIfPresent(Double.self, forKey: .latitude)
+        longitude = try container.decodeIfPresent(Double.self, forKey: .longitude)
+        timeZoneIdentifier = try container.decodeIfPresent(String.self, forKey: .timeZoneIdentifier)
         sessions = try container.decodeIfPresent([MotorsportSession].self, forKey: .sessions) ?? []
         roster = try container.decodeIfPresent([MotorsportRosterEntry].self, forKey: .roster) ?? []
+    }
+
+    var coordinate: CLLocationCoordinate2D? {
+        guard let latitude, let longitude,
+              (-90...90).contains(latitude),
+              (-180...180).contains(longitude) else {
+            return nil
+        }
+        return CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+    }
+
+    var resolvedTimeZone: TimeZone? {
+        if let timeZoneIdentifier, let tz = TimeZone(identifier: timeZoneIdentifier) {
+            return tz
+        }
+        if let coord = coordinate {
+            return SolarLunarCalculator.resolvedTimeZone(identifier: nil, longitude: coord.longitude)
+        }
+        return nil
+    }
+
+    var eventDays: [Date] {
+        let tz = resolvedTimeZone ?? .current
+        let start = SolarLunarCalculator.startOfDay(for: date, in: tz)
+        guard let endDate else { return [start] }
+        let end = SolarLunarCalculator.startOfDay(for: endDate, in: tz)
+        guard end >= start else { return [start] }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = tz
+        var days: [Date] = [start]
+        var cursor = start
+        while cursor < end && days.count < 14 {
+            guard let next = cal.date(byAdding: .day, value: 1, to: cursor) else { break }
+            days.append(next)
+            cursor = next
+        }
+        return days
     }
 
     var dateSummary: String {
@@ -79,7 +131,52 @@ struct MotorsportEvent: Codable, Identifiable, Equatable {
 struct MotorsportSession: Codable, Identifiable, Equatable {
     var id = UUID()
     var name: String
+    var scheduledStart: Date? = nil
+    var scheduledEnd: Date? = nil
     var annotations: [String: MotorsportPhotoMetadata] = [:]
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case scheduledStart
+        case scheduledEnd
+        case annotations
+    }
+
+    init(
+        id: UUID = UUID(),
+        name: String,
+        scheduledStart: Date? = nil,
+        scheduledEnd: Date? = nil,
+        annotations: [String: MotorsportPhotoMetadata] = [:]
+    ) {
+        self.id = id
+        self.name = name
+        self.scheduledStart = scheduledStart
+        self.scheduledEnd = scheduledEnd
+        self.annotations = annotations
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try container.decode(String.self, forKey: .name)
+        scheduledStart = try container.decodeIfPresent(Date.self, forKey: .scheduledStart)
+        scheduledEnd = try container.decodeIfPresent(Date.self, forKey: .scheduledEnd)
+        annotations = try container.decodeIfPresent([String: MotorsportPhotoMetadata].self, forKey: .annotations) ?? [:]
+    }
+
+    func scheduleSummary(in timeZone: TimeZone = .current) -> String? {
+        guard let scheduledStart else { return nil }
+        let formatter = DateFormatter()
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "HH:mm"
+        let startText = formatter.string(from: scheduledStart)
+        if let scheduledEnd, scheduledEnd > scheduledStart {
+            return "\(startText)–\(formatter.string(from: scheduledEnd))"
+        }
+        return startText
+    }
 
     var folderName: String {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
@@ -162,9 +259,78 @@ struct MotorsportPositionPin: Codable, Identifiable, Equatable {
     var name: String
     var latitude: Double
     var longitude: Double
+    var aimBearingDegrees: Double? = nil
+    var aimTargetLatitude: Double? = nil
+    var aimTargetLongitude: Double? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case latitude
+        case longitude
+        case aimBearingDegrees
+        case aimTargetLatitude
+        case aimTargetLongitude
+    }
+
+    init(
+        id: UUID = UUID(),
+        name: String,
+        latitude: Double,
+        longitude: Double,
+        aimBearingDegrees: Double? = nil,
+        aimTargetLatitude: Double? = nil,
+        aimTargetLongitude: Double? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.latitude = latitude
+        self.longitude = longitude
+        self.aimBearingDegrees = aimBearingDegrees
+        self.aimTargetLatitude = aimTargetLatitude
+        self.aimTargetLongitude = aimTargetLongitude
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try container.decode(String.self, forKey: .name)
+        latitude = try container.decode(Double.self, forKey: .latitude)
+        longitude = try container.decode(Double.self, forKey: .longitude)
+        aimBearingDegrees = try container.decodeIfPresent(Double.self, forKey: .aimBearingDegrees)
+        aimTargetLatitude = try container.decodeIfPresent(Double.self, forKey: .aimTargetLatitude)
+        aimTargetLongitude = try container.decodeIfPresent(Double.self, forKey: .aimTargetLongitude)
+    }
 
     var coordinate: CLLocationCoordinate2D {
         CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+    }
+
+    var aimTargetCoordinate: CLLocationCoordinate2D? {
+        guard let aimTargetLatitude, let aimTargetLongitude,
+              (-90...90).contains(aimTargetLatitude),
+              (-180...180).contains(aimTargetLongitude) else {
+            return nil
+        }
+        return CLLocationCoordinate2D(latitude: aimTargetLatitude, longitude: aimTargetLongitude)
+    }
+
+    var effectiveAimBearingDegrees: Double? {
+        if let target = aimTargetCoordinate {
+            return SolarLunarCalculator.initialBearing(from: coordinate, to: target)
+        }
+        if let aimBearingDegrees, aimBearingDegrees.isFinite {
+            return SolarLunarCalculator.normalizedDegrees(aimBearingDegrees)
+        }
+        return nil
+    }
+
+    var aimTargetDistanceMeters: Double? {
+        guard let target = aimTargetCoordinate else { return nil }
+        let fromLocation = CLLocation(latitude: latitude, longitude: longitude)
+        let toLocation = CLLocation(latitude: target.latitude, longitude: target.longitude)
+        let meters = fromLocation.distance(from: toLocation)
+        return meters >= 1.0 ? meters : nil
     }
 }
 
@@ -275,6 +441,15 @@ struct MotorsportProfile: Codable {
                   pin.longitude.isFinite, (-180...180).contains(pin.longitude) else {
                 throw RemoteError.protocolError("This Motorsport profile contains an invalid map pin.")
             }
+            if let aimBearing = pin.aimBearingDegrees, !aimBearing.isFinite {
+                throw RemoteError.protocolError("This Motorsport profile contains an invalid map pin aim angle.")
+            }
+            if let aimLat = pin.aimTargetLatitude, (!aimLat.isFinite || !(-90...90).contains(aimLat)) {
+                throw RemoteError.protocolError("This Motorsport profile contains an invalid map pin aim target.")
+            }
+            if let aimLon = pin.aimTargetLongitude, (!aimLon.isFinite || !(-180...180).contains(aimLon)) {
+                throw RemoteError.protocolError("This Motorsport profile contains an invalid map pin aim target.")
+            }
         }
         for points in gpxTracks.values {
             guard !points.isEmpty else {
@@ -358,8 +533,8 @@ final class MotorsportLibrary: ObservableObject {
     private var pinsByEvent: [String: [MotorsportPositionPin]] = [:]
     private var clockOffsetsByEvent: [String: [String: Int]] = [:]
     private let supportedPhotoExtensions: Set<String> = [
-        "arw", "cr2", "cr3", "dng", "heic", "jpeg", "jpg", "nef", "orf",
-        "png", "raf", "rw2", "tif", "tiff"
+        "arw", "cr2", "cr3", "dng", "heic", "heif", "hif", "jpeg", "jpg",
+        "nef", "orf", "png", "raf", "rw2", "tif", "tiff"
     ]
 
     init() {
@@ -422,11 +597,8 @@ final class MotorsportLibrary: ObservableObject {
         selectedEvent?.sessions.first { $0.id == selectedSessionID }
     }
 
-    func makeProfileExportFile() throws -> URL {
-        guard !events.isEmpty else {
-            throw RemoteError.protocolError("Create a Motorsport event before exporting a profile.")
-        }
-
+    func makeProfileSnapshot() throws -> MotorsportProfile? {
+        guard !events.isEmpty else { return nil }
         var gpxTracks: [String: [GPXTrackPoint]] = [:]
         for event in events {
             let points = try GPXTrackStore.load(forEventID: event.id)
@@ -434,10 +606,16 @@ final class MotorsportLibrary: ObservableObject {
                 gpxTracks[event.id.uuidString] = points
             }
         }
-        let profile = MotorsportProfile(events: events,
-                                        tracksidePins: pinsByEvent,
-                                        gpxTracks: gpxTracks,
-                                        cameraClockOffsets: clockOffsetsByEvent)
+        return MotorsportProfile(events: events,
+                                 tracksidePins: pinsByEvent,
+                                 gpxTracks: gpxTracks,
+                                 cameraClockOffsets: clockOffsetsByEvent)
+    }
+
+    func makeProfileExportFile() throws -> URL {
+        guard let profile = try makeProfileSnapshot() else {
+            throw RemoteError.protocolError("Create a Motorsport event before exporting a profile.")
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(profile)
@@ -554,6 +732,33 @@ final class MotorsportLibrary: ObservableObject {
                                               importedPins: importedPins,
                                               importedRoutes: profile.gpxTracks.count,
                                               importedClockOffsets: importedClockOffsets)
+    }
+
+    @discardableResult
+    func mergeImportedMetadataPresets(_ incoming: [MotorsportMetadataPreset]) throws -> Int {
+        var changed = 0
+        var updated = metadataPresets
+        for preset in incoming {
+            let trimmed = preset.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            var normalized = preset
+            normalized.name = trimmed
+            if let idx = updated.firstIndex(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                if updated[idx].metadata != normalized.metadata {
+                    updated[idx].metadata = normalized.metadata
+                    changed += 1
+                }
+            } else {
+                updated.append(normalized)
+                changed += 1
+            }
+        }
+        if changed > 0 {
+            metadataPresets = updated
+            let data = try JSONEncoder().encode(metadataPresets)
+            try data.write(to: Self.presetsURL, options: .atomic)
+        }
+        return changed
     }
 
     var bannerText: String? {
@@ -680,6 +885,52 @@ final class MotorsportLibrary: ObservableObject {
         }
     }
 
+    func updateTracksidePin(_ updatedPin: MotorsportPositionPin) throws {
+        guard let eventID = selectedEventID else { throw MotorsportFileError.noEventOrSession }
+        let trimmedName = updatedPin.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            throw MotorsportFileError.invalidTemplate("Enter a name for this trackside position.")
+        }
+        guard updatedPin.latitude.isFinite, (-90...90).contains(updatedPin.latitude),
+              updatedPin.longitude.isFinite, (-180...180).contains(updatedPin.longitude) else {
+            throw MotorsportFileError.invalidTemplate("The selected map position is invalid.")
+        }
+        if let aimBearing = updatedPin.aimBearingDegrees, !aimBearing.isFinite {
+            throw MotorsportFileError.invalidTemplate("The camera aim angle is invalid.")
+        }
+        if let targetLat = updatedPin.aimTargetLatitude, (!targetLat.isFinite || !(-90...90).contains(targetLat)) {
+            throw MotorsportFileError.invalidTemplate("The camera aim target coordinate is invalid.")
+        }
+        if let targetLon = updatedPin.aimTargetLongitude, (!targetLon.isFinite || !(-180...180).contains(targetLon)) {
+            throw MotorsportFileError.invalidTemplate("The camera aim target coordinate is invalid.")
+        }
+        guard !tracksidePins.contains(where: {
+            $0.id != updatedPin.id && $0.name.caseInsensitiveCompare(trimmedName) == .orderedSame
+        }) else {
+            throw MotorsportFileError.invalidTemplate("A trackside position with that name already exists.")
+        }
+        let key = eventID.uuidString
+        guard let index = tracksidePins.firstIndex(where: { $0.id == updatedPin.id }) else {
+            throw MotorsportFileError.invalidTemplate("That trackside position is no longer available.")
+        }
+        var normalized = updatedPin
+        normalized.name = trimmedName
+        if let rawBearing = normalized.aimBearingDegrees {
+            normalized.aimBearingDegrees = ((rawBearing.truncatingRemainder(dividingBy: 360)) + 360)
+                .truncatingRemainder(dividingBy: 360)
+        }
+        let previousPins = tracksidePins
+        tracksidePins[index] = normalized
+        pinsByEvent[key] = tracksidePins
+        do {
+            try persistTracksidePins()
+        } catch {
+            tracksidePins = previousPins
+            pinsByEvent[key] = previousPins
+            throw error
+        }
+    }
+
     func applyTracksidePin(_ id: UUID, to photoIDs: Set<String>) throws {
         guard let pin = tracksidePins.first(where: { $0.id == id }) else {
             throw MotorsportFileError.invalidTemplate("That trackside position is no longer available.")
@@ -709,7 +960,13 @@ final class MotorsportLibrary: ObservableObject {
         return applied
     }
 
-    func addEvent(name: String, track: String, startDate: Date, endDate: Date) throws {
+    func addEvent(name: String,
+                  track: String,
+                  startDate: Date,
+                  endDate: Date,
+                  latitude: Double? = nil,
+                  longitude: Double? = nil,
+                  timeZoneIdentifier: String? = nil) throws {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {
             throw MotorsportFileError.invalidTemplate("Enter an event name.")
@@ -720,12 +977,20 @@ final class MotorsportLibrary: ObservableObject {
         guard normalizedEnd >= normalizedStart else {
             throw MotorsportFileError.invalidTemplate("The event end date must be on or after the start date.")
         }
-        let event = MotorsportEvent(name: trimmedName,
-                                   track: track.trimmingCharacters(in: .whitespacesAndNewlines),
-                                   date: normalizedStart,
-                                   endDate: calendar.isDate(normalizedStart, inSameDayAs: normalizedEnd)
-                                    ? nil
-                                    : normalizedEnd)
+        var event = MotorsportEvent(name: trimmedName,
+                                    track: track.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    date: normalizedStart,
+                                    endDate: calendar.isDate(normalizedStart, inSameDayAs: normalizedEnd)
+                                        ? nil
+                                        : normalizedEnd)
+        if let latitude, let longitude,
+           latitude.isFinite, (-90...90).contains(latitude),
+           longitude.isFinite, (-180...180).contains(longitude) {
+            event.latitude = latitude
+            event.longitude = longitude
+        }
+        let trimmedTZ = timeZoneIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+        event.timeZoneIdentifier = (trimmedTZ?.isEmpty == false) ? trimmedTZ : nil
         let previousEventID = selectedEventID
         let previousSessionID = selectedSessionID
         let previousTrackPoints = trackPoints
@@ -750,15 +1015,22 @@ final class MotorsportLibrary: ObservableObject {
         }
     }
 
-    func addSession(name: String) throws {
+    func addSession(name: String,
+                    scheduledStart: Date? = nil,
+                    scheduledEnd: Date? = nil) throws {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {
             throw MotorsportFileError.invalidTemplate("Enter a session name.")
         }
+        if let start = scheduledStart, let end = scheduledEnd, end < start {
+            throw MotorsportFileError.invalidTemplate("The session end time must be on or after the start time.")
+        }
         guard let eventIndex = events.firstIndex(where: { $0.id == selectedEventID }) else {
             throw MotorsportFileError.noEventOrSession
         }
-        let session = MotorsportSession(name: trimmedName)
+        var session = MotorsportSession(name: trimmedName)
+        session.scheduledStart = scheduledStart
+        session.scheduledEnd = scheduledEnd
         let previousSessionID = selectedSessionID
         try createSessionFolder(eventID: events[eventIndex].id, sessionID: session.id)
         events[eventIndex].sessions.append(session)
@@ -780,7 +1052,10 @@ final class MotorsportLibrary: ObservableObject {
                      name: String,
                      track: String,
                      startDate: Date,
-                     endDate: Date) throws {
+                     endDate: Date,
+                     latitude: Double? = nil,
+                     longitude: Double? = nil,
+                     timeZoneIdentifier: String? = nil) throws {
         try ensureCatalogCanChange()
         guard let eventIndex = events.firstIndex(where: { $0.id == id }) else {
             throw RemoteError.protocolError("That race event no longer exists.")
@@ -803,6 +1078,17 @@ final class MotorsportLibrary: ObservableObject {
         events[eventIndex].endDate = calendar.isDate(normalizedStart, inSameDayAs: normalizedEnd)
             ? nil
             : normalizedEnd
+        if let latitude, let longitude,
+           latitude.isFinite, (-90...90).contains(latitude),
+           longitude.isFinite, (-180...180).contains(longitude) {
+            events[eventIndex].latitude = latitude
+            events[eventIndex].longitude = longitude
+        } else {
+            events[eventIndex].latitude = nil
+            events[eventIndex].longitude = nil
+        }
+        let trimmedTZ = timeZoneIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+        events[eventIndex].timeZoneIdentifier = (trimmedTZ?.isEmpty == false) ? trimmedTZ : nil
         do {
             try persist()
         } catch {
@@ -823,7 +1109,54 @@ final class MotorsportLibrary: ObservableObject {
         }
     }
 
-    func updateSession(id: UUID, name: String) throws {
+    func updateEventLocation(id: UUID,
+                             trackName: String? = nil,
+                             latitude: Double?,
+                             longitude: Double?,
+                             timeZoneIdentifier: String?) throws {
+        try ensureCatalogCanChange()
+        guard let eventIndex = events.firstIndex(where: { $0.id == id }) else {
+            throw RemoteError.protocolError("That race event no longer exists.")
+        }
+        let previousEvent = events[eventIndex]
+        if let trackName {
+            let trimmedTrack = trackName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedTrack.isEmpty {
+                events[eventIndex].track = trimmedTrack
+            }
+        }
+        if let latitude, let longitude {
+            guard latitude.isFinite, (-90...90).contains(latitude),
+                  longitude.isFinite, (-180...180).contains(longitude) else {
+                throw MotorsportFileError.invalidTemplate("The selected location coordinate is invalid.")
+            }
+            events[eventIndex].latitude = latitude
+            events[eventIndex].longitude = longitude
+        } else {
+            events[eventIndex].latitude = nil
+            events[eventIndex].longitude = nil
+        }
+        let trimmedTZ = timeZoneIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+        events[eventIndex].timeZoneIdentifier = (trimmedTZ?.isEmpty == false) ? trimmedTZ : nil
+        do {
+            try persist()
+        } catch {
+            events[eventIndex] = previousEvent
+            throw error
+        }
+        if events[eventIndex].track != previousEvent.track {
+            do {
+                try updateReviewAnnotations(for: events[eventIndex])
+            } catch {
+                errorMessage = "Track location was saved, but photo search annotations could not be updated: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func updateSession(id: UUID,
+                       name: String,
+                       scheduledStart: Date? = nil,
+                       scheduledEnd: Date? = nil) throws {
         try ensureCatalogCanChange()
         guard let eventIndex = events.firstIndex(where: { $0.id == selectedEventID }),
               let sessionIndex = events[eventIndex].sessions.firstIndex(where: { $0.id == id }) else {
@@ -833,8 +1166,13 @@ final class MotorsportLibrary: ObservableObject {
         guard !trimmedName.isEmpty else {
             throw MotorsportFileError.invalidTemplate("Enter a session name.")
         }
+        if let start = scheduledStart, let end = scheduledEnd, end < start {
+            throw MotorsportFileError.invalidTemplate("The session end time must be on or after the start time.")
+        }
         let previousSession = events[eventIndex].sessions[sessionIndex]
         events[eventIndex].sessions[sessionIndex].name = trimmedName
+        events[eventIndex].sessions[sessionIndex].scheduledStart = scheduledStart
+        events[eventIndex].sessions[sessionIndex].scheduledEnd = scheduledEnd
         do {
             try persist()
         } catch {
@@ -1254,7 +1592,8 @@ final class MotorsportLibrary: ObservableObject {
             carNumber: cleanNumber,
             driver: entry.driver,
             team: entry.team,
-            carClass: entry.carClass
+            carClass: entry.carClass,
+            isWithdrawn: entry.isWithdrawn
         )
 
         let previousRoster = events[eventIndex].roster
@@ -1274,6 +1613,166 @@ final class MotorsportLibrary: ObservableObject {
             throw error
         }
         statusMessage = "Saved #\(cleanNumber) to the entry list."
+    }
+
+    func setRosterEntryWithdrawn(_ withdrawn: Bool, id: UUID) throws {
+        try ensureCatalogCanChange()
+        guard let eventIndex = events.firstIndex(where: { $0.id == selectedEventID }),
+              let entryIndex = events[eventIndex].roster.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        let previousRoster = events[eventIndex].roster
+        events[eventIndex].roster[entryIndex].isWithdrawn = withdrawn
+        do {
+            try persist()
+        } catch {
+            events[eventIndex].roster = previousRoster
+            throw error
+        }
+    }
+
+    func entryCoverage(allSessionsInEvent: Bool) -> EventCoverageSummary {
+        guard let event = selectedEvent else {
+            return EventCoverageSummary(entries: [], unrosteredCarNumbers: [])
+        }
+        let annotations: [MotorsportPhotoMetadata]
+        if allSessionsInEvent {
+            var collected: [MotorsportPhotoMetadata] = []
+            for session in event.sessions {
+                if session.id == selectedSessionID {
+                    collected.append(contentsOf: photos.map(\.metadata))
+                } else {
+                    let folder = sessionFolderURL(eventID: event.id, sessionID: session.id)
+                    let fileURLs = (try? fileManager.contentsOfDirectory(
+                        at: folder,
+                        includingPropertiesForKeys: nil,
+                        options: [.skipsHiddenFiles]
+                    ))?.filter { supportedPhotoExtensions.contains($0.pathExtension.lowercased()) } ?? []
+
+                    if fileURLs.isEmpty {
+                        collected.append(contentsOf: session.annotations.values)
+                    } else {
+                        for url in fileURLs {
+                            let item = RemoteItem(
+                                name: url.lastPathComponent,
+                                path: url.path,
+                                isDirectory: false,
+                                size: 0,
+                                modified: nil
+                            )
+                            let saved = session.annotations[url.lastPathComponent] ?? MotorsportPhotoMetadata()
+                            if let review = PhotoAnnotationStore.storedAnnotation(for: item, in: .local) {
+                                collected.append(MotorsportPhotoMetadata(
+                                    rating: review.rating,
+                                    colorLabel: saved.colorLabel,
+                                    rejected: review.rejected,
+                                    driver: review.driver,
+                                    carNumber: review.carNumber,
+                                    carClass: saved.carClass,
+                                    position: review.corner
+                                ))
+                            } else {
+                                collected.append(saved)
+                            }
+                        }
+                    }
+                }
+            }
+            annotations = collected
+        } else {
+            annotations = photos.map(\.metadata)
+        }
+
+        return MotorsportAnalyticsEngine.computeEntryCoverage(
+            roster: event.roster,
+            annotations: annotations
+        )
+    }
+
+    func gearAnalytics(scope: MotorsportAnalyticsScope, lockerItems: [GearItem]) async -> MotorsportGearAnalytics {
+        if scope == .currentSession {
+            let samples = photos.map { photo in
+                GearAnalyticsPhotoSample(
+                    cameraName: photo.camera.displayName,
+                    lensName: photo.captureSettings.lens ?? "",
+                    focalLengthMM: photo.captureSettings.focalLength,
+                    rating: photo.metadata.rating,
+                    rejected: photo.metadata.rejected
+                )
+            }
+            return MotorsportAnalyticsEngine.computeGearAnalytics(samples: samples, lockerItems: lockerItems)
+        }
+
+        let targetEvents: [MotorsportEvent]
+        switch scope {
+        case .currentSession:
+            targetEvents = selectedEvent.map { [$0] } ?? []
+        case .currentEvent:
+            targetEvents = selectedEvent.map { [$0] } ?? []
+        case .allEvents:
+            targetEvents = events
+        }
+
+        var immediateSamples: [GearAnalyticsPhotoSample] = []
+        var pendingURLs: [(url: URL, rating: Int, rejected: Bool)] = []
+        let extensions = supportedPhotoExtensions
+
+        for event in targetEvents {
+            for session in event.sessions {
+                if event.id == selectedEventID && session.id == selectedSessionID {
+                    immediateSamples.append(contentsOf: photos.map { photo in
+                        GearAnalyticsPhotoSample(
+                            cameraName: photo.camera.displayName,
+                            lensName: photo.captureSettings.lens ?? "",
+                            focalLengthMM: photo.captureSettings.focalLength,
+                            rating: photo.metadata.rating,
+                            rejected: photo.metadata.rejected
+                        )
+                    })
+                    continue
+                }
+                let folder = sessionFolderURL(eventID: event.id, sessionID: session.id)
+                guard fileManager.fileExists(atPath: folder.path),
+                      let entries = try? fileManager.contentsOfDirectory(
+                        at: folder,
+                        includingPropertiesForKeys: nil,
+                        options: [.skipsHiddenFiles]
+                      ) else { continue }
+                for url in entries where !url.hasDirectoryPath && extensions.contains(url.pathExtension.lowercased()) {
+                    let saved = session.annotations[url.lastPathComponent] ?? MotorsportPhotoMetadata()
+                    let item = RemoteItem(
+                        name: url.lastPathComponent,
+                        path: url.path,
+                        isDirectory: false,
+                        size: 0,
+                        modified: nil
+                    )
+                    if let review = PhotoAnnotationStore.storedAnnotation(for: item, in: .local) {
+                        pendingURLs.append((url: url, rating: review.rating, rejected: review.rejected))
+                    } else {
+                        pendingURLs.append((url: url, rating: saved.rating, rejected: saved.rejected))
+                    }
+                }
+            }
+        }
+
+        let diskSamples = await Task.detached(priority: .utility) {
+            pendingURLs.map { item in
+                let details = Self.exifSummaryForAnalytics(at: item.url)
+                return GearAnalyticsPhotoSample(
+                    cameraName: details.camera,
+                    lensName: details.lens,
+                    focalLengthMM: details.focalLength,
+                    rating: item.rating,
+                    rejected: item.rejected
+                )
+            }
+        }.value
+
+        return MotorsportAnalyticsEngine.computeGearAnalytics(
+            samples: immediateSamples + diskSamples,
+            lockerItems: lockerItems
+        )
     }
 
     func deleteRosterEntry(id: UUID) throws {
@@ -1309,16 +1808,33 @@ final class MotorsportLibrary: ObservableObject {
         statusMessage = "Cleared the entry list."
     }
 
+    private func expandedPhotoIDs(_ photoIDs: Set<String>) -> Set<String> {
+        guard PhotoPairingPreferences.shared.groupRawCompanionPairs else {
+            return photoIDs
+        }
+        let targets = photos.filter { photoIDs.contains($0.id) }
+        let expanded = RawCompanionPairer.siblingItems(
+            for: targets,
+            in: photos,
+            enabled: true,
+            folderPath: { $0.url.deletingLastPathComponent().path },
+            filename: { $0.url.lastPathComponent },
+            isDirectory: { _ in false }
+        )
+        return Set(expanded.map(\.id))
+    }
+
     private func updateMetadata(for photoIDs: Set<String>,
                                 _ update: (inout MotorsportPhotoMetadata) -> Void) throws {
         guard let eventIndex = events.firstIndex(where: { $0.id == selectedEventID }),
               let sessionIndex = events[eventIndex].sessions.firstIndex(where: { $0.id == selectedSessionID }) else {
             throw MotorsportFileError.noEventOrSession
         }
+        let targetIDs = expandedPhotoIDs(photoIDs)
         let event = events[eventIndex]
         let session = event.sessions[sessionIndex]
         var reviewUpdates: [(item: RemoteItem, annotation: PhotoAnnotation)] = []
-        for photoID in photoIDs {
+        for photoID in targetIDs {
             let name = URL(fileURLWithPath: photoID).lastPathComponent
             var metadata = events[eventIndex].sessions[sessionIndex].annotations[name] ?? MotorsportPhotoMetadata()
             let item = RemoteItem(name: name,
@@ -1356,9 +1872,30 @@ final class MotorsportLibrary: ObservableObject {
         guard let event = selectedEvent, let session = selectedSession else {
             throw MotorsportFileError.noEventOrSession
         }
-        let chosen = photos.filter { photoIDs.contains($0.id) }.sorted { $0.url.lastPathComponent < $1.url.lastPathComponent }
+        let targetIDs = expandedPhotoIDs(photoIDs)
+        let chosen = photos.filter { targetIDs.contains($0.id) }.sorted { $0.url.lastPathComponent < $1.url.lastPathComponent }
         let chosenNames = Set(chosen.map { $0.url.lastPathComponent.lowercased() })
-        let rendered = chosen.enumerated().map { index, photo -> (MotorsportPhoto, String) in
+        let pairEnabled = PhotoPairingPreferences.shared.groupRawCompanionPairs
+        var sequenceByKey: [String: Int] = [:]
+        var nextSequence = 1
+
+        let rendered = chosen.map { photo -> (MotorsportPhoto, String) in
+            let filename = photo.url.lastPathComponent
+            let sequenceKey: String
+            if pairEnabled && (PhotoFileFormat.isRAW(filename) || PhotoFileFormat.isCompanion(filename)) {
+                sequenceKey = "\(photo.url.deletingLastPathComponent().path.lowercased())|\(PhotoFileFormat.stem(of: filename).lowercased())"
+            } else {
+                sequenceKey = photo.id
+            }
+            let seqNumber: Int
+            if let existing = sequenceByKey[sequenceKey] {
+                seqNumber = existing
+            } else {
+                seqNumber = nextSequence
+                sequenceByKey[sequenceKey] = nextSequence
+                nextSequence += 1
+            }
+
             let values = [
                 "{event}": event.name,
                 "{track}": event.track,
@@ -1368,7 +1905,7 @@ final class MotorsportLibrary: ObservableObject {
                 "{class}": photo.metadata.carClass,
                 "{position}": photo.metadata.position,
                 "{timestamp}": Self.timestamp(photo.captureDate),
-                "{sequence}": String(format: "%03d", index + 1)
+                "{sequence}": String(format: "%03d", seqNumber)
             ]
             var base = template
             for (token, value) in values {
@@ -1379,16 +1916,17 @@ final class MotorsportLibrary: ObservableObject {
         }
         let counts = Dictionary(grouping: rendered, by: { $0.1.lowercased() })
         let existingNames = Set(photos.map { $0.url.lastPathComponent.lowercased() })
-        let selectedSourceNames = Set(chosen.map { $0.url.lastPathComponent.lowercased() })
+        let selectedSourceStems = Set(chosen.map { PhotoFileFormat.stem(of: $0.url.lastPathComponent).lowercased() })
         return rendered.map { photo, targetName in
             let key = targetName.lowercased()
+            let targetStemLower = PhotoFileFormat.stem(of: targetName).lowercased()
             let duplicateTarget = (counts[key]?.count ?? 0) > 1
             let targetExists = existingNames.contains(key) && !chosenNames.contains(key)
             let sidecar = photo.url.deletingLastPathComponent()
                 .appendingPathComponent(URL(fileURLWithPath: targetName).deletingPathExtension().lastPathComponent)
                 .appendingPathExtension("xmp")
             let sidecarExists = fileManager.fileExists(atPath: sidecar.path)
-                && !selectedSourceNames.contains(key)
+                && !selectedSourceStems.contains(targetStemLower)
             return MotorsportRenamePreview(sourceURL: photo.url,
                                            targetName: targetName,
                                            collision: duplicateTarget || targetExists || sidecarExists)
@@ -1407,11 +1945,13 @@ final class MotorsportLibrary: ObservableObject {
         let changes = previews.filter { $0.sourceURL.lastPathComponent != $0.targetName }
         guard !changes.isEmpty else { return }
 
+        var seenSidecarSources = Set<String>()
         let moves: [(source: URL, target: URL)] = changes.flatMap { preview in
             let target = preview.sourceURL.deletingLastPathComponent().appendingPathComponent(preview.targetName)
             var result = [(source: preview.sourceURL, target: target)]
             let sidecar = preview.sourceURL.deletingPathExtension().appendingPathExtension("xmp")
-            if fileManager.fileExists(atPath: sidecar.path) {
+            if fileManager.fileExists(atPath: sidecar.path),
+               seenSidecarSources.insert(sidecar.path).inserted {
                 result.append((source: sidecar, target: target.deletingPathExtension().appendingPathExtension("xmp")))
             }
             return result
@@ -1482,6 +2022,72 @@ final class MotorsportLibrary: ObservableObject {
                 "Photos were renamed, but the Motorsport photo list could not be refreshed: \(error.localizedDescription)"
             )
         }
+    }
+
+    @discardableResult
+    func deletePhotos(at urls: [URL]) throws -> Int {
+        try ensureCatalogCanChange()
+        guard let eventIndex = events.firstIndex(where: { $0.id == selectedEventID }),
+              let sessionIndex = events[eventIndex].sessions.firstIndex(where: { $0.id == selectedSessionID }) else {
+            throw MotorsportFileError.noEventOrSession
+        }
+
+        var seenPaths = Set<String>()
+        var deletedCount = 0
+        var deletedPhotoDirsAndStems: [(folder: URL, stemLower: String)] = []
+        var removedAnnotationItems: [RemoteItem] = []
+
+        for url in urls {
+            let stdPath = url.standardizedFileURL.path
+            guard seenPaths.insert(stdPath).inserted else { continue }
+            guard fileManager.fileExists(atPath: url.path) else { continue }
+            try fileManager.removeItem(at: url)
+            deletedCount += 1
+
+            let filename = url.lastPathComponent
+            if PhotoFileFormat.isPhoto(filename) {
+                events[eventIndex].sessions[sessionIndex].annotations.removeValue(forKey: filename)
+                removedAnnotationItems.append(RemoteItem(
+                    name: filename,
+                    path: url.path,
+                    isDirectory: false,
+                    size: 0,
+                    modified: nil
+                ))
+                deletedPhotoDirsAndStems.append((
+                    folder: url.deletingLastPathComponent(),
+                    stemLower: PhotoFileFormat.stem(of: filename).lowercased()
+                ))
+            }
+        }
+
+        for pair in deletedPhotoDirsAndStems {
+            let entries = (try? fileManager.contentsOfDirectory(
+                at: pair.folder,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            )) ?? []
+            let hasRemainingPhotoForStem = entries.contains { entry in
+                !entry.hasDirectoryPath
+                    && PhotoFileFormat.isPhoto(entry.lastPathComponent)
+                    && PhotoFileFormat.stem(of: entry.lastPathComponent).lowercased() == pair.stemLower
+            }
+            if !hasRemainingPhotoForStem {
+                for entry in entries where !entry.hasDirectoryPath
+                    && PhotoFileFormat.isSidecar(entry.lastPathComponent)
+                    && PhotoFileFormat.stem(of: entry.lastPathComponent).lowercased() == pair.stemLower {
+                    try? fileManager.removeItem(at: entry)
+                }
+            }
+        }
+
+        if !removedAnnotationItems.isEmpty {
+            try? PhotoAnnotationStore.removeAnnotations(for: removedAnnotationItems, in: .local)
+        }
+        try persist()
+        try refreshPhotos()
+        statusMessage = "Deleted \(deletedCount) file\(deletedCount == 1 ? "" : "s")."
+        return deletedCount
     }
 
     func xmpData(for photo: MotorsportPhoto) -> Data? {
@@ -1564,6 +2170,7 @@ final class MotorsportLibrary: ObservableObject {
         isBackingUp = true
         backupStatus = "Preparing verified copies…"
         beginBackgroundWork()
+        let startedAt = Date()
         defer {
             isBackingUp = false
             backupStatus = ""
@@ -1572,18 +2179,21 @@ final class MotorsportLibrary: ObservableObject {
 
         try writeXMP(photoIDs: Set(photos.map(\.id)))
         let files = try fileManager.contentsOfDirectory(at: sourceFolder,
-                                                        includingPropertiesForKeys: nil,
+                                                        includingPropertiesForKeys: [.fileSizeKey],
                                                         options: [.skipsHiddenFiles])
             .filter { !$0.hasDirectoryPath }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
         var digests: [URL: String] = [:]
+        var fileSizes: [URL: Int64] = [:]
         for (index, sourceURL) in files.enumerated() {
             backupStatus = "Hashing \(index + 1) of \(files.count): \(sourceURL.lastPathComponent)"
+            fileSizes[sourceURL] = Int64((try? sourceURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
             digests[sourceURL] = try await Task.detached(priority: .utility) {
                 try FileDigest.sha256(sourceURL)
             }.value
         }
         var summary = MotorsportBackupSummary()
+        var bytesTransferred: Int64 = 0
 
         for (targetIndex, target) in targets.enumerated() {
             let targetName = "\(target.location.title) · Copy \(targetIndex + 1)"
@@ -1617,12 +2227,33 @@ final class MotorsportLibrary: ObservableObject {
                         summary.alreadyVerified += 1
                     } else {
                         summary.verifiedCopies += 1
+                        bytesTransferred += fileSizes[sourceURL] ?? 0
                     }
                 } catch {
                     summary.failures.append("\(targetName) / \(sourceURL.lastPathComponent): \(error.localizedDescription)")
                 }
             }
         }
+        let errorSummary: String? = summary.failures.isEmpty
+            ? nil
+            : summary.failures.prefix(3).joined(separator: "; ")
+        TransferHistoryStore.shared.record(
+            TransferHistoryEntry(
+                startedAt: startedAt,
+                finishedAt: Date(),
+                kind: .motorsportDualBackup,
+                sourceTitle: "\(event.name) · \(session.name)",
+                destinationTitle: targets[0].location.title,
+                secondaryDestinationTitle: targets[1].location.title,
+                filesTransferred: summary.verifiedCopies,
+                filesFailed: summary.failures.count,
+                bytesTransferred: bytesTransferred,
+                verifiedFiles: summary.verifiedCopies + summary.alreadyVerified,
+                sha256Verified: true,
+                cancelled: false,
+                errorSummary: errorSummary
+            )
+        )
         statusMessage = "Verified \(summary.verifiedCopies) new copies; \(summary.alreadyVerified) were already verified."
         return summary
     }
@@ -1953,6 +2584,16 @@ final class MotorsportLibrary: ObservableObject {
             .replacingOccurrences(of: "'", with: "&apos;")
     }
 
+    nonisolated private static func exifSummaryForAnalytics(at url: URL) -> (camera: String, lens: String, focalLength: Double?) {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return (unknownCameraIdentity.displayName, "", nil)
+        }
+        let camera = captureCameraIdentity(from: properties).displayName
+        let settings = captureSettings(from: properties)
+        return (camera, settings.lens ?? "", settings.focalLength)
+    }
+
     private static func captureDetails(at url: URL) -> (date: Date?,
                                                          coordinate: CLLocationCoordinate2D?,
                                                          camera: MotorsportCameraIdentity,
@@ -1971,7 +2612,7 @@ final class MotorsportLibrary: ObservableObject {
                 captureSettings(from: properties))
     }
 
-    private static func captureSettings(from properties: [CFString: Any]) -> MotorsportCaptureSettings {
+    nonisolated private static func captureSettings(from properties: [CFString: Any]) -> MotorsportCaptureSettings {
         let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
         let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
         let isoValues = exif[kCGImagePropertyExifISOSpeedRatings] as? [NSNumber]
@@ -1987,7 +2628,7 @@ final class MotorsportLibrary: ObservableObject {
         )
     }
 
-    private static var unknownCameraIdentity: MotorsportCameraIdentity {
+    nonisolated private static var unknownCameraIdentity: MotorsportCameraIdentity {
         MotorsportCameraIdentity(id: "unknown-camera",
                                  displayName: "Unknown camera (no EXIF identity)",
                                  hasBodySerial: false)
@@ -2007,7 +2648,7 @@ final class MotorsportLibrary: ObservableObject {
         return date.addingTimeInterval(fraction)
     }
 
-    private static func captureCameraIdentity(from properties: [CFString: Any]) -> MotorsportCameraIdentity {
+    nonisolated private static func captureCameraIdentity(from properties: [CFString: Any]) -> MotorsportCameraIdentity {
         let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
         let make = (tiff[kCGImagePropertyTIFFMake] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2029,7 +2670,7 @@ final class MotorsportLibrary: ObservableObject {
                                         hasBodySerial: false)
     }
 
-    private static func bodySerial(in value: Any, depth: Int = 0) -> String? {
+    nonisolated private static func bodySerial(in value: Any, depth: Int = 0) -> String? {
         guard depth < 6, let dictionary = value as? NSDictionary else { return nil }
         for (rawKey, rawValue) in dictionary {
             let key = String(describing: rawKey).lowercased()

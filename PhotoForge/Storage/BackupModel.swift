@@ -221,6 +221,11 @@ final class BackupModel: ObservableObject {
                 mode = oldValue
                 return
             }
+            if mode == .move {
+                secondaryDestination = nil
+                secondaryDestinationPath = "/"
+                secondaryPlan = nil
+            }
             if !isApplyingPreset { activePresetID = nil }
             resetResults()
         }
@@ -238,11 +243,14 @@ final class BackupModel: ObservableObject {
     @Published private(set) var selection: [RemoteItem] = []
     @Published private(set) var destination: StorageLocation?
     @Published private(set) var destinationPath = "/"
+    @Published private(set) var secondaryDestination: StorageLocation?
+    @Published private(set) var secondaryDestinationPath = "/"
     @Published var activePresetID: UUID?
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var scanStatus = ""
     @Published private(set) var plan: BackupPlan?
+    @Published private(set) var secondaryPlan: BackupPlan?
     @Published private(set) var progress = BackupProgress()
     @Published private(set) var result: BackupResult?
     /// The mode of the run in progress or last finished.
@@ -283,6 +291,19 @@ final class BackupModel: ObservableObject {
     var destinationDisplayPath: String {
         guard let destination else { return "" }
         return Self.displayPath(destinationPath, in: destination)
+    }
+
+    var secondaryDestinationDisplayPath: String {
+        guard let secondaryDestination else { return "" }
+        return Self.displayPath(secondaryDestinationPath, in: secondaryDestination)
+    }
+
+    var totalPlannedTransferFiles: Int {
+        (plan?.files.count ?? 0) + (secondaryPlan?.files.count ?? 0)
+    }
+
+    var totalPlannedTransferBytes: Int64 {
+        (plan?.totalBytes ?? 0) + (secondaryPlan?.totalBytes ?? 0)
     }
 
     /// Short status for the app-wide banner.
@@ -356,6 +377,23 @@ final class BackupModel: ObservableObject {
         resetResults()
     }
 
+    func setSecondaryDestination(_ location: StorageLocation, path: String) {
+        guard !isBusy, mode == .backup else { return }
+        if !isApplyingPreset { activePresetID = nil }
+        secondaryDestination = location
+        secondaryDestinationPath = path
+        resetResults()
+    }
+
+    func clearSecondaryDestination() {
+        guard !isBusy else { return }
+        if !isApplyingPreset { activePresetID = nil }
+        secondaryDestination = nil
+        secondaryDestinationPath = "/"
+        secondaryPlan = nil
+        resetResults()
+    }
+
     func applyPreset(_ preset: BackupPreset,
                      drives: [ExternalDrive],
                      servers: [ServerProfile]) throws {
@@ -366,6 +404,16 @@ final class BackupModel: ObservableObject {
         guard let resolvedDestination = preset.destination.resolve(drives: drives, servers: servers) else {
             throw RemoteError.connection("The preset's destination “\(preset.destination.fallbackTitle)” is not available. Reconnect or edit it first.")
         }
+        let resolvedSecondary: StorageLocation?
+        if preset.mode == .backup, let secondaryRef = preset.secondaryDestination {
+            guard let resolved = secondaryRef.resolve(drives: drives, servers: servers) else {
+                throw RemoteError.connection("The preset's secondary destination “\(secondaryRef.fallbackTitle)” is not available. Reconnect or edit it first.")
+            }
+            resolvedSecondary = resolved
+        } else {
+            resolvedSecondary = nil
+        }
+
         isApplyingPreset = true
         defer { isApplyingPreset = false }
 
@@ -374,6 +422,8 @@ final class BackupModel: ObservableObject {
         selection = preset.selection.map(\.remoteItem)
         destination = resolvedDestination
         destinationPath = preset.destinationPath
+        secondaryDestination = resolvedSecondary
+        secondaryDestinationPath = resolvedSecondary == nil ? "/" : (preset.secondaryDestinationPath ?? "/")
         verifyCopies = preset.verifyCopies
         syncMode = preset.syncMode
         activePresetID = preset.id
@@ -383,6 +433,8 @@ final class BackupModel: ObservableObject {
     func makePreset(named name: String, existingID: UUID? = nil) -> BackupPreset? {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let destination, !selection.isEmpty else { return nil }
+        let secRef = mode == .backup ? secondaryDestination.map { StorageLocationRef($0) } : nil
+        let secPath = mode == .backup && secondaryDestination != nil ? secondaryDestinationPath : nil
         return BackupPreset(
             id: existingID ?? UUID(),
             name: trimmed,
@@ -391,6 +443,8 @@ final class BackupModel: ObservableObject {
             selection: selection.map { BackupPresetItem(name: $0.name, path: $0.path, isDirectory: $0.isDirectory) },
             destination: StorageLocationRef(destination),
             destinationPath: destinationPath,
+            secondaryDestination: secRef,
+            secondaryDestinationPath: secPath,
             verifyCopies: verifyCopies,
             syncMode: syncMode
         )
@@ -431,101 +485,79 @@ final class BackupModel: ObservableObject {
 
     func scan() {
         guard canScan, let destination else { return }
-        if let problem = validationProblem(destination: destination) {
+        if let problem = validationProblem(destination: destination, path: destinationPath) {
             errorText = problem
             return
         }
+        let sec = mode == .backup ? secondaryDestination : nil
+        let secPath = mode == .backup ? secondaryDestinationPath : "/"
+        if let sec {
+            if let problem = validationProblem(destination: sec, path: secPath) {
+                errorText = problem
+                return
+            }
+            if destination == sec,
+               Self.normalizedPath(destinationPath, in: destination) == Self.normalizedPath(secPath, in: sec) {
+                errorText = "Primary and secondary destinations point to the same folder. Choose two different destinations."
+                return
+            }
+        }
         plan = nil
+        secondaryPlan = nil
         result = nil
         phase = .scanning
         scanStatus = "Starting…"
-        AppDiagnostics.record("backup.scan_started mode=\(mode.rawValue) sync=\(syncMode.rawValue) source=\(Self.kind(source)) destination=\(Self.kind(destination)) items=\(selection.count)")
-        scanTask = Task { await runScan(destination: destination) }
+        AppDiagnostics.record("backup.scan_started mode=\(mode.rawValue) sync=\(syncMode.rawValue) source=\(Self.kind(source)) destination=\(Self.kind(destination)) secondary=\(sec.map { Self.kind($0) } ?? "none") items=\(selection.count)")
+        scanTask = Task {
+            await runScan(
+                destination: destination,
+                primaryPath: destinationPath,
+                secondaryDestination: sec,
+                secondaryPath: secPath
+            )
+        }
     }
 
-    private func runScan(destination: StorageLocation) async {
+    private func runScan(destination: StorageLocation,
+                         primaryPath: String,
+                         secondaryDestination: StorageLocation?,
+                         secondaryPath: String) async {
         let source = self.source
         let items = self.selection
         let currentSyncMode = self.syncMode
-        let root = Self.normalizedPath(destinationPath, in: destination)
         let sourceHeld = acquire(source)
-        let destinationHeld = acquire(destination)
         defer {
             if sourceHeld { release(source) }
-            if destinationHeld { release(destination) }
         }
 
         do {
             try await connect(source)
-            try await connect(destination)
+            scanStatus = secondaryDestination == nil ? "Scanning destination…" : "Scanning primary destination…"
+            let primaryPlan = try await scanSingleDestination(
+                destination: destination,
+                rawDestinationPath: primaryPath,
+                source: source,
+                items: items,
+                currentSyncMode: currentSyncMode
+            )
 
-            let accumulator = BackupScanAccumulator()
-            let rootEntries = try await listEntries(destination, path: root)
-            var rootFiles: [String: BackupEntry] = [:]
-            var rootFolders = Set<String>()
-            var rootNames = Set<String>()
-            for entry in rootEntries {
-                rootNames.insert(entry.name)
-                if entry.isDirectory {
-                    rootFolders.insert(entry.name)
-                } else {
-                    rootFiles[entry.name] = entry
-                }
+            var scannedSecondary: BackupPlan?
+            if let secondaryDestination {
+                scanStatus = "Scanning secondary destination…"
+                scannedSecondary = try await scanSingleDestination(
+                    destination: secondaryDestination,
+                    rawDestinationPath: secondaryPath,
+                    source: source,
+                    items: items,
+                    currentSyncMode: currentSyncMode
+                )
             }
 
-            var cachedSourceParents: [String: [String: BackupEntry]] = [:]
-
-            for item in items {
-                try Task.checkCancellation()
-                if item.isDirectory {
-                    let existing = rootFolders.contains(item.name)
-                    try await scanFolder(sourcePath: item.path,
-                                         destinationPath: existing ? RemotePath.join(root, item.name) : nil,
-                                         folder: [item.name],
-                                         source: source,
-                                         destination: destination,
-                                         syncMode: currentSyncMode,
-                                         into: accumulator)
-                } else {
-                    accumulator.checked += 1
-                    let parentPath = RemotePath.parent(of: item.path)
-                    if cachedSourceParents[parentPath] == nil {
-                        let parentEntries = (try? await listEntries(source, path: parentPath)) ?? []
-                        var map: [String: BackupEntry] = [:]
-                        for entry in parentEntries where !entry.isDirectory {
-                            map[entry.name] = entry
-                        }
-                        cachedSourceParents[parentPath] = map
-                    }
-                    let liveEntry = cachedSourceParents[parentPath]?[item.name]
-                    let sourceEntry = liveEntry ?? BackupEntry(
-                        name: item.name,
-                        isDirectory: false,
-                        size: item.size,
-                        modified: item.modified
-                    )
-                    let decision = Self.shouldTransfer(
-                        source: sourceEntry,
-                        destination: rootFiles[item.name],
-                        syncMode: currentSyncMode
-                    )
-                    if decision.transfer {
-                        accumulator.files.append(BackupFile(sourcePath: item.path,
-                                                            name: item.name,
-                                                            size: sourceEntry.size,
-                                                            folder: [],
-                                                            hasStalePartial: rootNames.contains(Self.partialName(for: item.name)),
-                                                            isUpdate: decision.isUpdate))
-                    }
-                }
-            }
-
-            plan = BackupPlan(files: accumulator.files,
-                              checkedCount: accumulator.checked,
-                              existingFolders: accumulator.existingFolders,
-                              sourceFolders: accumulator.sourceFolders)
+            plan = primaryPlan
+            secondaryPlan = scannedSecondary
             phase = .scanned
-            AppDiagnostics.record("backup.scan_finished checked=\(accumulator.checked) missing=\(accumulator.files.count)")
+            let secMissing = scannedSecondary?.files.count ?? 0
+            AppDiagnostics.record("backup.scan_finished checked=\(primaryPlan.checkedCount) missing=\(primaryPlan.files.count) secondary_missing=\(secMissing)")
         } catch is CancellationError {
             phase = .idle
             AppDiagnostics.record("backup.scan_cancelled")
@@ -535,6 +567,86 @@ final class BackupModel: ObservableObject {
             AppDiagnostics.recordError("backup.scan_failed", error: error)
         }
         scanTask = nil
+    }
+
+    private func scanSingleDestination(destination: StorageLocation,
+                                       rawDestinationPath: String,
+                                       source: StorageLocation,
+                                       items: [RemoteItem],
+                                       currentSyncMode: BackupSyncMode) async throws -> BackupPlan {
+        let root = Self.normalizedPath(rawDestinationPath, in: destination)
+        let destinationHeld = acquire(destination)
+        defer {
+            if destinationHeld { release(destination) }
+        }
+
+        try await connect(destination)
+
+        let accumulator = BackupScanAccumulator()
+        let rootEntries = try await listEntries(destination, path: root)
+        var rootFiles: [String: BackupEntry] = [:]
+        var rootFolders = Set<String>()
+        var rootNames = Set<String>()
+        for entry in rootEntries {
+            rootNames.insert(entry.name)
+            if entry.isDirectory {
+                rootFolders.insert(entry.name)
+            } else {
+                rootFiles[entry.name] = entry
+            }
+        }
+
+        var cachedSourceParents: [String: [String: BackupEntry]] = [:]
+
+        for item in items {
+            try Task.checkCancellation()
+            if item.isDirectory {
+                let existing = rootFolders.contains(item.name)
+                try await scanFolder(sourcePath: item.path,
+                                     destinationPath: existing ? RemotePath.join(root, item.name) : nil,
+                                     folder: [item.name],
+                                     source: source,
+                                     destination: destination,
+                                     syncMode: currentSyncMode,
+                                     into: accumulator)
+            } else {
+                accumulator.checked += 1
+                let parentPath = RemotePath.parent(of: item.path)
+                if cachedSourceParents[parentPath] == nil {
+                    let parentEntries = (try? await listEntries(source, path: parentPath)) ?? []
+                    var map: [String: BackupEntry] = [:]
+                    for entry in parentEntries where !entry.isDirectory {
+                        map[entry.name] = entry
+                    }
+                    cachedSourceParents[parentPath] = map
+                }
+                let liveEntry = cachedSourceParents[parentPath]?[item.name]
+                let sourceEntry = liveEntry ?? BackupEntry(
+                    name: item.name,
+                    isDirectory: false,
+                    size: item.size,
+                    modified: item.modified
+                )
+                let decision = Self.shouldTransfer(
+                    source: sourceEntry,
+                    destination: rootFiles[item.name],
+                    syncMode: currentSyncMode
+                )
+                if decision.transfer {
+                    accumulator.files.append(BackupFile(sourcePath: item.path,
+                                                        name: item.name,
+                                                        size: sourceEntry.size,
+                                                        folder: [],
+                                                        hasStalePartial: rootNames.contains(Self.partialName(for: item.name)),
+                                                        isUpdate: decision.isUpdate))
+                }
+            }
+        }
+
+        return BackupPlan(files: accumulator.files,
+                          checkedCount: accumulator.checked,
+                          existingFolders: accumulator.existingFolders,
+                          sourceFolders: accumulator.sourceFolders)
     }
 
     /// Compares one source folder with its destination counterpart, then
@@ -601,20 +713,37 @@ final class BackupModel: ObservableObject {
     // MARK: Backup
 
     func startBackup() {
-        guard phase == .scanned, let plan, !plan.files.isEmpty, let destination else { return }
+        guard phase == .scanned,
+              let plan,
+              let destination,
+              totalPlannedTransferFiles > 0 else { return }
         let mode = self.mode
+        let sec = mode == .backup ? secondaryDestination : nil
+        let secPlan = mode == .backup ? secondaryPlan : nil
+        let secPath = secondaryDestinationPath
+        let totalFiles = totalPlannedTransferFiles
+        let totalBytes = totalPlannedTransferBytes
+
         phase = .running
         runningMode = mode
         result = BackupResult()
         verifiedFiles = 0
         lastThroughputSampleDate = nil
         lastThroughputSampleBytes = 0
-        progress = BackupProgress(totalFiles: plan.files.count, totalBytes: plan.totalBytes, startedAt: Date())
+        progress = BackupProgress(totalFiles: totalFiles, totalBytes: totalBytes, startedAt: Date())
         knownFolders = plan.existingFolders
         beginBackgroundWork()
-        AppDiagnostics.record("backup.started mode=\(mode.rawValue) files=\(plan.files.count) bytes=\(plan.totalBytes)")
+        AppDiagnostics.record("backup.started mode=\(mode.rawValue) files=\(totalFiles) bytes=\(totalBytes) secondary=\(sec != nil)")
         runTask = Task {
-            await runBackup(plan.files, sourceFolders: plan.sourceFolders, destination: destination, mode: mode)
+            await runBackup(
+                primaryPlan: plan,
+                primaryDestination: destination,
+                primaryPath: destinationPath,
+                secondaryPlan: secPlan,
+                secondaryDestination: sec,
+                secondaryPath: secPath,
+                mode: mode
+            )
         }
     }
 
@@ -623,40 +752,151 @@ final class BackupModel: ObservableObject {
         runTask?.cancel()
     }
 
-    private func runBackup(_ files: [BackupFile], sourceFolders: [BackupSourceFolder],
-                           destination: StorageLocation, mode: Mode) async {
+    private func runBackup(
+        primaryPlan: BackupPlan,
+        primaryDestination: StorageLocation,
+        primaryPath: String,
+        secondaryPlan: BackupPlan?,
+        secondaryDestination: StorageLocation?,
+        secondaryPath: String,
+        mode: Mode
+    ) async {
         let source = self.source
-        let root = Self.normalizedPath(destinationPath, in: destination)
-        let sourceHeld = acquire(source)
-        let destinationHeld = acquire(destination)
+        let startedAt = Date()
         var outcome = BackupResult()
         defer {
-            if sourceHeld { release(source) }
-            if destinationHeld { release(destination) }
             endBackgroundWork()
         }
 
+        if !primaryPlan.files.isEmpty || mode == .move {
+            outcome = await transferLeg(
+                files: primaryPlan.files,
+                sourceFolders: primaryPlan.sourceFolders,
+                existingFolders: primaryPlan.existingFolders,
+                source: source,
+                destination: primaryDestination,
+                rawDestinationPath: primaryPath,
+                mode: mode,
+                indexOffset: 0,
+                initialOutcome: outcome
+            )
+        }
+
+        let secondaryWillRun = mode == .backup
+            && !outcome.cancelled
+            && secondaryDestination != nil
+            && secondaryPlan != nil
+            && !(secondaryPlan?.files.isEmpty ?? true)
+
+        if secondaryWillRun, let secondaryDestination, let secondaryPlan {
+            outcome = await transferLeg(
+                files: secondaryPlan.files,
+                sourceFolders: secondaryPlan.sourceFolders,
+                existingFolders: secondaryPlan.existingFolders,
+                source: source,
+                destination: secondaryDestination,
+                rawDestinationPath: secondaryPath,
+                mode: .backup,
+                indexOffset: primaryPlan.files.count,
+                initialOutcome: outcome
+            )
+        }
+
+        if let drive = primaryDestination.drive {
+            ExternalDriveIndex.shared.invalidate(drive)
+        }
+        if let secDrive = secondaryDestination?.drive {
+            ExternalDriveIndex.shared.invalidate(secDrive)
+        }
+        if mode == .move, let drive = source.drive {
+            ExternalDriveIndex.shared.invalidate(drive)
+        }
+
+        result = outcome
+        plan = nil
+        self.secondaryPlan = nil
+        phase = .finished
+        runTask = nil
+
+        let activePresetName = activePresetID.flatMap { presetID in
+            BackupPresetStore.shared.presets.first(where: { $0.id == presetID })?.name
+        }
+        if let activePresetID, !outcome.cancelled {
+            let verb = mode == .move ? "Moved" : "Copied"
+            let summary = "\(verb) \(outcome.copied) file\(outcome.copied == 1 ? "" : "s") (\(outcome.copiedBytes.byteString))"
+            BackupPresetStore.shared.recordRun(presetID: activePresetID, summary: summary)
+        }
+
+        let historyKind: TransferHistoryKind = mode == .move
+            ? .move
+            : (secondaryDestination != nil ? .dualBackup : .backup)
+        let errorSummary: String? = outcome.failures.isEmpty
+            ? nil
+            : outcome.failures.prefix(3).map { "\($0.path): \($0.message)" }.joined(separator: "; ")
+        TransferHistoryStore.shared.record(
+            TransferHistoryEntry(
+                startedAt: startedAt,
+                finishedAt: Date(),
+                kind: historyKind,
+                sourceTitle: source.title,
+                destinationTitle: primaryDestination.title,
+                secondaryDestinationTitle: secondaryDestination?.title,
+                filesTransferred: outcome.copied,
+                filesFailed: outcome.failures.count,
+                bytesTransferred: outcome.copiedBytes,
+                verifiedFiles: outcome.verifiedFiles,
+                sha256Verified: verifyCopies && outcome.verifiedFiles > 0,
+                cancelled: outcome.cancelled,
+                presetName: activePresetName,
+                errorSummary: errorSummary
+            )
+        )
+        AppDiagnostics.record("backup.finished mode=\(mode.rawValue) copied=\(outcome.copied) failed=\(outcome.failures.count) cancelled=\(outcome.cancelled) removed_folders=\(outcome.removedFolders)")
+    }
+
+    private func transferLeg(
+        files: [BackupFile],
+        sourceFolders: [BackupSourceFolder],
+        existingFolders: Set<String>,
+        source: StorageLocation,
+        destination: StorageLocation,
+        rawDestinationPath: String,
+        mode: Mode,
+        indexOffset: Int,
+        initialOutcome: BackupResult
+    ) async -> BackupResult {
+        var outcome = initialOutcome
+        let root = Self.normalizedPath(rawDestinationPath, in: destination)
+        let sourceHeld = acquire(source)
+        let destinationHeld = acquire(destination)
+        defer {
+            if sourceHeld { release(source) }
+            if destinationHeld { release(destination) }
+        }
+
+        knownFolders = existingFolders
         do {
             try await connect(source)
             try await connect(destination)
             let rootURL: URL? = try destination.isLocalFilesystem ? LocalStore.localURL(path: root, in: destination) : nil
 
-            for (index, file) in files.enumerated() {
+            for (localIndex, file) in files.enumerated() {
                 if Task.isCancelled {
                     outcome.cancelled = true
                     break
                 }
-                progress.currentIndex = index
+                let globalIndex = indexOffset + localIndex
+                progress.currentIndex = globalIndex
                 progress.currentName = file.name
                 progress.currentSize = file.size
                 progress.currentFraction = 0
                 do {
                     switch mode {
                     case .backup:
-                        try await copy(file, index: index, source: source, destination: destination,
+                        try await copy(file, index: globalIndex, source: source, destination: destination,
                                        root: root, rootURL: rootURL)
                     case .move:
-                        try await move(file, index: index, source: source, destination: destination,
+                        try await move(file, index: globalIndex, source: source, destination: destination,
                                        root: root, rootURL: rootURL)
                     }
                     outcome.verifiedFiles = verifiedFiles
@@ -675,7 +915,7 @@ final class BackupModel: ObservableObject {
                     outcome.failures.append(BackupFailure(path: file.relativePath, message: error.localizedDescription))
                     AppDiagnostics.recordError("backup.file_failed", error: error)
                 }
-                progress.completedFiles = index + 1
+                progress.completedFiles = globalIndex + 1
                 progress.completedBytes += file.size
                 progress.currentFraction = 0
                 progress.recordThroughputSample(
@@ -695,24 +935,7 @@ final class BackupModel: ObservableObject {
             outcome.failures.append(BackupFailure(path: destination.title, message: error.localizedDescription))
             AppDiagnostics.recordError("backup.failed", error: error)
         }
-
-        if let drive = destination.drive {
-            ExternalDriveIndex.shared.invalidate(drive)
-        }
-        if mode == .move, let drive = source.drive {
-            ExternalDriveIndex.shared.invalidate(drive)
-        }
-
-        result = outcome
-        plan = nil
-        phase = .finished
-        runTask = nil
-        if let activePresetID, !outcome.cancelled {
-            let verb = mode == .move ? "Moved" : "Copied"
-            let summary = "\(verb) \(outcome.copied) file\(outcome.copied == 1 ? "" : "s") (\(outcome.copiedBytes.byteString))"
-            BackupPresetStore.shared.recordRun(presetID: activePresetID, summary: summary)
-        }
-        AppDiagnostics.record("backup.finished mode=\(mode.rawValue) copied=\(outcome.copied) failed=\(outcome.failures.count) cancelled=\(outcome.cancelled) removed_folders=\(outcome.removedFolders)")
+        return outcome
     }
 
     /// Moves one file. Within one device or server it is a rename; across
@@ -1035,11 +1258,12 @@ final class BackupModel: ObservableObject {
     private func resetResults() {
         guard !isBusy else { return }
         plan = nil
+        secondaryPlan = nil
         result = nil
         phase = .idle
     }
 
-    private func validationProblem(destination: StorageLocation) -> String? {
+    private func validationProblem(destination: StorageLocation, path: String) -> String? {
         var names = Set<String>()
         for item in selection {
             if !names.insert(item.name).inserted {
@@ -1047,11 +1271,11 @@ final class BackupModel: ObservableObject {
             }
         }
         if case .server(let profile) = destination, profile.kind == .smb,
-           RemotePath.lastComponent(destinationPath).isEmpty {
+           RemotePath.lastComponent(path).isEmpty {
             return "Choose a shared folder on \(profile.displayName) to back up to."
         }
         if source == destination {
-            let root = Self.normalizedPath(destinationPath, in: destination)
+            let root = Self.normalizedPath(path, in: destination)
             for item in selection where item.isDirectory {
                 if root == item.path || Self.isDescendant(root, of: item.path) {
                     return "The destination is inside “\(item.name)”, which is being \(mode == .move ? "moved" : "backed up"). Choose a folder outside it."

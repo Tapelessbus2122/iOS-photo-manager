@@ -20,6 +20,8 @@ struct BrowserView: View {
     @StateObject private var model: BrowserModel
     @EnvironmentObject private var transfers: TransferManager
     @EnvironmentObject private var denoiseQueue: DenoiseQueue
+    @ObservedObject private var pairingPrefs = PhotoPairingPreferences.shared
+    @ObservedObject private var annotationObserver = PhotoAnnotationObserver.shared
 
     @State private var selection = Set<String>()
     @State private var editing = false
@@ -35,6 +37,7 @@ struct BrowserView: View {
     @State private var showBatchRename = false
     @State private var batchRenamePrefix = ""
     @State private var showCompare = false
+    @State private var showCleanupSheet = false
     @State private var confirmDelete = false
     @State private var searchText = ""
     @State private var reviewFilter = PhotoReviewFilter.all
@@ -46,7 +49,32 @@ struct BrowserView: View {
     }
 
     private var selectedItems: [RemoteItem] {
-        model.items.filter { selection.contains($0.id) }
+        pairPoolItems.filter { selection.contains($0.id) }
+    }
+
+    private var pairPoolItems: [RemoteItem] {
+        if searchText.isEmpty {
+            return model.items
+        }
+        return Array(
+            Dictionary((model.items + displayedItems).map { ($0.id, $0) },
+                       uniquingKeysWith: { first, _ in first }).values
+        )
+    }
+
+    private func expandedItems(_ targets: [RemoteItem]) -> [RemoteItem] {
+        RawCompanionPairer.siblingItems(
+            for: targets,
+            in: pairPoolItems,
+            enabled: pairingPrefs.groupRawCompanionPairs,
+            folderPath: { RemotePath.parent(of: $0.path) },
+            filename: \.name,
+            isDirectory: \.isDirectory
+        )
+    }
+
+    private var actionTargetItems: [RemoteItem] {
+        expandedItems(selectedItems)
     }
 
     private var selectedDenoiseItems: [RemoteItem] {
@@ -56,6 +84,7 @@ struct BrowserView: View {
     }
 
     private var displayedItems: [RemoteItem] {
+        _ = annotationObserver.revision
         let results: [RemoteItem]
         if searchText.isEmpty {
             results = model.items
@@ -85,6 +114,49 @@ struct BrowserView: View {
         }
     }
 
+    private var displayedGroups: [PairedPhotoGroup<RemoteItem>] {
+        RawCompanionPairer.group(
+            displayedItems,
+            enabled: pairingPrefs.groupRawCompanionPairs,
+            folderPath: { RemotePath.parent(of: $0.path) },
+            filename: \.name,
+            isDirectory: \.isDirectory
+        )
+    }
+
+    private var cleanupEntries: [CleanupFileEntry] {
+        guard model.location.isLocalFilesystem else { return [] }
+        let pool = model.items
+        let rejectedKeys: Set<String> = {
+            guard pairingPrefs.groupRawCompanionPairs else { return [] }
+            var keys = Set<String>()
+            for item in pool where !item.isDirectory {
+                let annotation = PhotoAnnotationStore.annotation(for: item, in: model.location)
+                if annotation.rejected && (PhotoFileFormat.isRAW(item.name) || PhotoFileFormat.isCompanion(item.name)) {
+                    let key = "\(RemotePath.parent(of: item.path).lowercased())|\(PhotoFileFormat.stem(of: item.name).lowercased())"
+                    keys.insert(key)
+                }
+            }
+            return keys
+        }()
+
+        return pool.compactMap { item -> CleanupFileEntry? in
+            guard !item.isDirectory,
+                  let url = try? LocalStore.localURL(path: item.path, in: model.location) else {
+                return nil
+            }
+            let annotation = PhotoAnnotationStore.annotation(for: item, in: model.location)
+            let pairKey = "\(RemotePath.parent(of: item.path).lowercased())|\(PhotoFileFormat.stem(of: item.name).lowercased())"
+            let isRejected = annotation.rejected || (pairingPrefs.groupRawCompanionPairs && rejectedKeys.contains(pairKey))
+            return CleanupFileEntry(
+                url: url,
+                folderPath: RemotePath.parent(of: item.path),
+                sizeBytes: item.size,
+                isRejected: isRejected
+            )
+        }
+    }
+
     var body: some View {
         browserList
             .listStyle(.plain)
@@ -93,7 +165,7 @@ struct BrowserView: View {
             .overlay {
                 if model.isLoading && model.items.isEmpty {
                     ProgressView().tint(Theme.accent)
-                } else if !model.isLoading && displayedItems.isEmpty {
+                } else if !model.isLoading && displayedGroups.isEmpty {
                     ContentUnavailableView {
                         Label(searchText.isEmpty ? "Empty folder" : "No matching photos",
                               systemImage: searchText.isEmpty ? "folder" : "magnifyingglass")
@@ -134,7 +206,7 @@ struct BrowserView: View {
                 Button("Rename") {
                     if let target = renameTarget {
                         let name = renameText
-                        Task { await model.rename(target, to: name) }
+                        Task { await renameWithPairs(target, to: name) }
                     }
                     renameTarget = nil
                 }
@@ -144,17 +216,18 @@ struct BrowserView: View {
                 TextField("Name prefix", text: $batchRenamePrefix)
                 Button("Rename") {
                     let prefix = batchRenamePrefix
+                    let targets = selectedItems
                     batchRenamePrefix = ""
-                    Task { await model.batchRenamePhotos(selectedItems.filter(Self.isPhoto), prefix: prefix) }
+                    Task { await batchRenameWithPairs(targets, prefix: prefix) }
                 }
                 Button("Cancel", role: .cancel) { batchRenamePrefix = "" }
             } message: {
                 Text("Selected photos will be named prefix_001, prefix_002, and so on. File extensions are kept.")
             }
-            .alert("Delete \(selectedItems.count) item\(selectedItems.count == 1 ? "" : "s")?",
+            .alert("Delete \(actionTargetItems.count) item\(actionTargetItems.count == 1 ? "" : "s")?",
                    isPresented: $confirmDelete) {
                 Button("Delete", role: .destructive) {
-                    let items = selectedItems
+                    let items = actionTargetItems
                     selection.removeAll()
                     Task { await model.delete(items) }
                 }
@@ -190,7 +263,7 @@ struct BrowserView: View {
                 DestinationPicker(initial: model.location,
                                   initialPath: model.path,
                                   isMove: destinationIsMove) { location, path in
-                    let items = selectedItems
+                    let items = actionTargetItems
                     selection.removeAll()
                     editing = false
                     transfers.transfer(items, from: model.location, to: location,
@@ -201,6 +274,26 @@ struct BrowserView: View {
                 NavigationStack {
                     PhotoCompareView(items: selectedItems.filter(Self.isPhoto),
                                      location: model.location)
+                }
+            }
+            .sheet(isPresented: $showCleanupSheet) {
+                PhotoCleanupSheet(title: "Folder Cleanup", entries: cleanupEntries) { plan in
+                    let candidatePaths = Set(plan.candidates.map { $0.url.standardizedFileURL.path })
+                    let targets = model.items.filter { item in
+                        guard !item.isDirectory,
+                              let localURL = try? LocalStore.localURL(path: item.path, in: model.location) else {
+                            return false
+                        }
+                        return candidatePaths.contains(localURL.standardizedFileURL.path)
+                    }
+                    guard !targets.isEmpty else {
+                        return "No matching files remained."
+                    }
+                    await model.delete(targets)
+                    if let errorText = model.errorText {
+                        throw RemoteError.protocolError(errorText)
+                    }
+                    return "Removed \(targets.count) file\(targets.count == 1 ? "" : "s") (\(plan.totalBytes.byteString))."
                 }
             }
     }
@@ -215,11 +308,12 @@ struct BrowserView: View {
                         .foregroundStyle(Theme.textSecondary)
                 }
             }
-            ForEach(displayedItems) { item in
+            ForEach(displayedGroups) { group in
+                let item = group.primary
                 if !searchText.isEmpty, model.location.drive != nil, !item.isDirectory {
                     NavigationLink {
                         if Self.isPhoto(item) {
-                            PhotoReviewPager(items: displayedItems.filter(Self.isPhoto),
+                            PhotoReviewPager(items: displayedGroups.map(\.primary).filter(Self.isPhoto),
                                              selectedItemID: item.id,
                                              location: model.location)
                         } else {
@@ -227,7 +321,7 @@ struct BrowserView: View {
                         }
                     } label: {
                         VStack(alignment: .leading, spacing: 3) {
-                            ItemRow(item: item)
+                            ItemRow(item: item, pairBadge: group.badgeText)
                             Text(RemotePath.parent(of: item.path))
                                 .font(.system(size: 11, design: .rounded))
                                 .foregroundStyle(Theme.textSecondary)
@@ -235,14 +329,14 @@ struct BrowserView: View {
                         }
                     }
                 } else {
-                    browserRow(item)
+                    browserRow(item, pairBadge: group.badgeText)
                 }
             }
         }
     }
 
     @ViewBuilder
-    private func browserRow(_ item: RemoteItem) -> some View {
+    private func browserRow(_ item: RemoteItem, pairBadge: String? = nil) -> some View {
         if item.isDirectory {
             NavigationLink {
                 BrowserView(location: model.location, path: item.path)
@@ -252,11 +346,11 @@ struct BrowserView: View {
             .tag(item.id)
         } else if Self.isPhoto(item) {
             NavigationLink {
-                PhotoReviewPager(items: displayedItems.filter(Self.isPhoto),
+                PhotoReviewPager(items: displayedGroups.map(\.primary).filter(Self.isPhoto),
                                  selectedItemID: item.id,
                                  location: model.location)
             } label: {
-                ItemRow(item: item)
+                ItemRow(item: item, pairBadge: pairBadge)
             }
             .tag(item.id)
             .contextMenu {
@@ -273,18 +367,20 @@ struct BrowserView: View {
                     beginRename(item)
                 } label: { Label("Rename", systemImage: "pencil") }
                 Button(role: .destructive) {
-                    Task { await model.delete([item]) }
+                    let targets = expandedItems([item])
+                    Task { await model.delete(targets) }
                 } label: { Label("Delete", systemImage: "trash") }
             }
         } else {
-            ItemRow(item: item)
+            ItemRow(item: item, pairBadge: pairBadge)
                 .tag(item.id)
                 .contextMenu {
                     Button {
                         beginRename(item)
                     } label: { Label("Rename", systemImage: "pencil") }
                     Button(role: .destructive) {
-                        Task { await model.delete([item]) }
+                        let targets = expandedItems([item])
+                        Task { await model.delete(targets) }
                     } label: { Label("Delete", systemImage: "trash") }
                 }
         }
@@ -326,6 +422,14 @@ struct BrowserView: View {
                     ForEach(PhotoReviewFilter.allCases) { filter in
                         Text(filter.title).tag(filter)
                     }
+                }
+                Toggle(isOn: $pairingPrefs.groupRawCompanionPairs) {
+                    Label("Group RAW + JPEG/HEIF", systemImage: "square.stack")
+                }
+                if model.location.isLocalFilesystem {
+                    Button {
+                        showCleanupSheet = true
+                    } label: { Label("Safe Cleanup…", systemImage: "sparkles") }
                 }
                 Divider()
                 Button {
@@ -400,6 +504,56 @@ struct BrowserView: View {
         renameTarget = item
         renameText = item.name
         showRename = true
+    }
+
+    @MainActor
+    private func renameWithPairs(_ target: RemoteItem, to newName: String) async {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != target.name else { return }
+        let siblings = expandedItems([target]).filter { $0.id != target.id }
+        await model.rename(target, to: trimmed)
+        guard model.errorText == nil, !siblings.isEmpty else { return }
+        let newStem = PhotoFileFormat.stem(of: trimmed)
+        guard !newStem.isEmpty else { return }
+        for sibling in siblings {
+            let ext = URL(fileURLWithPath: sibling.name).pathExtension
+            let siblingNewName = ext.isEmpty ? newStem : "\(newStem).\(ext)"
+            if siblingNewName != sibling.name {
+                await model.rename(sibling, to: siblingNewName)
+                if model.errorText != nil { return }
+            }
+        }
+    }
+
+    @MainActor
+    private func batchRenameWithPairs(_ selected: [RemoteItem], prefix: String) async {
+        let trimmed = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let photoTargets = selected.filter(Self.isPhoto)
+        guard !photoTargets.isEmpty else { return }
+        guard pairingPrefs.groupRawCompanionPairs else {
+            await model.batchRenamePhotos(photoTargets, prefix: trimmed)
+            return
+        }
+        let allTargets = expandedItems(photoTargets)
+        let groups = RawCompanionPairer.group(
+            allTargets,
+            enabled: true,
+            folderPath: { RemotePath.parent(of: $0.path) },
+            filename: \.name,
+            isDirectory: \.isDirectory
+        )
+        for (index, group) in groups.enumerated() {
+            let baseName = "\(trimmed)_\(String(format: "%03d", index + 1))"
+            for item in group.allItems {
+                let ext = URL(fileURLWithPath: item.name).pathExtension
+                let newName = ext.isEmpty ? baseName : "\(baseName).\(ext)"
+                if newName != item.name {
+                    await model.rename(item, to: newName)
+                    if model.errorText != nil { return }
+                }
+            }
+        }
     }
 
     @MainActor
@@ -506,12 +660,13 @@ struct BrowserView: View {
 
     private static func isPhoto(_ item: RemoteItem) -> Bool {
         ["DNG", "CR2", "CR3", "NEF", "ARW", "RAF", "ORF", "RW2",
-         "TIF", "TIFF", "JPG", "JPEG", "HEIC", "PNG"].contains(item.extensionLabel)
+         "TIF", "TIFF", "JPG", "JPEG", "HEIC", "HEIF", "HIF", "PNG"].contains(item.extensionLabel)
     }
 }
 
 struct ItemRow: View {
     let item: RemoteItem
+    var pairBadge: String? = nil
 
     var body: some View {
         HStack(spacing: 12) {
@@ -521,10 +676,15 @@ struct ItemRow: View {
                 .frame(width: 30)
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(item.name)
-                    .font(.system(size: 14, weight: .medium, design: .rounded))
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(item.name)
+                        .font(.system(size: 14, weight: .medium, design: .rounded))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                    if let pairBadge {
+                        Pill(text: pairBadge, tone: Theme.accent)
+                    }
+                }
                 HStack(spacing: 6) {
                     if !item.isDirectory {
                         Text(item.size.byteString)
@@ -547,7 +707,7 @@ struct ItemRow: View {
         switch item.extensionLabel {
         case "DNG", "CR2", "CR3", "NEF", "ARW", "RAF", "ORF", "RW2", "TIF", "TIFF":
             return "camera.aperture"
-        case "JPG", "JPEG", "HEIC", "PNG":
+        case "JPG", "JPEG", "HEIC", "HEIF", "HIF", "PNG":
             return "photo"
         case "MP4", "MOV":
             return "video"
