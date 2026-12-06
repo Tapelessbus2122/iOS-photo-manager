@@ -173,7 +173,7 @@ final class GearKitAnalyzerTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: url) }
 
         let store = GearPlannerStore(storageURL: url)
-        store.upsertInventoryItem(
+        store.upsertInventoryItem(GearItem(
             name: "Sony, \"A1 II\" Body",
             category: .cameraBody,
             defaultQuantity: 2,
@@ -184,8 +184,8 @@ final class GearKitAnalyzerTests: XCTestCase {
             purchaseDate: Date(timeIntervalSince1970: 1_780_000_000),
             purchasePrice: 6500,
             currencyCode: "USD"
-        )
-        store.upsertInventoryItem(
+        ))
+        store.upsertInventoryItem(GearItem(
             name: "FE 50mm f/1.2 GM",
             category: .lens,
             defaultQuantity: 1,
@@ -194,7 +194,7 @@ final class GearKitAnalyzerTests: XCTestCase {
             serialNumber: "SN-50GM-002",
             purchasePrice: 2100,
             currencyCode: "EUR"
-        )
+        ))
 
         let totals = store.totalInsuredValueByCurrency
         XCTAssertEqual(totals.count, 2)

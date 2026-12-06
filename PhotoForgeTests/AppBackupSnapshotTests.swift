@@ -55,7 +55,7 @@ final class AppBackupSnapshotTests: XCTestCase {
         defer { prefsDefaults.removePersistentDomain(forName: suiteName) }
 
         let gearStore = GearPlannerStore(storageURL: gearURL)
-        gearStore.upsertInventoryItem(
+        gearStore.upsertInventoryItem(GearItem(
             name: "Sony A9 III",
             category: .cameraBody,
             weightGrams: 702,
@@ -64,7 +64,7 @@ final class AppBackupSnapshotTests: XCTestCase {
             serialNumber: "SN-999111",
             purchasePrice: 5998,
             currencyCode: "USD"
-        )
+        ))
         let gearSnapshot = gearStore.currentSnapshot()
 
         let server = ServerProfile(
