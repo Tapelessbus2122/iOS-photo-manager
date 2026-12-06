@@ -2,7 +2,7 @@ import ImageIO
 import SwiftUI
 import UIKit
 
-enum ThemePreset: String, CaseIterable, Identifiable {
+enum ThemePreset: String, CaseIterable, Identifiable, Codable, Sendable {
     case carbon
     case midnight
     case racingGreen

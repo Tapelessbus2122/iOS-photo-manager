@@ -141,7 +141,7 @@ enum AppBackupSnapshotManager {
         appearance: AppearanceSettings,
         pairingPreferences: PhotoPairingPreferences
     ) throws -> PhotoForgeAppSnapshot {
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.11.2"
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.12.0"
         return PhotoForgeAppSnapshot(
             exportedAt: Date(),
             appVersion: appVersion,
@@ -164,22 +164,22 @@ enum AppBackupSnapshotManager {
     }
 
     static func exportSnapshotFile(
-        gearPlanner: GearPlannerStore = .shared,
-        motorsport: MotorsportLibrary = .shared,
-        backupPresets: BackupPresetStore = .shared,
-        transferHistory: TransferHistoryStore = .shared,
-        servers: ServerStore = .shared,
-        appearance: AppearanceSettings = .shared,
-        pairingPreferences: PhotoPairingPreferences = .shared
+        gearPlanner: GearPlannerStore? = nil,
+        motorsport: MotorsportLibrary? = nil,
+        backupPresets: BackupPresetStore? = nil,
+        transferHistory: TransferHistoryStore? = nil,
+        servers: ServerStore? = nil,
+        appearance: AppearanceSettings? = nil,
+        pairingPreferences: PhotoPairingPreferences? = nil
     ) throws -> URL {
         let snapshot = try exportSnapshot(
-            gearPlanner: gearPlanner,
-            motorsport: motorsport,
-            backupPresets: backupPresets,
-            transferHistory: transferHistory,
-            servers: servers,
-            appearance: appearance,
-            pairingPreferences: pairingPreferences
+            gearPlanner: gearPlanner ?? .shared,
+            motorsport: motorsport ?? .shared,
+            backupPresets: backupPresets ?? .shared,
+            transferHistory: transferHistory ?? .shared,
+            servers: servers ?? .shared,
+            appearance: appearance ?? .shared,
+            pairingPreferences: pairingPreferences ?? .shared
         )
         let data = try encodeSnapshot(snapshot)
         let url = FileManager.default.temporaryDirectory

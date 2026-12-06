@@ -470,7 +470,7 @@ struct MotorsportProfile: Codable {
     }
 }
 
-struct MotorsportProfileImportSummary {
+struct MotorsportProfileImportSummary: Equatable, Sendable {
     let addedEvents: Int
     let mergedEvents: Int
     let importedPins: Int

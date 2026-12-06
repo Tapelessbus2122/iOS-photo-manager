@@ -117,7 +117,7 @@ final class AppBackupSnapshotTests: XCTestCase {
         )
 
         let appearanceSnap = AppearancePreferencesSnapshot(
-            themePreset: .cobalt,
+            themePreset: .midnight,
             customAccentHex: "#33AAFF",
             backgroundOpacity: 0.72,
             backgroundBlur: 4.0

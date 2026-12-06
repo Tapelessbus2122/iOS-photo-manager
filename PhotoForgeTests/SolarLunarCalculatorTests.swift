@@ -311,7 +311,7 @@ final class SolarLunarCalculatorTests: XCTestCase {
             transferHistory: [],
             serverProfiles: [],
             appearance: AppearancePreferencesSnapshot(
-                themePreset: .obsidian,
+                themePreset: .carbon,
                 customAccentHex: "#E8874B",
                 backgroundOpacity: 0.7,
                 backgroundBlur: 0
