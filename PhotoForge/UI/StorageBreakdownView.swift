@@ -38,7 +38,7 @@ enum StorageUsageScanner {
         let rootURL = LocalStore.root
         let inboxURL = ImportedFileStore.inbox
         let exportsURL = LocalStore.exports
-        let motorsportURL = MotorsportLibrary.libraryRoot
+        let motorsportURL = await MotorsportLibrary.libraryRoot
         let cachesURL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
         let eventInputs = events.map { ($0.id, $0.name, $0.track) }
 

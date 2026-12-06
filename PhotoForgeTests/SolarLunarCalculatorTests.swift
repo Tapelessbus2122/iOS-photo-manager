@@ -320,7 +320,9 @@ final class SolarLunarCalculatorTests: XCTestCase {
         )
 
         let encoded = try AppBackupSnapshotManager.encodeSnapshot(snapshot)
-        let decoded = try JSONDecoder().decode(PhotoForgeAppSnapshot.self, from: encoded)
+        let isoDecoder = JSONDecoder()
+        isoDecoder.dateDecodingStrategy = .iso8601
+        let decoded = try isoDecoder.decode(PhotoForgeAppSnapshot.self, from: encoded)
 
         let decodedEvent = try XCTUnwrap(decoded.motorsportProfile?.events.first)
         XCTAssertEqual(decodedEvent.latitude ?? 0, 47.9378, accuracy: 0.0001)
