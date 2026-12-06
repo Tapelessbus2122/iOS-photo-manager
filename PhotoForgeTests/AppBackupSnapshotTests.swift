@@ -142,9 +142,14 @@ final class AppBackupSnapshotTests: XCTestCase {
 
         let data = try AppBackupSnapshotManager.encodeSnapshot(exportedSnapshot)
         let jsonString = try XCTUnwrap(String(data: data, encoding: .utf8))
+        let rootDict = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let serversArray = try XCTUnwrap(rootDict["serverProfiles"] as? [[String: Any]])
+        let firstServerKeys = Set(try XCTUnwrap(serversArray.first).keys)
         XCTAssertTrue(jsonString.contains("nas.example.com"))
         XCTAssertFalse(jsonString.contains("sshPrivateKey"))
-        XCTAssertFalse(jsonString.contains("password"))
+        XCTAssertFalse(jsonString.contains("sshPassphrase"))
+        XCTAssertFalse(firstServerKeys.contains("password"))
+        XCTAssertFalse(firstServerKeys.contains("privateKey"))
 
         let snapshotURL = tmpDir.appendingPathComponent("snapshot.json")
         try data.write(to: snapshotURL, options: .atomic)

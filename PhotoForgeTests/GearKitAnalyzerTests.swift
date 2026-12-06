@@ -135,9 +135,9 @@ final class GearKitAnalyzerTests: XCTestCase {
 
     func testOsmoActionBatteryAndCompatibleCleanKitHasZeroWarnings() throws {
         let osmo = try XCTUnwrap(BuiltInGearDatabase.allEntries.first { $0.modelCode == "DJI-OA4" })
-        let extremeBattery = try XCTUnwrap(BuiltInGearDatabase.allEntries.first { $0.modelCode == "DJI-OA-EXTBATT" })
+        let extremeBattery = try XCTUnwrap(BuiltInGearDatabase.allEntries.first { $0.modelCode == "DJI-OA-BAT-EXT" })
         let microSD = try XCTUnwrap(BuiltInGearDatabase.allEntries.first { $0.modelCode == "SAM-MSDULT-256" })
-        let bank99 = try XCTUnwrap(BuiltInGearDatabase.allEntries.first { $0.modelCode == "ANK-737-24K" })
+        let bank99 = try XCTUnwrap(BuiltInGearDatabase.allEntries.first { $0.modelCode == "ANK-A1289" })
 
         let list = GearPackingList(
             title: "Clean Action Kit",

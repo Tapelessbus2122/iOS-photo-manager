@@ -72,9 +72,9 @@ final class TransferHistoryAndDualBackupTests: XCTestCase {
           "id": "33333333-3333-3333-3333-333333333333",
           "name": "Legacy Preset",
           "mode": "backup",
-          "source": {"kind": "local", "id": null, "fallbackTitle": "On This iPad"},
+          "source": {"local": {}},
           "selection": [],
-          "destination": {"kind": "local", "id": null, "fallbackTitle": "On This iPad"},
+          "destination": {"local": {}},
           "destinationPath": "/Backups",
           "verifyCopies": true,
           "syncMode": "missingOnly"

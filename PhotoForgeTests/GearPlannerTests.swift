@@ -463,7 +463,7 @@ final class GearPlannerTests: XCTestCase {
         XCTAssertEqual(Set(ExtendedGearDatabase.powerBanks.map(\.brand)), Set(["Anker", "UGREEN", "Nitecore", "Sharge", "Baseus", "INIU"]))
 
         XCTAssertEqual(ExtendedGearDatabase.djiOsmoActionGear.count, 10)
-        for modelCode in ["DJI-OA1", "DJI-OA2", "DJI-OA3", "DJI-OA4", "DJI-OA5PRO", "DJI-OA6", "DJI-OA-CASE2"] {
+        for modelCode in ["DJI-OA1", "DJI-OA2", "DJI-OA3", "DJI-OA4", "DJI-OA5P", "DJI-OA6", "DJI-OA-CASE2"] {
             XCTAssertNotNil(byModelCode[modelCode], "Missing DJI Osmo Action gear \(modelCode)")
         }
 

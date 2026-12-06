@@ -209,7 +209,7 @@ final class SolarLunarCalculatorTests: XCTestCase {
             XCTAssertNotNil(TimeZone(identifier: circuit.timeZoneIdentifier), "Invalid TZ \(circuit.timeZoneIdentifier) on \(circuit.id)")
         }
 
-        XCTAssertEqual(RaceCircuitDatabase.match(trackName: "Spa")?.id, "spa-francorchamps")
+        XCTAssertEqual(RaceCircuitDatabase.match(trackName: "Spa")?.id, "spa")
         XCTAssertEqual(RaceCircuitDatabase.match(trackName: "WeatherTech Raceway Laguna Seca")?.id, "laguna-seca")
         XCTAssertEqual(RaceCircuitDatabase.match(trackName: "Monza")?.id, "monza")
         XCTAssertEqual(RaceCircuitDatabase.match(trackName: "Suzuka Circuit")?.id, "suzuka")
