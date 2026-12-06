@@ -331,7 +331,7 @@ enum MotorsportAnalyticsEngine {
         let normalized = raw.lowercased()
             .replacingOccurrences(of: "α", with: "a")
             .replacingOccurrences(of: "ilce-", with: "a")
-        let rawTokens = normalized.split { !CharacterSet.alphanumerics.contains($0) }.map(String.init)
+        let rawTokens = normalized.components(separatedBy: CharacterSet.alphanumerics.inverted)
         let stopWords: Set<String> = ["sony", "fe", "e", "oss", "gm", "g", "lens", "f", "mm", "camera", "body", "with", "di", "iii"]
         return Set(rawTokens.filter { $0.count >= 2 && !stopWords.contains($0) })
     }
