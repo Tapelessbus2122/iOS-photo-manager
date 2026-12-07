@@ -116,6 +116,11 @@ struct RootView: View {
                         importIncomingEntryList(url)
                     }
                 }
+                if ext == "CUBE" {
+                    Button("Import .cube Preset to LUT Library") {
+                        importIncomingCubeLUT(url)
+                    }
+                }
                 Button("Keep in Files → Inbox") {
                     keepIncomingInInbox(url)
                 }
@@ -167,6 +172,17 @@ struct RootView: View {
             navigation.selectedTab = .motorsport
         } catch {
             navigation.incomingBannerMessage = error.localizedDescription
+        }
+    }
+
+    private func importIncomingCubeLUT(_ url: URL) {
+        navigation.incomingFileURL = nil
+        defer { cleanupIncomingIfTemporary(url) }
+        do {
+            let preset = try CubeLUTLibrary.shared.importCube(from: url)
+            navigation.incomingBannerMessage = "Imported “\(preset.name)” (\(preset.specBadge)) into LUT Library."
+        } catch {
+            navigation.incomingBannerMessage = "Could not import .cube preset: \(error.localizedDescription)"
         }
     }
 

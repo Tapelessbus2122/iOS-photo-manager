@@ -699,6 +699,8 @@ struct PhotoReviewView: View {
     @State private var isAnalyzing = false
     @FocusState private var isEditingTextField: Bool
     @ObservedObject private var cullingPrefs = PhotoCullingPreferences.shared
+    @ObservedObject private var lutLibrary = CubeLUTLibrary.shared
+    @State private var showExportOptionsSheet = false
 
     let onAutoAdvanceAfterCull: ((PhotoAnnotation, String) -> Void)?
 
@@ -882,6 +884,11 @@ struct PhotoReviewView: View {
                 }
             }, onCancel: { showGPXPicker = false })
         }
+        .sheet(isPresented: $showExportOptionsSheet) {
+            PhotoExportOptionsSheet(allowShare: true, title: "Export Processed Photo") { options, target in
+                exportProcessedPhoto(options: options, target: target)
+            }
+        }
         .onDisappear {
             hasDisappeared = true
             renderAdjustTask?.cancel()
@@ -926,10 +933,14 @@ struct PhotoReviewView: View {
                     } label: {
                         Card(padding: 12) {
                             HStack {
-                                Label("Quick Adjust & Export JPEG", systemImage: "slider.horizontal.3")
+                                Label("Quick Adjust, .cube Look & Export", systemImage: "slider.horizontal.3")
                                     .font(.system(size: 13, weight: .semibold, design: .rounded))
                                     .foregroundStyle(Theme.textPrimary)
-                                if !adjustments.isIdentity {
+                                if let lutID = adjustments.lutID,
+                                   adjustments.hasActiveLUT,
+                                   let preset = lutLibrary.preset(id: lutID) {
+                                    Pill(text: preset.name, tone: Theme.accent)
+                                } else if !adjustments.isIdentity {
                                     Pill(text: "Edited", tone: Theme.accent)
                                 }
                                 Spacer()
@@ -945,9 +956,14 @@ struct PhotoReviewView: View {
                         PhotoAdjustmentsPanel(
                             adjustments: $adjustments,
                             imageAspectRatio: imageAspectRatio,
+                            previewBaseImage: baseImage,
+                            cacheKey: item.id,
                             isExporting: isExportingAdjusted,
                             onExportJPEG: { destination in
                                 exportAdjustedJPEG(to: destination)
+                            },
+                            onExportWithOptions: {
+                                showExportOptionsSheet = true
                             }
                         )
                     }
@@ -1047,9 +1063,14 @@ struct PhotoReviewView: View {
                             PhotoAdjustmentsPanel(
                                 adjustments: $adjustments,
                                 imageAspectRatio: imageAspectRatio,
+                                previewBaseImage: baseImage,
+                                cacheKey: item.id,
                                 isExporting: isExportingAdjusted,
                                 onExportJPEG: { destination in
                                     exportAdjustedJPEG(to: destination)
+                                },
+                                onExportWithOptions: {
+                                    showExportOptionsSheet = true
                                 }
                             )
                         case .details:
@@ -1796,42 +1817,68 @@ struct PhotoReviewView: View {
 
     @MainActor
     private func exportAdjustedJPEG(to destination: PhotoAdjustmentsPanel.AdjustedJPEGDestination) {
+        let target: PhotoExportTarget
+        switch destination {
+        case .filesExports: target = .filesExports
+        case .photoLibrary: target = .photoLibrary
+        case .share: target = .share
+        }
+        exportProcessedPhoto(
+            options: PhotoExportOptions(format: .jpeg, quality: 0.92, resize: .original, preserveMetadata: true),
+            target: target
+        )
+    }
+
+    @MainActor
+    private func exportProcessedPhoto(options: PhotoExportOptions, target: PhotoExportTarget) {
         guard !isExportingAdjusted else { return }
         isExportingAdjusted = true
         let snapshot = adjustments
+        let lutName = snapshot.lutID.flatMap { lutLibrary.preset(id: $0)?.name }
+        let preparedCube = snapshot.lutID.flatMap { lutLibrary.preparedCube(for: $0) }
         Task {
             defer {
                 isExportingAdjusted = false
                 cleanupTemporaryURLIfNeeded()
             }
+            let tempRenderURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("PhotoForge-Export-\(UUID().uuidString)")
+                .appendingPathExtension(options.format.fileExtension)
+            defer {
+                try? FileManager.default.removeItem(at: tempRenderURL)
+            }
             do {
-                let baseName = URL(fileURLWithPath: item.name).deletingPathExtension().lastPathComponent
-                let outFilename = "\(baseName)_edited.jpg"
-                let destinationURL: URL
-                let removeAfterSave: Bool
-                switch destination {
-                case .filesExports:
-                    LocalStore.prepare()
-                    destinationURL = LocalStore.unique(LocalStore.exports.appendingPathComponent(outFilename))
-                    removeAfterSave = false
-                case .share, .photoLibrary:
-                    destinationURL = FileManager.default.temporaryDirectory
-                        .appendingPathComponent("\(baseName)-\(UUID().uuidString.prefix(6)).jpg")
-                    removeAfterSave = true
-                }
+                let outFilename = PhotoAdjustmentRenderer.suggestedExportFilename(
+                    sourceName: item.name,
+                    adjustments: snapshot,
+                    lutName: lutName,
+                    format: options.format
+                )
 
                 switch location {
                 case .local:
                     let sourceURL = try LocalStore.localURL(path: item.path, in: .local)
                     try await Task.detached(priority: .userInitiated) {
-                        try PhotoAdjustmentRenderer.exportAdjustedJPEG(from: sourceURL, adjustments: snapshot, to: destinationURL)
+                        try PhotoAdjustmentRenderer.exportAdjustedImage(
+                            from: sourceURL,
+                            adjustments: snapshot,
+                            options: options,
+                            lutCube: preparedCube,
+                            to: tempRenderURL
+                        )
                     }.value
                 case .external(let drive):
                     _ = try ExternalDriveStore.shared.beginAccess(drive)
                     defer { ExternalDriveStore.shared.endAccess(drive) }
                     let sourceURL = try LocalStore.localURL(path: item.path, in: .external(drive))
                     try await Task.detached(priority: .userInitiated) {
-                        try PhotoAdjustmentRenderer.exportAdjustedJPEG(from: sourceURL, adjustments: snapshot, to: destinationURL)
+                        try PhotoAdjustmentRenderer.exportAdjustedImage(
+                            from: sourceURL,
+                            adjustments: snapshot,
+                            options: options,
+                            lutCube: preparedCube,
+                            to: tempRenderURL
+                        )
                     }.value
                 case .server:
                     guard let temporaryURL, FileManager.default.fileExists(atPath: temporaryURL.path) else {
@@ -1839,46 +1886,29 @@ struct PhotoReviewView: View {
                     }
                     let tempSource = temporaryURL
                     try await Task.detached(priority: .userInitiated) {
-                        try PhotoAdjustmentRenderer.exportAdjustedJPEG(from: tempSource, adjustments: snapshot, to: destinationURL)
+                        try PhotoAdjustmentRenderer.exportAdjustedImage(
+                            from: tempSource,
+                            adjustments: snapshot,
+                            options: options,
+                            lutCube: preparedCube,
+                            to: tempRenderURL
+                        )
                     }.value
                 }
 
-                switch destination {
-                case .filesExports:
-                    saveMessage = "Saved \(destinationURL.lastPathComponent) to Files → Exports."
-                case .share:
-                    exportedShareURL = destinationURL
-                case .photoLibrary:
-                    try await Self.saveToPhotoLibrary(url: destinationURL)
-                    if removeAfterSave {
-                        try? FileManager.default.removeItem(at: destinationURL)
-                    }
-                    saveMessage = "Saved adjusted JPEG to Photos."
+                let delivered = try await PhotoExportDelivery.deliverFile(
+                    at: tempRenderURL,
+                    preferredFilename: outFilename,
+                    to: target
+                )
+                if case .share = target {
+                    exportedShareURL = delivered.deliveredURL
+                } else {
+                    saveMessage = delivered.summary
                 }
                 errorText = nil
             } catch {
-                errorText = "Could not export JPEG: \(error.localizedDescription)"
-            }
-        }
-    }
-
-    private static func saveToPhotoLibrary(url: URL) async throws {
-        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-        guard status == .authorized || status == .limited else {
-            throw RemoteError.protocolError("Photo Library add permission is required to save JPEGs to Photos.")
-        }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            PHPhotoLibrary.shared().performChanges({
-                let request = PHAssetCreationRequest.forAsset()
-                request.addResource(with: .photo, fileURL: url, options: nil)
-            }) { success, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else if !success {
-                    continuation.resume(throwing: RemoteError.protocolError("Could not save photo to library."))
-                } else {
-                    continuation.resume()
-                }
+                errorText = "Could not export \(options.format.title): \(error.localizedDescription)"
             }
         }
     }

@@ -45,11 +45,14 @@ struct BrowserView: View {
     @State private var showCompare = false
     @State private var showBurstAssist = false
     @State private var showCleanupSheet = false
+    @State private var showBatchCubeSheet = false
     @State private var confirmDelete = false
     @State private var searchText = ""
     @State private var reviewFilter = PhotoReviewFilter.all
     @State private var denoiseQueueMessage: String?
+    @State private var cubeImportMessage: String?
     @State private var isAddingToDenoise = false
+    @State private var isImportingCube = false
 
     init(location: StorageLocation, path: String) {
         _model = StateObject(wrappedValue: BrowserModel(location: location, path: path))
@@ -88,6 +91,14 @@ struct BrowserView: View {
         selectedItems.filter {
             !$0.isDirectory && ImportedFileStore.denoisableExtensions.contains($0.extensionLabel)
         }
+    }
+
+    private var selectedPhotoItems: [RemoteItem] {
+        selectedItems.filter(Self.isPhoto)
+    }
+
+    private var selectedCubeItems: [RemoteItem] {
+        selectedItems.filter(Self.isCubeLUT)
     }
 
     private var displayedItems: [RemoteItem] {
@@ -257,6 +268,13 @@ struct BrowserView: View {
             } message: {
                 Text(denoiseQueueMessage ?? "")
             }
+            .alert("LUT Library (.cube)",
+                   isPresented: Binding(get: { cubeImportMessage != nil },
+                                        set: { if !$0 { cubeImportMessage = nil } })) {
+                Button("OK", role: .cancel) { cubeImportMessage = nil }
+            } message: {
+                Text(cubeImportMessage ?? "")
+            }
             .sheet(isPresented: $showImporter) {
                 DocumentPicker(multiple: true, onPick: { urls in
                     showImporter = false
@@ -287,6 +305,14 @@ struct BrowserView: View {
                         location: model.location,
                         poolItems: pairPoolItems
                     )
+                }
+            }
+            .sheet(isPresented: $showBatchCubeSheet) {
+                let batchItems = selectedPhotoItems.map {
+                    CubeBatchSourceItem(remoteItem: $0, location: model.location, poolItems: pairPoolItems)
+                }
+                NavigationStack {
+                    BatchCubeProcessorSheet(initialItems: batchItems)
                 }
             }
             .sheet(isPresented: $showBurstAssist) {
@@ -391,6 +417,26 @@ struct BrowserView: View {
                     Task { await model.delete(targets) }
                 } label: { Label("Delete", systemImage: "trash") }
             }
+        } else if Self.isCubeLUT(item) {
+            Button {
+                importCubeLUTs([item])
+            } label: {
+                ItemRow(item: item, pairBadge: "LUT")
+            }
+            .buttonStyle(.plain)
+            .tag(item.id)
+            .contextMenu {
+                Button {
+                    importCubeLUTs([item])
+                } label: { Label("Import to LUT Library", systemImage: "camera.filters") }
+                Button {
+                    beginRename(item)
+                } label: { Label("Rename", systemImage: "pencil") }
+                Button(role: .destructive) {
+                    let targets = expandedItems([item])
+                    Task { await model.delete(targets) }
+                } label: { Label("Delete", systemImage: "trash") }
+            }
         } else {
             ItemRow(item: item, pairBadge: pairBadge)
                 .tag(item.id)
@@ -459,7 +505,26 @@ struct BrowserView: View {
                     editing.toggle()
                     if !editing { selection.removeAll() }
                 } label: { Label(editing ? "Done" : "Select", systemImage: "checkmark.circle") }
-                if editing && !selectedItems.filter(Self.isPhoto).isEmpty {
+                if editing && !selectedCubeItems.isEmpty {
+                    Button {
+                        importCubeLUTs(selectedCubeItems)
+                    } label: {
+                        Label(
+                            isImportingCube
+                                ? "Importing .cube…"
+                                : "Import \(selectedCubeItems.count) .cube Preset\(selectedCubeItems.count == 1 ? "" : "s")",
+                            systemImage: "camera.filters"
+                        )
+                    }
+                    .disabled(isImportingCube)
+                }
+                if editing && !selectedPhotoItems.isEmpty {
+                    Button {
+                        showBatchCubeSheet = true
+                    } label: {
+                        Label("Apply .cube to \(selectedPhotoItems.count) Photo\(selectedPhotoItems.count == 1 ? "" : "s")…",
+                              systemImage: "camera.filters")
+                    }
                     Button {
                         batchRenamePrefix = ""
                         showBatchRename = true
@@ -491,13 +556,22 @@ struct BrowserView: View {
     }
 
     private var actionBar: some View {
-        let selectedPhotoCount = selectedItems.filter(Self.isPhoto).count
-        return HStack(spacing: 10) {
+        let selectedPhotoCount = selectedPhotoItems.count
+        return HStack(spacing: 8) {
+            if selectedPhotoCount >= 1 {
+                Button {
+                    showBatchCubeSheet = true
+                } label: {
+                    Label(".cube", systemImage: "camera.filters")
+                }
+                .buttonStyle(SecondaryButtonStyle())
+            }
+
             if selectedPhotoCount >= 2 {
                 Button {
                     showCompare = true
                 } label: {
-                    Label("Compare (\(selectedPhotoCount))", systemImage: selectedPhotoCount >= 4 ? "square.grid.2x2" : "rectangle.split.2x1")
+                    Label("\(selectedPhotoCount)", systemImage: selectedPhotoCount >= 4 ? "square.grid.2x2" : "rectangle.split.2x1")
                 }
                 .buttonStyle(SecondaryButtonStyle())
             }
@@ -528,7 +602,7 @@ struct BrowserView: View {
                     .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.surfaceRaised))
             }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(.ultraThinMaterial)
     }
@@ -691,9 +765,93 @@ struct BrowserView: View {
         }
     }
 
+    @MainActor
+    private func importCubeLUTs(_ targets: [RemoteItem]) {
+        guard !isImportingCube else { return }
+        let cubes = targets.filter(Self.isCubeLUT)
+        guard !cubes.isEmpty else { return }
+
+        isImportingCube = true
+        Task {
+            defer {
+                isImportingCube = false
+                model.statusText = nil
+            }
+            var importedNames: [String] = []
+            var failures: [String] = []
+
+            do {
+                switch model.location {
+                case .local:
+                    for item in cubes {
+                        do {
+                            let sourceURL = try LocalStore.localURL(path: item.path, in: .local)
+                            let preset = try CubeLUTLibrary.shared.importCube(from: sourceURL)
+                            importedNames.append(preset.name)
+                        } catch {
+                            failures.append("\(item.name): \(error.localizedDescription)")
+                        }
+                    }
+
+                case .external(let drive):
+                    _ = try ExternalDriveStore.shared.beginAccess(drive)
+                    defer { ExternalDriveStore.shared.endAccess(drive) }
+                    for item in cubes {
+                        do {
+                            let sourceURL = try LocalStore.localURL(path: item.path, in: .external(drive))
+                            let preset = try CubeLUTLibrary.shared.importCube(from: sourceURL)
+                            importedNames.append(preset.name)
+                        } catch {
+                            failures.append("\(item.name): \(error.localizedDescription)")
+                        }
+                    }
+
+                case .server(let profile):
+                    let provider = ServerStore.shared.provider(for: profile)
+                    try await provider.connect()
+                    for (index, item) in cubes.enumerated() {
+                        model.statusText = "Downloading LUT \(index + 1) of \(cubes.count): \(item.name)"
+                        let tempURL = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("PhotoForge-CubeDL-\(UUID().uuidString).cube")
+                        defer { try? FileManager.default.removeItem(at: tempURL) }
+                        do {
+                            try await provider.download(path: item.path, to: tempURL) { _ in }
+                            let data = try Data(contentsOf: tempURL)
+                            let preset = try CubeLUTLibrary.shared.importCube(data: data, filename: item.name)
+                            importedNames.append(preset.name)
+                        } catch {
+                            failures.append("\(item.name): \(error.localizedDescription)")
+                        }
+                    }
+                }
+
+                if !importedNames.isEmpty {
+                    selection.removeAll()
+                    editing = false
+                }
+                if failures.isEmpty {
+                    if importedNames.count == 1, let single = importedNames.first {
+                        cubeImportMessage = "Imported “\(single)” into LUT Library (.cube)."
+                    } else {
+                        cubeImportMessage = "Imported \(importedNames.count) .cube presets into LUT Library."
+                    }
+                } else {
+                    let prefix = importedNames.isEmpty ? "" : "Imported \(importedNames.count) preset\(importedNames.count == 1 ? "" : "s").\n\n"
+                    cubeImportMessage = prefix + failures.prefix(4).joined(separator: "\n")
+                }
+            } catch {
+                cubeImportMessage = "Could not import .cube preset: \(error.localizedDescription)"
+            }
+        }
+    }
+
     private static func isPhoto(_ item: RemoteItem) -> Bool {
         ["DNG", "CR2", "CR3", "NEF", "ARW", "RAF", "ORF", "RW2",
          "TIF", "TIFF", "JPG", "JPEG", "HEIC", "HEIF", "HIF", "PNG"].contains(item.extensionLabel)
+    }
+
+    private static func isCubeLUT(_ item: RemoteItem) -> Bool {
+        !item.isDirectory && item.extensionLabel == "CUBE"
     }
 }
 
@@ -742,6 +900,8 @@ struct ItemRow: View {
             return "camera.aperture"
         case "JPG", "JPEG", "HEIC", "HEIF", "HIF", "PNG":
             return "photo"
+        case "CUBE":
+            return "camera.filters"
         case "MP4", "MOV":
             return "video"
         default:

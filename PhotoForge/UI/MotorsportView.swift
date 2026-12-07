@@ -131,6 +131,8 @@ struct MotorsportView: View {
     @State private var showGridCoverage = false
     @State private var showGearStats = false
     @State private var showCleanupSheet = false
+    @State private var cubeBatchPhotos: [MotorsportPhoto] = []
+    @State private var showCubeBatchSheet = false
     @State private var denoiseQueueMessage: String?
     @State private var previewPhoto: MotorsportPhoto?
     @State private var destinationSlot: BackupDestinationSlot?
@@ -233,6 +235,12 @@ struct MotorsportView: View {
             !$0.metadata.rejected
                 && $0.metadata.rating >= 4
                 && ImportedFileStore.denoisableExtensions.contains($0.url.pathExtension.uppercased())
+        }
+    }
+
+    private var keeperAllPhotos: [MotorsportPhoto] {
+        library.photos.filter {
+            !$0.metadata.rejected && $0.metadata.rating >= 4
         }
     }
 
@@ -344,6 +352,13 @@ struct MotorsportView: View {
                         Label("Denoise Keepers (4★+ RAWs)", systemImage: "wand.and.stars")
                     }
                     .disabled(keeperRawPhotos.isEmpty)
+                    Button {
+                        cubeBatchPhotos = keeperAllPhotos
+                        showCubeBatchSheet = true
+                    } label: {
+                        Label("Process Keepers (4★+) with .cube…", systemImage: "camera.filters")
+                    }
+                    .disabled(keeperAllPhotos.isEmpty)
                     Divider()
                     Toggle(isOn: $pairingPrefs.groupRawCompanionPairs) {
                         Label("Group RAW + JPEG/HEIF", systemImage: "square.stack")
@@ -505,6 +520,25 @@ struct MotorsportView: View {
                 let deleted = try library.deletePhotos(at: plan.candidates.map(\.url))
                 selectedPhotoIDs.removeAll()
                 return "Removed \(deleted) file\(deleted == 1 ? "" : "s") (\(plan.totalBytes.byteString))."
+            }
+        }
+        .sheet(isPresented: $showCubeBatchSheet) {
+            let poolItems = library.photos.map {
+                RemoteItem(
+                    name: $0.url.lastPathComponent,
+                    path: $0.url.path,
+                    isDirectory: false,
+                    size: 0,
+                    modified: $0.captureDate
+                )
+            }
+            let batchItems = cubeBatchPhotos.map {
+                CubeBatchSourceItem(motorsportPhoto: $0, poolItems: poolItems)
+            }
+            NavigationStack {
+                BatchCubeProcessorSheet(initialItems: batchItems) {
+                    try? library.refreshPhotos()
+                }
             }
         }
         .sheet(item: $previewPhoto, onDismiss: refreshPhotosAfterReview) { photo in
@@ -1220,6 +1254,13 @@ struct MotorsportView: View {
             .buttonStyle(SecondaryButtonStyle())
 
             Menu {
+                Button {
+                    cubeBatchPhotos = selectedPhotos
+                    showCubeBatchSheet = true
+                } label: {
+                    Label("Apply .cube Preset…", systemImage: "camera.filters")
+                }
+                .disabled(selectedPhotos.isEmpty)
                 Button {
                     queueForDenoise(selectedPhotos, label: "selected")
                 } label: {

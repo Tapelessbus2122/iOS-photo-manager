@@ -19,7 +19,7 @@ permissions:
   actions: read
 
 env:
-  VERSION: "1.13.0"
+  VERSION: "1.14.0"
 
 jobs:
   check:
@@ -325,4 +325,5 @@ jobs:
             - Gear-Aware Field Calculators (Motorsport Panning & Freeze, visual 3:2 Subject Framing Simulator with 2-lens compare, Depth of Field & Hyperfocal with diffraction alerts, Stackable ND + Live Keep-Awake Bulb Timer, and IBIS / Astro NPF Rule) linked to Gear Checklists and Trackside pins
             - Deeper Culling across Files & Motorsport (2-Up / 3-Up / 4-Up survivor Compare with Cut/Winner tournament & Undo, Smart 100% Focus & Sharpness Loupe with Vision subject targeting & 1:1 Subject Jump, Files Burst Assist with Compare Top 4 & Reject Rest, Fast Triage filters Unrated / Hide Rejected / Keepers 4★+, persistent Auto-Advance toggle with Undo toast, and keyboard shortcuts)
             - Battery & Power Bank Charge Tracker (per-unit charge % + remaining mAh/Wh synced to Locker quantity, sticker labels, last-charged timestamps, Power Bank recharge estimator, 1-tap Top Up from Power Bank with conversion math, Power & Charge dashboard, App Backup Snapshot support, and Packing List Kit Intelligence warnings for <80% or >30-day stale packs)
+            - .cube LUT Preset Processing across PhotoForge (3D up to 65³ & 1D Adobe .cube engine, Full LUT Library with 6 built-in starter looks + Files/NAS/Open-In/Folder imports & favorites, live Photo Review .cube strip + intensity slider, Batch .cube Processor in Files & Motorsport, multi-format JPEG/HEIF/PNG/16-bit TIFF export with resize & EXIF, optional post-Denoise .cube graded export alongside Linear DNGs, and App Backup Snapshot embedding)
 

@@ -3,15 +3,43 @@ import SwiftUI
 struct PhotoAdjustmentsPanel: View {
     @Binding var adjustments: PhotoAdjustments
     let imageAspectRatio: Double?
+    let previewBaseImage: UIImage?
+    let cacheKey: String
     let isExporting: Bool
     let onExportJPEG: (AdjustedJPEGDestination) -> Void
+    let onExportWithOptions: (() -> Void)?
 
     @ObservedObject private var clipboard = PhotoAdjustmentClipboard.shared
+    @ObservedObject private var lutLibrary = CubeLUTLibrary.shared
+    @State private var showLUTPicker = false
+
+    init(
+        adjustments: Binding<PhotoAdjustments>,
+        imageAspectRatio: Double?,
+        previewBaseImage: UIImage? = nil,
+        cacheKey: String = "",
+        isExporting: Bool,
+        onExportJPEG: @escaping (AdjustedJPEGDestination) -> Void,
+        onExportWithOptions: (() -> Void)? = nil
+    ) {
+        _adjustments = adjustments
+        self.imageAspectRatio = imageAspectRatio
+        self.previewBaseImage = previewBaseImage
+        self.cacheKey = cacheKey
+        self.isExporting = isExporting
+        self.onExportJPEG = onExportJPEG
+        self.onExportWithOptions = onExportWithOptions
+    }
 
     enum AdjustedJPEGDestination {
         case filesExports
         case share
         case photoLibrary
+    }
+
+    private var activeLUTPreset: CubeLUTPreset? {
+        guard let lutID = adjustments.lutID else { return nil }
+        return lutLibrary.preset(id: lutID)
     }
 
     var body: some View {
@@ -48,6 +76,53 @@ struct PhotoAdjustmentsPanel: View {
                         .foregroundStyle(Theme.danger)
                     }
                 }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text(".cube Look")
+                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                            .foregroundStyle(Theme.textPrimary)
+                        if let activeLUTPreset {
+                            Pill(text: activeLUTPreset.name, tone: Theme.accent)
+                        } else if adjustments.lutID != nil {
+                            Pill(text: "Missing LUT", tone: Theme.danger)
+                        }
+                        Spacer()
+                        Button("Library…") {
+                            showLUTPicker = true
+                        }
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Theme.accent)
+                    }
+
+                    CubeLUTPreviewStrip(
+                        selectedLUTID: $adjustments.lutID,
+                        sampleImage: previewBaseImage,
+                        cacheKey: cacheKey,
+                        onOpenLibrary: { showLUTPicker = true }
+                    )
+
+                    if adjustments.lutID != nil {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("LUT Intensity")
+                                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(Theme.textPrimary)
+                                Spacer()
+                                Text("\(Int((adjustments.lutIntensity * 100).rounded()))%")
+                                    .font(.system(size: 11, design: .rounded).monospacedDigit())
+                                    .foregroundStyle(adjustments.lutIntensity < 0.999 ? Theme.accent : Theme.textSecondary)
+                                    .onTapGesture(count: 2) {
+                                        adjustments.lutIntensity = 1.0
+                                    }
+                            }
+                            Slider(value: $adjustments.lutIntensity, in: 0...1, step: 0.05)
+                                .tint(Theme.accent)
+                        }
+                    }
+                }
+
+                Divider().background(Theme.divider)
 
                 adjustmentSlider(
                     title: "Exposure",
@@ -166,13 +241,19 @@ struct PhotoAdjustmentsPanel: View {
                     } label: {
                         Label("Share Adjusted JPEG", systemImage: "square.and.arrow.up")
                     }
+                    if let onExportWithOptions {
+                        Divider()
+                        Button(action: onExportWithOptions) {
+                            Label("Export Options (HEIF / PNG / TIFF / Resize)…", systemImage: "slider.horizontal.2.square")
+                        }
+                    }
                 } label: {
                     HStack {
                         if isExporting {
                             ProgressView().controlSize(.small).tint(Theme.accent)
-                            Text("Exporting JPEG…")
+                            Text("Exporting Photo…")
                         } else {
-                            Label("Export Adjusted JPEG", systemImage: "square.and.arrow.down")
+                            Label("Export Processed Photo", systemImage: "square.and.arrow.down")
                         }
                     }
                     .font(.system(size: 13, weight: .semibold, design: .rounded))
@@ -182,6 +263,13 @@ struct PhotoAdjustmentsPanel: View {
                     .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.surfaceRaised))
                 }
                 .disabled(isExporting)
+            }
+        }
+        .sheet(isPresented: $showLUTPicker) {
+            NavigationStack {
+                CubeLUTLibraryView(sampleImage: previewBaseImage) { preset in
+                    adjustments.lutID = preset.id
+                }
             }
         }
     }

@@ -5,6 +5,7 @@ struct FilesView: View {
     @EnvironmentObject private var servers: ServerStore
     @EnvironmentObject private var drives: ExternalDriveStore
     @EnvironmentObject private var appearance: AppearanceSettings
+    @ObservedObject private var lutLibrary = CubeLUTLibrary.shared
     @State private var showDiagnosticsShare = false
     @State private var diagnosticsExportURL: URL?
     @State private var errorAlertTitle = "Something went wrong"
@@ -28,6 +29,14 @@ struct FilesView: View {
                                 subtitle: "Denoised DNG files",
                                 symbol: "square.and.arrow.down",
                                 tint: Theme.success)
+                }
+                NavigationLink {
+                    CubeLUTLibraryView()
+                } label: {
+                    LocationRow(title: "LUT Library (.cube)",
+                                subtitle: "\(lutLibrary.builtInPresets.count) built-in · \(lutLibrary.importedPresets.count) imported",
+                                symbol: "camera.filters",
+                                tint: Theme.accent)
                 }
             } header: {
                 SectionLabel(text: "This device")

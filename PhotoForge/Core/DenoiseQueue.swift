@@ -56,6 +56,8 @@ struct DenoiseJob: Identifiable {
     var outputURL: URL?
     var xmpData: Data?
     var exportedDestinationSummary: String?
+    var gradedOutputURL: URL?
+    var gradedDestinationSummary: String?
     var outputIsTemporary: Bool
     var message: String
     var startedAt: Date?
@@ -71,6 +73,8 @@ struct DenoiseJob: Identifiable {
          outputURL: URL? = nil,
          xmpData: Data? = nil,
          exportedDestinationSummary: String? = nil,
+         gradedOutputURL: URL? = nil,
+         gradedDestinationSummary: String? = nil,
          outputIsTemporary: Bool = false,
          message: String = "",
          startedAt: Date? = nil,
@@ -85,6 +89,8 @@ struct DenoiseJob: Identifiable {
         self.outputURL = outputURL
         self.xmpData = xmpData
         self.exportedDestinationSummary = exportedDestinationSummary
+        self.gradedOutputURL = gradedOutputURL
+        self.gradedDestinationSummary = gradedDestinationSummary
         self.outputIsTemporary = outputIsTemporary
         self.message = message
         self.startedAt = startedAt
@@ -105,10 +111,72 @@ private struct PersistedDenoiseJob: Codable {
     let outputPath: String?
     let xmpData: Data?
     let exportedDestinationSummary: String?
+    let gradedOutputPath: String?
+    let gradedDestinationSummary: String?
     let outputIsTemporary: Bool
     let message: String
     let startedAt: Date?
     let finishedAt: Date?
+
+    enum CodingKeys: String, CodingKey {
+        case id, urlPath, model, settings, usesCustomTuning, status
+        case outputPath, xmpData, exportedDestinationSummary
+        case gradedOutputPath, gradedDestinationSummary
+        case outputIsTemporary, message, startedAt, finishedAt
+    }
+
+    init(
+        id: UUID,
+        urlPath: String,
+        model: DenoiseModel,
+        settings: DenoiseSettings,
+        usesCustomTuning: Bool,
+        status: JobStatus,
+        outputPath: String?,
+        xmpData: Data?,
+        exportedDestinationSummary: String?,
+        gradedOutputPath: String?,
+        gradedDestinationSummary: String?,
+        outputIsTemporary: Bool,
+        message: String,
+        startedAt: Date?,
+        finishedAt: Date?
+    ) {
+        self.id = id
+        self.urlPath = urlPath
+        self.model = model
+        self.settings = settings
+        self.usesCustomTuning = usesCustomTuning
+        self.status = status
+        self.outputPath = outputPath
+        self.xmpData = xmpData
+        self.exportedDestinationSummary = exportedDestinationSummary
+        self.gradedOutputPath = gradedOutputPath
+        self.gradedDestinationSummary = gradedDestinationSummary
+        self.outputIsTemporary = outputIsTemporary
+        self.message = message
+        self.startedAt = startedAt
+        self.finishedAt = finishedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        urlPath = try container.decode(String.self, forKey: .urlPath)
+        model = try container.decode(DenoiseModel.self, forKey: .model)
+        settings = try container.decode(DenoiseSettings.self, forKey: .settings)
+        usesCustomTuning = try container.decodeIfPresent(Bool.self, forKey: .usesCustomTuning) ?? false
+        status = try container.decode(JobStatus.self, forKey: .status)
+        outputPath = try container.decodeIfPresent(String.self, forKey: .outputPath)
+        xmpData = try container.decodeIfPresent(Data.self, forKey: .xmpData)
+        exportedDestinationSummary = try container.decodeIfPresent(String.self, forKey: .exportedDestinationSummary)
+        gradedOutputPath = try container.decodeIfPresent(String.self, forKey: .gradedOutputPath)
+        gradedDestinationSummary = try container.decodeIfPresent(String.self, forKey: .gradedDestinationSummary)
+        outputIsTemporary = try container.decodeIfPresent(Bool.self, forKey: .outputIsTemporary) ?? false
+        message = try container.decodeIfPresent(String.self, forKey: .message) ?? ""
+        startedAt = try container.decodeIfPresent(Date.self, forKey: .startedAt)
+        finishedAt = try container.decodeIfPresent(Date.self, forKey: .finishedAt)
+    }
 }
 
 /// Shared Core ML model instances. Loading a model takes long enough that it
@@ -237,21 +305,37 @@ final class CancelFlag: @unchecked Sendable {
 final class DenoiseQueue: ObservableObject {
     static let shared = DenoiseQueue()
 
+    private static let postLUTDefaultsKey = "PhotoForge.denoisePostLUTSettings"
+
     @Published private(set) var jobs: [DenoiseJob] = []
     @Published private(set) var isRunning = false
     @Published var selectedModel: DenoiseModel = .treeNetLight
     @Published var settings = DenoiseSettings()
     @Published var computeOnNeuralEngine = true
     @Published var exportDestination: DenoiseExportDestination = .defaultLocal
+    @Published var postLUTSettings: DenoisePostLUTSettings {
+        didSet {
+            persistPostLUTSettings()
+        }
+    }
     @Published var lastError: String?
     @Published private(set) var lastOutput: URL?
 
     let exportsDirectory: URL
     private let persistenceURL: URL
+    private let defaults: UserDefaults
     private var worker: Task<Void, Never>?
     private var cancelFlag: CancelFlag?
 
-    init(persistenceURL: URL? = nil) {
+    init(persistenceURL: URL? = nil, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        if let data = defaults.data(forKey: Self.postLUTDefaultsKey),
+           let decoded = try? JSONDecoder().decode(DenoisePostLUTSettings.self, from: data) {
+            self.postLUTSettings = decoded
+        } else {
+            self.postLUTSettings = DenoisePostLUTSettings()
+        }
+
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         exportsDirectory = documents.appendingPathComponent("Exports", isDirectory: true)
         try? FileManager.default.createDirectory(at: exportsDirectory, withIntermediateDirectories: true)
@@ -265,6 +349,11 @@ final class DenoiseQueue: ObservableObject {
                 .appendingPathComponent("denoise-queue.json")
         }
         self.jobs = Self.loadPersistedJobs(from: self.persistenceURL)
+    }
+
+    private func persistPostLUTSettings() {
+        guard let data = try? JSONEncoder().encode(postLUTSettings) else { return }
+        defaults.set(data, forKey: Self.postLUTDefaultsKey)
     }
 
     var pendingCount: Int { jobs.filter { $0.status == .queued || $0.status == .running }.count }
@@ -440,11 +529,63 @@ final class DenoiseQueue: ObservableObject {
                 summary = "Uploaded to \(profile.displayName) · \(deliveredName)"
             }
 
+            var gradedOutputURL: URL?
+            var gradedSummary: String?
+            let postLUT = postLUTSettings
+            if postLUT.isEnabled,
+               let lutID = postLUT.lutID,
+               let preparedCube = CubeLUTRuntimeResolver.shared.preparedCube(for: lutID) {
+                let lutName = CubeLUTRuntimeResolver.shared.presetName(for: lutID)
+                let gradedAdjustments = PhotoAdjustments(lutID: lutID, lutIntensity: postLUT.intensity)
+                let gradedFilename = PhotoAdjustmentRenderer.suggestedExportFilename(
+                    sourceName: "\(job.title)_denoised.dng",
+                    adjustments: gradedAdjustments,
+                    lutName: lutName,
+                    format: postLUT.exportOptions.format
+                )
+                let tempGradedURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("PhotoForge-PostDenoiseLUT-\(UUID().uuidString)")
+                    .appendingPathExtension(postLUT.exportOptions.format.fileExtension)
+                defer { try? FileManager.default.removeItem(at: tempGradedURL) }
+
+                do {
+                    try await Task.detached(priority: .userInitiated) {
+                        try PhotoAdjustmentRenderer.exportAdjustedImage(
+                            from: output,
+                            adjustments: gradedAdjustments,
+                            options: postLUT.exportOptions,
+                            lutCube: preparedCube,
+                            to: tempGradedURL
+                        )
+                    }.value
+
+                    let exportTarget: PhotoExportTarget = targetDestination.isDefaultLocal
+                        ? .filesExports
+                        : .folder(location: targetDestination.location, path: targetDestination.path)
+                    let delivered = try await PhotoExportDelivery.deliverFile(
+                        at: tempGradedURL,
+                        preferredFilename: gradedFilename,
+                        to: exportTarget
+                    )
+                    gradedOutputURL = targetDestination.location == .local ? delivered.deliveredURL : nil
+                    var summaryParts = [delivered.summary]
+                    if postLUT.alsoSaveToPhotos {
+                        try await PhotoExportDelivery.saveToPhotoLibrary(url: tempGradedURL)
+                        summaryParts.append("Photos")
+                    }
+                    gradedSummary = ".cube copy: " + summaryParts.joined(separator: " + ")
+                } catch {
+                    gradedSummary = "DNG saved, but .cube copy failed: \(error.localizedDescription)"
+                }
+            }
+
             if let index = jobs.firstIndex(where: { $0.id == id }) {
                 jobs[index].status = .finished
                 jobs[index].progress = 1
                 jobs[index].outputURL = output
                 jobs[index].exportedDestinationSummary = summary
+                jobs[index].gradedOutputURL = gradedOutputURL
+                jobs[index].gradedDestinationSummary = gradedSummary
                 jobs[index].outputIsTemporary = isTemporary
                 jobs[index].finishedAt = Date()
                 lastOutput = output
@@ -712,6 +853,8 @@ final class DenoiseQueue: ObservableObject {
                 outputPath: job.outputURL?.path,
                 xmpData: job.xmpData,
                 exportedDestinationSummary: job.exportedDestinationSummary,
+                gradedOutputPath: job.gradedOutputURL?.path,
+                gradedDestinationSummary: job.gradedDestinationSummary,
                 outputIsTemporary: job.outputIsTemporary,
                 message: job.message,
                 startedAt: job.startedAt,
@@ -748,6 +891,12 @@ final class DenoiseQueue: ObservableObject {
             } else {
                 restoredOutput = nil
             }
+            let restoredGradedOutput: URL?
+            if let gradedPath = entry.gradedOutputPath, fileManager.fileExists(atPath: gradedPath) {
+                restoredGradedOutput = URL(fileURLWithPath: gradedPath)
+            } else {
+                restoredGradedOutput = nil
+            }
             return DenoiseJob(
                 id: entry.id,
                 url: URL(fileURLWithPath: entry.urlPath),
@@ -759,6 +908,8 @@ final class DenoiseQueue: ObservableObject {
                 outputURL: restoredOutput,
                 xmpData: entry.xmpData,
                 exportedDestinationSummary: entry.exportedDestinationSummary,
+                gradedOutputURL: restoredGradedOutput,
+                gradedDestinationSummary: entry.gradedDestinationSummary,
                 outputIsTemporary: entry.outputIsTemporary,
                 message: entry.message,
                 startedAt: entry.startedAt,

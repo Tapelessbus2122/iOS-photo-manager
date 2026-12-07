@@ -78,6 +78,72 @@ struct PhotoAdjustments: Codable, Equatable, Hashable, Sendable {
     var straightenDegrees: Double = 0
     var cropAspect: CropAspectPreset = .original
     var cropRect: NormalizedCropRect? = nil
+    var lutID: String? = nil
+    var lutIntensity: Double = 1.0
+
+    enum CodingKeys: String, CodingKey {
+        case exposureEV
+        case temperatureShift
+        case tintShift
+        case highlights
+        case shadows
+        case contrast
+        case saturation
+        case straightenDegrees
+        case cropAspect
+        case cropRect
+        case lutID
+        case lutIntensity
+    }
+
+    init(
+        exposureEV: Double = 0,
+        temperatureShift: Double = 0,
+        tintShift: Double = 0,
+        highlights: Double = 0,
+        shadows: Double = 0,
+        contrast: Double = 0,
+        saturation: Double = 0,
+        straightenDegrees: Double = 0,
+        cropAspect: CropAspectPreset = .original,
+        cropRect: NormalizedCropRect? = nil,
+        lutID: String? = nil,
+        lutIntensity: Double = 1.0
+    ) {
+        self.exposureEV = exposureEV
+        self.temperatureShift = temperatureShift
+        self.tintShift = tintShift
+        self.highlights = highlights
+        self.shadows = shadows
+        self.contrast = contrast
+        self.saturation = saturation
+        self.straightenDegrees = straightenDegrees
+        self.cropAspect = cropAspect
+        self.cropRect = cropRect
+        self.lutID = lutID
+        self.lutIntensity = min(max(lutIntensity, 0), 1)
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        exposureEV = try container.decodeIfPresent(Double.self, forKey: .exposureEV) ?? 0
+        temperatureShift = try container.decodeIfPresent(Double.self, forKey: .temperatureShift) ?? 0
+        tintShift = try container.decodeIfPresent(Double.self, forKey: .tintShift) ?? 0
+        highlights = try container.decodeIfPresent(Double.self, forKey: .highlights) ?? 0
+        shadows = try container.decodeIfPresent(Double.self, forKey: .shadows) ?? 0
+        contrast = try container.decodeIfPresent(Double.self, forKey: .contrast) ?? 0
+        saturation = try container.decodeIfPresent(Double.self, forKey: .saturation) ?? 0
+        straightenDegrees = try container.decodeIfPresent(Double.self, forKey: .straightenDegrees) ?? 0
+        cropAspect = try container.decodeIfPresent(CropAspectPreset.self, forKey: .cropAspect) ?? .original
+        cropRect = try container.decodeIfPresent(NormalizedCropRect.self, forKey: .cropRect)
+        lutID = try container.decodeIfPresent(String.self, forKey: .lutID)
+        lutIntensity = min(max(try container.decodeIfPresent(Double.self, forKey: .lutIntensity) ?? 1.0, 0), 1)
+    }
+
+    var hasActiveLUT: Bool {
+        guard let lutID, !lutID.isEmpty else { return false }
+        return lutIntensity >= 0.001
+    }
 
     var isIdentity: Bool {
         abs(exposureEV) < 0.001
@@ -90,11 +156,11 @@ struct PhotoAdjustments: Codable, Equatable, Hashable, Sendable {
             && abs(straightenDegrees) < 0.05
             && cropAspect == .original
             && cropRect == nil
+            && !hasActiveLUT
     }
 
     func xmpCameraRawAttributes() -> String {
-        guard !isIdentity else { return "" }
-        var attrs: [String] = ["crs:HasSettings=\"True\""]
+        var attrs: [String] = []
         if abs(exposureEV) >= 0.001 {
             attrs.append(String(format: "crs:Exposure2012=\"%+.2f\"", exposureEV))
         }
@@ -126,6 +192,8 @@ struct PhotoAdjustments: Codable, Equatable, Hashable, Sendable {
             attrs.append(String(format: "crs:CropRight=\"%.4f\"", crop.x + crop.width))
             attrs.append(String(format: "crs:CropBottom=\"%.4f\"", crop.y + crop.height))
         }
+        guard !attrs.isEmpty else { return "" }
+        attrs.insert("crs:HasSettings=\"True\"", at: 0)
         return attrs.joined(separator: " ")
     }
 }
@@ -150,7 +218,9 @@ enum PhotoAdjustmentRenderer {
         .outputColorSpace: srgbColorSpace
     ])
 
-    static func apply(_ adjustments: PhotoAdjustments, to input: CIImage) -> CIImage {
+    static func apply(_ adjustments: PhotoAdjustments,
+                      to input: CIImage,
+                      lutCube: PreparedColorCube? = nil) -> CIImage {
         guard !adjustments.isIdentity else { return input }
 
         let initialOrigin = input.extent.origin
@@ -213,6 +283,16 @@ enum PhotoAdjustmentRenderer {
             }
         }
 
+        if adjustments.hasActiveLUT,
+           let cube = lutCube ?? adjustments.lutID.flatMap({ CubeLUTRuntimeResolver.shared.preparedCube(for: $0) }) {
+            image = CubeLUTBuilder.applyCube(
+                cube,
+                intensity: adjustments.lutIntensity,
+                to: image,
+                colorSpace: srgbColorSpace
+            )
+        }
+
         if abs(adjustments.straightenDegrees) >= 0.05 {
             let extent = image.extent
             let width = extent.width
@@ -260,10 +340,12 @@ enum PhotoAdjustmentRenderer {
         return image
     }
 
-    static func renderPreview(_ adjustments: PhotoAdjustments, baseImage: UIImage) -> UIImage? {
+    static func renderPreview(_ adjustments: PhotoAdjustments,
+                              baseImage: UIImage,
+                              lutCube: PreparedColorCube? = nil) -> UIImage? {
         guard !adjustments.isIdentity else { return baseImage }
         guard let ciInput = orientedCIImage(from: baseImage) else { return baseImage }
-        let processed = apply(adjustments, to: ciInput)
+        let processed = apply(adjustments, to: ciInput, lutCube: lutCube)
         let extent = processed.extent
         guard extent.width > 0, extent.height > 0,
               let cgImage = context.createCGImage(processed, from: extent, format: .RGBA8, colorSpace: srgbColorSpace) else {
@@ -272,11 +354,85 @@ enum PhotoAdjustmentRenderer {
         return UIImage(cgImage: cgImage, scale: baseImage.scale, orientation: .up)
     }
 
+    static func renderThumbnailStripPreview(baseImage: UIImage,
+                                            cube: PreparedColorCube,
+                                            intensity: Double = 1.0,
+                                            maxDimension: CGFloat = 140) -> UIImage? {
+        guard let ciInput = orientedCIImage(from: baseImage) else { return nil }
+        let extent = ciInput.extent
+        let maxSide = max(extent.width, extent.height)
+        var working = ciInput.transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
+        if maxSide > maxDimension && maxSide > 0 {
+            let scaler = CIFilter.lanczosScaleTransform()
+            scaler.inputImage = working
+            scaler.scale = Float(maxDimension / maxSide)
+            scaler.aspectRatio = 1.0
+            if let scaled = scaler.outputImage {
+                working = scaled
+            }
+        }
+        let graded = CubeLUTBuilder.applyCube(cube, intensity: intensity, to: working, colorSpace: srgbColorSpace)
+        let outExtent = graded.extent
+        guard outExtent.width > 0, outExtent.height > 0,
+              let cgImage = context.createCGImage(graded, from: outExtent, format: .RGBA8, colorSpace: srgbColorSpace) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage, scale: 1, orientation: .up)
+    }
+
+    static func suggestedExportFilename(sourceName: String,
+                                        adjustments: PhotoAdjustments,
+                                        lutName: String? = nil,
+                                        format: PhotoExportFormat) -> String {
+        let baseName = URL(fileURLWithPath: sourceName).deletingPathExtension().lastPathComponent
+        let cleanBase = baseName.isEmpty ? "PhotoForge" : baseName
+        let resolvedLUTName = lutName ?? adjustments.lutID.flatMap { CubeLUTRuntimeResolver.shared.presetName(for: $0) }
+        let suffix: String
+        if adjustments.hasActiveLUT, let resolvedLUTName, !resolvedLUTName.isEmpty {
+            let slug = CubeLUTPreset(
+                id: "",
+                name: resolvedLUTName,
+                packName: "",
+                isBuiltIn: false,
+                isFavorite: false,
+                kind: .lut3D,
+                sourceSize: 17,
+                hasCustomDomain: false
+            ).filenameSlug
+            suffix = "_\(slug)"
+        } else if !adjustments.isIdentity {
+            suffix = "_edited"
+        } else {
+            suffix = "_export"
+        }
+        return "\(cleanBase)\(suffix).\(format.fileExtension)"
+    }
+
     static func exportAdjustedJPEG(from sourceURL: URL,
                                    adjustments: PhotoAdjustments,
                                    maxLongEdge: Int? = nil,
                                    quality: CGFloat = 0.92,
                                    to destinationURL: URL) throws {
+        try exportAdjustedImage(
+            from: sourceURL,
+            adjustments: adjustments,
+            options: PhotoExportOptions(
+                format: .jpeg,
+                quality: Double(quality),
+                resize: .original,
+                preserveMetadata: true
+            ),
+            overrideMaxLongEdge: maxLongEdge,
+            to: destinationURL
+        )
+    }
+
+    static func exportAdjustedImage(from sourceURL: URL,
+                                    adjustments: PhotoAdjustments,
+                                    options: PhotoExportOptions = PhotoExportOptions(),
+                                    lutCube: PreparedColorCube? = nil,
+                                    overrideMaxLongEdge: Int? = nil,
+                                    to destinationURL: URL) throws {
         let imageSource = CGImageSourceCreateWithURL(sourceURL as CFURL, nil)
         let sourceProps = imageSource.flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any] } ?? [:]
         let exifOrientationRaw = (sourceProps[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value ?? 1
@@ -295,13 +451,19 @@ enum PhotoAdjustmentRenderer {
         if ciImage == nil {
             ciImage = CIImage(contentsOf: sourceURL, options: [.applyOrientationProperty: true])
         }
+        if ciImage == nil, let imageSource,
+           let cgFallback = CGImageSourceCreateImageAtIndex(imageSource, 0, nil) {
+            let rawCI = CIImage(cgImage: cgFallback)
+            ciImage = cgOrientation == .up ? rawCI : rawCI.oriented(cgOrientation)
+        }
         guard var output = ciImage else {
             throw CocoaError(.fileReadCorruptFile)
         }
 
-        output = apply(adjustments, to: output)
+        output = apply(adjustments, to: output, lutCube: lutCube)
 
-        if let maxLongEdge, maxLongEdge > 0 {
+        let effectiveMaxEdge = overrideMaxLongEdge ?? options.resize.maxLongEdge
+        if let maxLongEdge = effectiveMaxEdge, maxLongEdge > 0 {
             let maxSide = max(output.extent.width, output.extent.height)
             if maxSide > CGFloat(maxLongEdge) {
                 let scaleFilter = CIFilter.lanczosScaleTransform()
@@ -315,16 +477,19 @@ enum PhotoAdjustmentRenderer {
         }
 
         let extent = output.extent
+        let renderFormat: CIFormat = options.format == .tiff16 ? .RGBA16 : .RGBA8
         guard extent.width > 0, extent.height > 0,
-              let renderedCG = context.createCGImage(output, from: extent, format: .RGBA8, colorSpace: srgbColorSpace) else {
+              let renderedCG = context.createCGImage(output, from: extent, format: renderFormat, colorSpace: srgbColorSpace) else {
             throw CocoaError(.fileWriteUnknown)
         }
 
-        var metadata = sourceProps
+        var metadata: [CFString: Any] = options.preserveMetadata ? sourceProps : [:]
         metadata[kCGImagePropertyOrientation] = 1
         metadata[kCGImagePropertyPixelWidth] = renderedCG.width
         metadata[kCGImagePropertyPixelHeight] = renderedCG.height
-        metadata[kCGImageDestinationLossyCompressionQuality] = min(max(quality, 0.1), 1.0)
+        if options.format.supportsQuality {
+            metadata[kCGImageDestinationLossyCompressionQuality] = min(max(options.quality, 0.1), 1.0)
+        }
         if var tiff = metadata[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
             tiff[kCGImagePropertyTIFFOrientation] = 1
             metadata[kCGImagePropertyTIFFDictionary] = tiff
@@ -333,7 +498,7 @@ enum PhotoAdjustmentRenderer {
         try FileManager.default.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         guard let destination = CGImageDestinationCreateWithURL(
             destinationURL as CFURL,
-            UTType.jpeg.identifier as CFString,
+            options.format.utType.identifier as CFString,
             1,
             nil
         ) else {

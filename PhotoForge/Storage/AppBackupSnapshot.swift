@@ -7,7 +7,7 @@ struct PhotoForgeAppSnapshot: Codable {
     var format: String = Self.formatIdentifier
     var schemaVersion: Int = Self.currentSchemaVersion
     var exportedAt: Date = Date()
-    var appVersion: String = "1.13.0"
+    var appVersion: String = "1.14.0"
     var gearPlanner: GearPlannerSnapshot? = nil
     var motorsportProfile: MotorsportProfile? = nil
     var motorsportMetadataPresets: [MotorsportMetadataPreset] = []
@@ -17,19 +17,21 @@ struct PhotoForgeAppSnapshot: Codable {
     var appearance: AppearancePreferencesSnapshot? = nil
     var groupRawCompanionPairs: Bool? = nil
     var autoAdvanceAfterCull: Bool? = nil
+    var cubeLUTLibrary: CubeLUTLibrarySnapshot? = nil
 
     enum CodingKeys: String, CodingKey {
         case format, schemaVersion, exportedAt, appVersion
         case gearPlanner, motorsportProfile, motorsportMetadataPresets
         case backupPresets, transferHistory, serverProfiles
         case appearance, groupRawCompanionPairs, autoAdvanceAfterCull
+        case cubeLUTLibrary
     }
 
     init(
         format: String = Self.formatIdentifier,
         schemaVersion: Int = Self.currentSchemaVersion,
         exportedAt: Date = Date(),
-        appVersion: String = "1.13.0",
+        appVersion: String = "1.14.0",
         gearPlanner: GearPlannerSnapshot? = nil,
         motorsportProfile: MotorsportProfile? = nil,
         motorsportMetadataPresets: [MotorsportMetadataPreset] = [],
@@ -38,7 +40,8 @@ struct PhotoForgeAppSnapshot: Codable {
         serverProfiles: [ServerProfile] = [],
         appearance: AppearancePreferencesSnapshot? = nil,
         groupRawCompanionPairs: Bool? = nil,
-        autoAdvanceAfterCull: Bool? = nil
+        autoAdvanceAfterCull: Bool? = nil,
+        cubeLUTLibrary: CubeLUTLibrarySnapshot? = nil
     ) {
         self.format = format
         self.schemaVersion = schemaVersion
@@ -53,6 +56,7 @@ struct PhotoForgeAppSnapshot: Codable {
         self.appearance = appearance
         self.groupRawCompanionPairs = groupRawCompanionPairs
         self.autoAdvanceAfterCull = autoAdvanceAfterCull
+        self.cubeLUTLibrary = cubeLUTLibrary
     }
 
     init(from decoder: Decoder) throws {
@@ -70,6 +74,7 @@ struct PhotoForgeAppSnapshot: Codable {
         appearance = try container.decodeIfPresent(AppearancePreferencesSnapshot.self, forKey: .appearance)
         groupRawCompanionPairs = try container.decodeIfPresent(Bool.self, forKey: .groupRawCompanionPairs)
         autoAdvanceAfterCull = try container.decodeIfPresent(Bool.self, forKey: .autoAdvanceAfterCull)
+        cubeLUTLibrary = try container.decodeIfPresent(CubeLUTLibrarySnapshot.self, forKey: .cubeLUTLibrary)
     }
 
     func validate() throws {
@@ -100,6 +105,9 @@ struct AppBackupSnapshotImportSummary: Equatable, Sendable {
     var appliedAppearance: Bool = false
     var appliedPairingPreference: Bool = false
     var appliedCullingPreference: Bool = false
+    var lutPresetsMerged: Int = 0
+    var lutFilesRestored: Int = 0
+    var appliedLUTPreferences: Bool = false
 
     var message: String {
         var parts: [String] = []
@@ -131,6 +139,11 @@ struct AppBackupSnapshotImportSummary: Equatable, Sendable {
         if appliedCullingPreference {
             parts.append("culling preferences")
         }
+        if lutPresetsMerged > 0 || lutFilesRestored > 0 {
+            parts.append(".cube LUT Library (+\(lutPresetsMerged) presets, \(lutFilesRestored) file\(lutFilesRestored == 1 ? "" : "s"))")
+        } else if appliedLUTPreferences {
+            parts.append(".cube LUT preferences")
+        }
         let body = parts.isEmpty
             ? "Everything in this snapshot was already present."
             : "Imported: " + parts.joined(separator: ", ") + "."
@@ -148,10 +161,19 @@ enum AppBackupSnapshotManager {
         servers: ServerStore,
         appearance: AppearanceSettings,
         pairingPreferences: PhotoPairingPreferences,
-        cullingPreferences: PhotoCullingPreferences? = nil
+        cullingPreferences: PhotoCullingPreferences? = nil,
+        cubeLUTLibrary: CubeLUTLibrary? = nil,
+        denoiseQueue: DenoiseQueue? = nil,
+        includeEmbeddedCubeFiles: Bool? = nil
     ) throws -> PhotoForgeAppSnapshot {
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.13.0"
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.14.0"
         let activeCullingPrefs = cullingPreferences ?? .shared
+        let activeLUTLibrary = cubeLUTLibrary ?? .shared
+        let activeDenoiseQueue = denoiseQueue ?? .shared
+        let lutSnapshot = activeLUTLibrary.makeSnapshot(
+            includeEmbeddedFiles: includeEmbeddedCubeFiles,
+            denoisePostLUTSettings: activeDenoiseQueue.postLUTSettings
+        )
         return PhotoForgeAppSnapshot(
             exportedAt: Date(),
             appVersion: appVersion,
@@ -163,7 +185,8 @@ enum AppBackupSnapshotManager {
             serverProfiles: servers.profiles,
             appearance: appearance.makeSnapshot(),
             groupRawCompanionPairs: pairingPreferences.groupRawCompanionPairs,
-            autoAdvanceAfterCull: activeCullingPrefs.autoAdvanceAfterCull
+            autoAdvanceAfterCull: activeCullingPrefs.autoAdvanceAfterCull,
+            cubeLUTLibrary: lutSnapshot
         )
     }
 
@@ -182,7 +205,10 @@ enum AppBackupSnapshotManager {
         servers: ServerStore? = nil,
         appearance: AppearanceSettings? = nil,
         pairingPreferences: PhotoPairingPreferences? = nil,
-        cullingPreferences: PhotoCullingPreferences? = nil
+        cullingPreferences: PhotoCullingPreferences? = nil,
+        cubeLUTLibrary: CubeLUTLibrary? = nil,
+        denoiseQueue: DenoiseQueue? = nil,
+        includeEmbeddedCubeFiles: Bool? = nil
     ) throws -> URL {
         let snapshot = try exportSnapshot(
             gearPlanner: gearPlanner ?? .shared,
@@ -192,7 +218,10 @@ enum AppBackupSnapshotManager {
             servers: servers ?? .shared,
             appearance: appearance ?? .shared,
             pairingPreferences: pairingPreferences ?? .shared,
-            cullingPreferences: cullingPreferences ?? .shared
+            cullingPreferences: cullingPreferences ?? .shared,
+            cubeLUTLibrary: cubeLUTLibrary ?? .shared,
+            denoiseQueue: denoiseQueue ?? .shared,
+            includeEmbeddedCubeFiles: includeEmbeddedCubeFiles
         )
         let data = try encodeSnapshot(snapshot)
         let url = FileManager.default.temporaryDirectory
@@ -225,7 +254,9 @@ enum AppBackupSnapshotManager {
         servers: ServerStore,
         appearance: AppearanceSettings,
         pairingPreferences: PhotoPairingPreferences,
-        cullingPreferences: PhotoCullingPreferences? = nil
+        cullingPreferences: PhotoCullingPreferences? = nil,
+        cubeLUTLibrary: CubeLUTLibrary? = nil,
+        denoiseQueue: DenoiseQueue? = nil
     ) throws -> AppBackupSnapshotImportSummary {
         try snapshot.validate()
 
@@ -260,6 +291,18 @@ enum AppBackupSnapshotManager {
         if let autoAdvance = snapshot.autoAdvanceAfterCull {
             (cullingPreferences ?? .shared).autoAdvanceAfterCull = autoAdvance
             summary.appliedCullingPreference = true
+        }
+        if let lutSnapshot = snapshot.cubeLUTLibrary {
+            let targetLUTLibrary = cubeLUTLibrary ?? .shared
+            let lutImport = try targetLUTLibrary.importSnapshot(lutSnapshot)
+            summary.lutPresetsMerged = lutImport.addedPresets
+            summary.lutFilesRestored = lutImport.restoredFiles
+            if let postLUT = lutSnapshot.denoisePostLUTSettings {
+                (denoiseQueue ?? .shared).postLUTSettings = postLUT
+                summary.appliedLUTPreferences = true
+            } else if lutImport.updatedFavorites > 0 || lutSnapshot.defaultExportOptions != nil || lutSnapshot.embedFilesInAppSnapshot != nil {
+                summary.appliedLUTPreferences = true
+            }
         }
 
         return summary

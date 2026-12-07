@@ -7,9 +7,11 @@ struct AppSettingsView: View {
     @EnvironmentObject private var gearPlanner: GearPlannerStore
     @EnvironmentObject private var motorsport: MotorsportLibrary
     @EnvironmentObject private var servers: ServerStore
+    @EnvironmentObject private var denoiseQueue: DenoiseQueue
     @ObservedObject private var pairingPrefs = PhotoPairingPreferences.shared
     @ObservedObject private var presetStore = BackupPresetStore.shared
     @ObservedObject private var transferHistory = TransferHistoryStore.shared
+    @ObservedObject private var lutLibrary = CubeLUTLibrary.shared
 
     @State private var selectedBackground: PhotosPickerItem?
     @State private var showingClearConfirmation = false
@@ -139,7 +141,15 @@ struct AppSettingsView: View {
                     Label("Import App Snapshot…", systemImage: "square.and.arrow.down")
                 }
 
-                Text("Bundles Gear Planner items and packing lists, Motorsport events, routes, pins, and tag presets, Backup presets, transfer audit history, non-secret server profiles, appearance settings, and pairing preferences into one portable JSON file. Keychain passwords and SSH private keys are never exported.")
+                Toggle("Include imported .cube files in snapshot", isOn: $lutLibrary.embedFilesInAppSnapshot)
+
+                if lutLibrary.embedFilesInAppSnapshot && lutLibrary.totalImportedBytes > 20_000_000 {
+                    Text("Imported .cube files total \(lutLibrary.totalImportedBytes.byteString) — snapshot JSON will embed all imported LUTs for one-file restore.")
+                        .font(.system(size: 11, design: .rounded))
+                        .foregroundStyle(.orange)
+                }
+
+                Text("Bundles Gear Planner items and packing lists, Motorsport events, routes, pins, and tag presets, Backup presets, transfer audit history, non-secret server profiles, appearance settings, pairing/culling preferences, and .cube LUT Library presets/settings into one portable JSON file. Keychain passwords and SSH private keys are never exported.")
                     .font(.system(size: 12, design: .rounded))
                     .foregroundStyle(Theme.textSecondary)
             } header: {
@@ -221,7 +231,9 @@ struct AppSettingsView: View {
         let backups = snapshot.backupPresets.count
         let historyCount = snapshot.transferHistory.count
         let serverCount = snapshot.serverProfiles.count
-        return "Merges \(gearItems) gear items, \(gearLists) packing lists, \(events) Motorsport event\(events == 1 ? "" : "s"), \(backups) backup preset\(backups == 1 ? "" : "s"), \(historyCount) history record\(historyCount == 1 ? "" : "s"), and \(serverCount) server profile\(serverCount == 1 ? "" : "s"). Existing local data is kept."
+        let lutCount = snapshot.cubeLUTLibrary?.importedPresets.count ?? 0
+        let lutSuffix = lutCount > 0 ? ", and \(lutCount) .cube LUT preset\(lutCount == 1 ? "" : "s")" : ""
+        return "Merges \(gearItems) gear items, \(gearLists) packing lists, \(events) Motorsport event\(events == 1 ? "" : "s"), \(backups) backup preset\(backups == 1 ? "" : "s"), \(historyCount) history record\(historyCount == 1 ? "" : "s"), \(serverCount) server profile\(serverCount == 1 ? "" : "s")\(lutSuffix). Existing local data is kept."
     }
 
     private func exportAppSnapshot() {
@@ -234,7 +246,10 @@ struct AppSettingsView: View {
                 transferHistory: transferHistory,
                 servers: servers,
                 appearance: appearance,
-                pairingPreferences: pairingPrefs
+                pairingPreferences: pairingPrefs,
+                cubeLUTLibrary: lutLibrary,
+                denoiseQueue: denoiseQueue,
+                includeEmbeddedCubeFiles: lutLibrary.embedFilesInAppSnapshot
             )
             showSnapshotExporter = true
         } catch {
@@ -267,7 +282,9 @@ struct AppSettingsView: View {
                 transferHistory: transferHistory,
                 servers: servers,
                 appearance: appearance,
-                pairingPreferences: pairingPrefs
+                pairingPreferences: pairingPrefs,
+                cubeLUTLibrary: lutLibrary,
+                denoiseQueue: denoiseQueue
             )
             alertMessage = summary.message
         } catch {
@@ -303,6 +320,7 @@ struct AppSettingsView: View {
         Thumbnails.clearCache()
         Task { await RemoteThumbnailCache.shared.clearCache() }
         ModelCache.shared.clear()
+        CubeLUTRuntimeResolver.shared.clearCache()
         URLCache.shared.removeAllCachedResponses()
 
         do {

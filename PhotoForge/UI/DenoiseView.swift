@@ -40,10 +40,13 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct DenoiseView: View {
     @EnvironmentObject private var queue: DenoiseQueue
     @EnvironmentObject private var appearance: AppearanceSettings
+    @ObservedObject private var lutLibrary = CubeLUTLibrary.shared
     @State private var showImporter = false
     @State private var showDestinationPicker = false
+    @State private var showPostLUTPicker = false
     @State private var compareJob: DenoiseJob?
     @State private var previewJob: DenoiseJob?
+    @State private var cubeProcessJob: DenoiseJob?
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var isImportingPhotos = false
     @State private var photosImportAlert: String?
@@ -61,6 +64,7 @@ struct DenoiseView: View {
                 modelPicker
                 tuningSection
                 destinationPicker
+                postDenoiseLUTSection
                 actions
                 jobs
             }
@@ -114,8 +118,24 @@ struct DenoiseView: View {
                 queue.exportDestination = DenoiseExportDestination(location: location, path: path)
             }
         }
+        .sheet(isPresented: $showPostLUTPicker) {
+            NavigationStack {
+                CubeLUTLibraryView { preset in
+                    queue.postLUTSettings.lutID = preset.id
+                }
+            }
+        }
         .sheet(item: $previewJob) { job in
             DenoiseTilePreviewView(job: job)
+        }
+        .sheet(item: $cubeProcessJob) { job in
+            if let outputURL = job.outputURL {
+                NavigationStack {
+                    BatchCubeProcessorSheet(
+                        initialItems: [CubeBatchSourceItem(localURL: outputURL, title: "\(job.title)_denoised.dng")]
+                    )
+                }
+            }
         }
         .fullScreenCover(item: $compareJob) { job in
             if let outputURL = job.outputURL {
@@ -133,6 +153,11 @@ struct DenoiseView: View {
             guard !items.isEmpty else { return }
             selectedPhotoItems = []
             Task { await importFromPhotos(items) }
+        }
+        .onChange(of: queue.postLUTSettings.isEnabled) { _, enabled in
+            if enabled && queue.postLUTSettings.lutID == nil {
+                queue.postLUTSettings.lutID = lutLibrary.allPresets.first?.id
+            }
         }
         .alert("Photos Import",
                isPresented: Binding(get: { photosImportAlert != nil },
@@ -345,6 +370,101 @@ struct DenoiseView: View {
         }
     }
 
+    private var postDenoiseLUTSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            SectionLabel(text: "Post-denoise .cube look")
+
+            Card(padding: 12) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Toggle("Also export .cube-graded copy", isOn: $queue.postLUTSettings.isEnabled)
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .disabled(queue.isRunning)
+
+                    if queue.postLUTSettings.isEnabled {
+                        Divider().background(Theme.divider)
+
+                        HStack {
+                            Text("Preset")
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                            Spacer()
+                            Button {
+                                showPostLUTPicker = true
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(queue.postLUTSettings.lutID.flatMap { lutLibrary.preset(id: $0)?.name } ?? "Choose Preset…")
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 10, weight: .semibold))
+                                }
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .foregroundStyle(Theme.accent)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(queue.isRunning)
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("LUT Intensity")
+                                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                Spacer()
+                                Text("\(Int((queue.postLUTSettings.intensity * 100).rounded()))%")
+                                    .font(.system(size: 11, design: .rounded).monospacedDigit())
+                                    .foregroundStyle(Theme.accent)
+                            }
+                            Slider(value: $queue.postLUTSettings.intensity, in: 0...1, step: 0.05)
+                                .tint(Theme.accent)
+                                .disabled(queue.isRunning)
+                        }
+
+                        Picker("Format", selection: $queue.postLUTSettings.exportOptions.format) {
+                            ForEach(PhotoExportFormat.allCases) { format in
+                                Text(format.title).tag(format)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .disabled(queue.isRunning)
+
+                        if queue.postLUTSettings.exportOptions.format.supportsQuality {
+                            HStack {
+                                Text("Quality: \(Int((queue.postLUTSettings.exportOptions.quality * 100).rounded()))%")
+                                    .font(.system(size: 11, design: .rounded).monospacedDigit())
+                                    .foregroundStyle(Theme.textSecondary)
+                                Slider(value: $queue.postLUTSettings.exportOptions.quality, in: 0.5...1.0, step: 0.02)
+                                    .tint(Theme.accent)
+                                    .disabled(queue.isRunning)
+                            }
+                        }
+
+                        HStack {
+                            Text("Resize")
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                            Spacer()
+                            Picker("Resize", selection: $queue.postLUTSettings.exportOptions.resize) {
+                                ForEach(PhotoExportResizePreset.allCases) { preset in
+                                    Text(preset.title).tag(preset)
+                                }
+                            }
+                            .labelsHidden()
+                            .disabled(queue.isRunning)
+                        }
+
+                        Toggle("Also save graded copy to Photos", isOn: $queue.postLUTSettings.alsoSaveToPhotos)
+                            .font(.system(size: 12, design: .rounded))
+                            .disabled(queue.isRunning)
+
+                        Text("Keeps your 16-bit Linear DNG untouched and writes a separate .cube-graded copy alongside it.")
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                    } else {
+                        Text("Optional — keeps every Denoise output as an ungraded 16-bit Linear DNG unless enabled.")
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
+            }
+        }
+    }
+
     private var actions: some View {
         VStack(spacing: 10) {
             HStack(spacing: 10) {
@@ -430,6 +550,9 @@ struct DenoiseView: View {
                        onCompare: {
                            compareJob = job
                        },
+                       onProcessCube: {
+                           cubeProcessJob = job
+                       },
                        onShare: {
                            shareURL = job.outputURL
                            showShare = true
@@ -504,6 +627,7 @@ private struct JobRow: View {
     let job: DenoiseJob
     let onPreview: () -> Void
     let onCompare: () -> Void
+    let onProcessCube: () -> Void
     let onShare: () -> Void
     let onExportToFiles: () -> Void
     let onRemove: () -> Void
@@ -577,10 +701,21 @@ private struct JobRow: View {
                             .foregroundStyle(Theme.success)
                             .lineLimit(2)
                     }
+                    if let gradedSummary = job.gradedDestinationSummary {
+                        Text(gradedSummary)
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(gradedSummary.contains("failed") ? .orange : Theme.accent)
+                            .lineLimit(2)
+                    }
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 14) {
                             Button(action: onCompare) {
                                 Label("Compare", systemImage: "slider.horizontal.below.rectangle")
+                            }
+                            if job.outputURL != nil {
+                                Button(action: onProcessCube) {
+                                    Label("Process with .cube", systemImage: "camera.filters")
+                                }
                             }
                             Button {
                                 queue.exportToPhotoLibrary(job)
@@ -612,6 +747,9 @@ private struct JobRow: View {
             }
             if job.status == .finished {
                 Button("Before / After Compare") { onCompare() }
+                if job.outputURL != nil {
+                    Button("Process with .cube…") { onProcessCube() }
+                }
                 Button("Save to Photos") { queue.exportToPhotoLibrary(job) }
                 Button("Share") { onShare() }
                 Button("Save to Files") { onExportToFiles() }
