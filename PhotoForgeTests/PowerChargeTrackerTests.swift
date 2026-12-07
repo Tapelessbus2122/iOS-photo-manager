@@ -153,9 +153,10 @@ final class PowerChargeTrackerTests: XCTestCase {
 
         store.chargeAllUnitsToFull(itemID: fzItem.id)
         list.entries[1].quantity = 2
-        let cleanReport = GearKitAnalyzer.analyze(list: list, inventory: store.inventory, now: Date())
-        XCTAssertFalse(cleanReport.issues.contains { $0.id.hasPrefix("power-low-") })
-        XCTAssertFalse(cleanReport.issues.contains { $0.id.hasPrefix("power-stale-") })
+        let partialCleanReport = GearKitAnalyzer.analyze(list: list, inventory: store.inventory, now: Date())
+        XCTAssertFalse(partialCleanReport.issues.contains { $0.id == "power-low-\(checklistEntry.id.uuidString)" })
+        XCTAssertFalse(partialCleanReport.issues.contains { $0.id.hasPrefix("power-stale-") })
+        XCTAssertTrue(partialCleanReport.issues.contains { $0.id == "power-low-\(list.entries[2].id.uuidString)" })
 
         // Quantity grow/shrink synchronization preserves existing unit labels
         var resized = try XCTUnwrap(store.inventory.first { $0.id == fzItem.id })
@@ -183,6 +184,12 @@ final class PowerChargeTrackerTests: XCTestCase {
         XCTAssertEqual(loaded.autoAdvanceAfterCull, true)
         let snapBank = try XCTUnwrap(loaded.gearPlanner?.inventory.first { $0.id == bankItem.id })
         XCTAssertEqual(snapBank.resolvedBatteryUnits[0].chargePercent, afterTopUpBank.resolvedBatteryUnits[0].chargePercent)
+
+        // Charging all power gear clears the depleted power bank warning too
+        store.chargeAllPowerGearToFull()
+        let fullCleanReport = GearKitAnalyzer.analyze(list: list, inventory: store.inventory, now: Date())
+        XCTAssertFalse(fullCleanReport.issues.contains { $0.id.hasPrefix("power-low-") })
+        XCTAssertFalse(fullCleanReport.issues.contains { $0.id.hasPrefix("power-stale-") })
 
         // Legacy GearItem JSON without batteryUnits decodes cleanly
         let legacyJSON = """

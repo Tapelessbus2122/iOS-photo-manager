@@ -182,7 +182,7 @@ final class DeeperCullingTests: XCTestCase {
 
             items.append(RemoteItem(
                 name: name,
-                path: "/\(folderName)/\(name)",
+                path: fileURL.path,
                 isDirectory: false,
                 size: 1024,
                 modified: Date()
