@@ -6,9 +6,16 @@ struct PhotoCompareView: View {
     let items: [RemoteItem]
     let location: StorageLocation
     var title: String = "Compare photos"
+    var poolItems: [RemoteItem] = []
+    var annotationLookup: ((RemoteItem) -> (rating: Int, rejected: Bool))? = nil
+    var onApplyRating: ((RemoteItem, Int) -> Void)? = nil
+    var onApplyRejected: ((RemoteItem, Bool) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var annotationObserver = PhotoAnnotationObserver.shared
+    @ObservedObject private var pairingPrefs = PhotoPairingPreferences.shared
 
+    @State private var queueState: PhotoCompareQueueState
     @State private var sharedScale: CGFloat = 1
     @State private var sharedLastScale: CGFloat = 1
     @State private var sharedOffset: CGSize = .zero
@@ -18,67 +25,144 @@ struct PhotoCompareView: View {
     @State private var showHistogram = false
     @State private var showClipping = false
     @State private var showFocusPeaking = false
+    @State private var showFocusLoupe = false
     @State private var showDetails = true
     @State private var sideBySideOverride: Bool?
     @State private var autoSideBySide = false
     @State private var resetTrigger = 0
+    @State private var jumpToSubjectTrigger = 0
+    @State private var sharedLoupePoint = CGPoint(x: 0.5, y: 0.5)
+    @State private var hasAutoSeededLoupe = false
+    @State private var pendingWinnerItem: RemoteItem?
+    @State private var errorMessage: String?
+
+    private let itemsByID: [String: RemoteItem]
+
+    init(
+        items: [RemoteItem],
+        location: StorageLocation,
+        title: String = "Compare photos",
+        initialLayout: PhotoCompareLayoutMode? = nil,
+        poolItems: [RemoteItem] = [],
+        annotationLookup: ((RemoteItem) -> (rating: Int, rejected: Bool))? = nil,
+        onApplyRating: ((RemoteItem, Int) -> Void)? = nil,
+        onApplyRejected: ((RemoteItem, Bool) -> Void)? = nil
+    ) {
+        self.items = items
+        self.location = location
+        self.title = title
+        self.poolItems = poolItems
+        self.annotationLookup = annotationLookup
+        self.onApplyRating = onApplyRating
+        self.onApplyRejected = onApplyRejected
+
+        var map: [String: RemoteItem] = [:]
+        for item in items where map[item.id] == nil {
+            map[item.id] = item
+        }
+        self.itemsByID = map
+        _queueState = State(initialValue: PhotoCompareQueueState(
+            itemIDs: items.map(\.id),
+            preferredLayout: initialLayout
+        ))
+    }
 
     private var effectiveSideBySide: Bool {
         sideBySideOverride ?? autoSideBySide
     }
 
+    private var visibleItems: [RemoteItem] {
+        queueState.activeIDs.compactMap { itemsByID[$0] }
+    }
+
+    private var availableLayouts: [PhotoCompareLayoutMode] {
+        let count = queueState.totalRemainingCount
+        return PhotoCompareLayoutMode.allCases.filter { mode in
+            mode == .twoUp || count >= mode.rawValue || mode == queueState.layoutMode
+        }
+    }
+
     var body: some View {
+        let _ = annotationObserver.revision
+
         GeometryReader { geometry in
-            let isSideBySide = effectiveSideBySide
-            let visibleItems = items.count > 2 ? Array(items.prefix(2)) : items
+            let isLandscape = geometry.size.width >= geometry.size.height
 
             Group {
                 if visibleItems.isEmpty {
                     ContentUnavailableView(
                         "No photos to compare",
                         systemImage: "rectangle.split.2x1",
-                        description: Text("Select two photos to compare them side by side.")
+                        description: Text("Select two or more photos to compare them side by side.")
                     )
-                } else if isSideBySide {
-                    HStack(spacing: 6) {
-                        ForEach(visibleItems) { item in
-                            pane(for: item)
-                        }
-                    }
-                    .padding(8)
                 } else {
-                    VStack(spacing: 6) {
-                        ForEach(visibleItems) { item in
-                            pane(for: item)
-                        }
-                    }
-                    .padding(8)
+                    compareGrid(visibleItems, isLandscape: isLandscape)
+                        .padding(8)
                 }
             }
             .onAppear {
-                autoSideBySide = geometry.size.width >= geometry.size.height
+                autoSideBySide = isLandscape
             }
             .onChange(of: geometry.size) { _, newSize in
                 autoSideBySide = newSize.width >= newSize.height
             }
         }
         .background { AppAppearanceBackground(appearance: .shared) }
+        .background { keyboardShortcuts }
         .safeAreaInset(edge: .bottom) {
             bottomBar
         }
-        .navigationTitle(title)
+        .navigationTitle(navigationHeaderTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button("Done") { dismiss() }
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Button {
-                    sideBySideOverride = !effectiveSideBySide
-                } label: {
-                    Image(systemName: effectiveSideBySide ? "rectangle.split.1x2" : "rectangle.split.2x1")
+                if availableLayouts.count > 1 {
+                    Menu {
+                        ForEach(availableLayouts) { mode in
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    queueState.setLayoutMode(mode)
+                                }
+                            } label: {
+                                Label(
+                                    mode.title,
+                                    systemImage: queueState.layoutMode == mode ? "checkmark" : mode.symbol
+                                )
+                            }
+                        }
+                    } label: {
+                        Image(systemName: queueState.layoutMode.symbol)
+                    }
+                    .accessibilityLabel("Compare grid layout")
                 }
-                .accessibilityLabel("Toggle split orientation")
+
+                if queueState.layoutMode == .twoUp {
+                    Button {
+                        sideBySideOverride = !effectiveSideBySide
+                    } label: {
+                        Image(systemName: effectiveSideBySide ? "rectangle.split.1x2" : "rectangle.split.2x1")
+                    }
+                    .accessibilityLabel("Toggle split orientation")
+                }
+
+                Button {
+                    showFocusLoupe.toggle()
+                } label: {
+                    Image(systemName: showFocusLoupe ? "viewfinder.circle.fill" : "viewfinder.circle")
+                        .foregroundStyle(showFocusLoupe ? Theme.accent : Theme.textSecondary)
+                }
+                .accessibilityLabel("Toggle 100% focus loupe")
+
+                Button {
+                    triggerJumpToSubject()
+                } label: {
+                    Image(systemName: "scope")
+                        .foregroundStyle(Theme.textPrimary)
+                }
+                .accessibilityLabel("Jump to subject 1:1")
 
                 Button {
                     syncZoom.toggle()
@@ -112,72 +196,387 @@ struct PhotoCompareView: View {
                 .accessibilityLabel("Toggle EXIF details")
             }
         }
+        .confirmationDialog(
+            "Pick \(pendingWinnerItem?.name ?? "photo") as Winner?",
+            isPresented: Binding(
+                get: { pendingWinnerItem != nil },
+                set: { if !$0 { pendingWinnerItem = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let winner = pendingWinnerItem {
+                let remainingLosersCount = max(0, queueState.totalRemainingCount - 1)
+                if remainingLosersCount > 0 {
+                    Button("Rate 4★+ & Reject Rest (\(remainingLosersCount))", role: .destructive) {
+                        applyPickWinner(winner, rejectRemaining: true)
+                        pendingWinnerItem = nil
+                    }
+                }
+                Button("Rate 4★+ Only (Keep Others)") {
+                    applyPickWinner(winner, rejectRemaining: false)
+                    pendingWinnerItem = nil
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingWinnerItem = nil
+            }
+        } message: {
+            Text("Marks the selected frame at least 4★ and clears reject on it. You can undo right afterward.")
+        }
+        .alert(
+            "Unable to save rating",
+            isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })
+        ) {
+            Button("OK", role: .cancel) { errorMessage = nil }
+        } message: {
+            Text(errorMessage ?? "")
+        }
     }
 
-    private func pane(for item: RemoteItem) -> some View {
-        PhotoComparePane(
+    private var navigationHeaderTitle: String {
+        if queueState.queuedIDs.isEmpty {
+            return title
+        }
+        return "\(title) · +\(queueState.queuedIDs.count) queued"
+    }
+
+    @ViewBuilder
+    private func compareGrid(_ items: [RemoteItem], isLandscape: Bool) -> some View {
+        switch items.count {
+        case 1:
+            pane(for: items[0], compactMode: false)
+        case 2:
+            if effectiveSideBySide {
+                HStack(spacing: 6) {
+                    ForEach(items) { item in
+                        pane(for: item, compactMode: false)
+                    }
+                }
+            } else {
+                VStack(spacing: 6) {
+                    ForEach(items) { item in
+                        pane(for: item, compactMode: true)
+                    }
+                }
+            }
+        case 3:
+            if isLandscape {
+                HStack(spacing: 6) {
+                    ForEach(items) { item in
+                        pane(for: item, compactMode: true)
+                    }
+                }
+            } else {
+                VStack(spacing: 6) {
+                    HStack(spacing: 6) {
+                        pane(for: items[0], compactMode: true)
+                        pane(for: items[1], compactMode: true)
+                    }
+                    pane(for: items[2], compactMode: true)
+                }
+            }
+        default:
+            VStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    pane(for: items[0], compactMode: true)
+                    if items.count > 1 {
+                        pane(for: items[1], compactMode: true)
+                    }
+                }
+                HStack(spacing: 6) {
+                    if items.count > 2 {
+                        pane(for: items[2], compactMode: true)
+                    }
+                    if items.count > 3 {
+                        pane(for: items[3], compactMode: true)
+                    }
+                }
+            }
+        }
+    }
+
+    private func pane(for item: RemoteItem, compactMode: Bool) -> some View {
+        let status = currentStatus(for: item)
+        let canEliminateOrPick = queueState.totalRemainingCount > 1
+
+        return PhotoComparePane(
             item: item,
             location: location,
+            compactMode: compactMode,
+            rating: status.rating,
+            isRejected: status.rejected,
+            canCutOrWin: canEliminateOrPick,
             sharedScale: $sharedScale,
             sharedLastScale: $sharedLastScale,
             sharedOffset: $sharedOffset,
             sharedLastOffset: $sharedLastOffset,
+            sharedLoupePoint: $sharedLoupePoint,
             syncZoom: syncZoom,
             fullResolution: fullResolution,
             showHistogram: showHistogram,
             showClipping: showClipping,
             showFocusPeaking: showFocusPeaking,
+            showFocusLoupe: showFocusLoupe,
             showDetails: showDetails,
-            resetTrigger: resetTrigger
+            resetTrigger: resetTrigger,
+            jumpToSubjectTrigger: jumpToSubjectTrigger,
+            onFocusDetected: { point in
+                if !hasAutoSeededLoupe {
+                    sharedLoupePoint = point
+                    hasAutoSeededLoupe = true
+                }
+            },
+            onRate: { targetRating in
+                let nextRating = status.rating == targetRating ? 0 : targetRating
+                setRating(nextRating, for: item)
+            },
+            onCut: {
+                cutItem(item, previousRejected: status.rejected)
+            },
+            onWinner: {
+                pendingWinnerItem = item
+            }
         )
+        .id(item.id)
     }
 
     private var bottomBar: some View {
-        HStack(spacing: 10) {
-            PhotoOverlayControlsBar(
-                showHistogram: $showHistogram,
-                showClipping: $showClipping,
-                showFocusPeaking: $showFocusPeaking
-            )
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                PhotoOverlayControlsBar(
+                    showHistogram: $showHistogram,
+                    showClipping: $showClipping,
+                    showFocusPeaking: $showFocusPeaking
+                )
 
-            if sharedScale > 1.05 || !syncZoom {
                 Button {
-                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                        sharedScale = 1
-                        sharedLastScale = 1
-                        sharedOffset = .zero
-                        sharedLastOffset = .zero
-                        resetTrigger += 1
-                    }
+                    showFocusLoupe.toggle()
                 } label: {
-                    Pill(
-                        text: sharedScale > 1.05 ? String(format: "%.1f× · Reset", sharedScale) : "Reset",
-                        tone: Theme.accent
-                    )
+                    Label("100% Loupe", systemImage: "viewfinder.circle")
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundStyle(showFocusLoupe ? Theme.accent : Theme.textSecondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(showFocusLoupe ? Theme.accentSoft : Theme.surfaceRaised)
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(showFocusLoupe ? Theme.accent.opacity(0.55) : Color.white.opacity(0.06), lineWidth: 1)
+                        )
                 }
                 .buttonStyle(.plain)
+
+                if let undoTitle = queueState.lastUndoTitle {
+                    Button {
+                        performUndo()
+                    } label: {
+                        Pill(text: undoTitle, tone: Theme.accent)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if sharedScale > 1.05 || !syncZoom {
+                    Button {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                            sharedScale = 1
+                            sharedLastScale = 1
+                            sharedOffset = .zero
+                            sharedLastOffset = .zero
+                            resetTrigger += 1
+                        }
+                    } label: {
+                        Pill(
+                            text: sharedScale > 1.05 ? String(format: "%.1f× · Reset", sharedScale) : "Reset",
+                            tone: Theme.accent
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+        .background(.ultraThinMaterial)
+    }
+
+    private var keyboardShortcuts: some View {
+        HStack {
+            Button("Loupe") { showFocusLoupe.toggle() }
+                .keyboardShortcut("l", modifiers: [])
+            Button("Subject 1:1") { triggerJumpToSubject() }
+                .keyboardShortcut("s", modifiers: [])
+            Button("Histogram") { showHistogram.toggle() }
+                .keyboardShortcut("h", modifiers: [])
+            Button("Clipping") { showClipping.toggle() }
+                .keyboardShortcut("c", modifiers: [])
+            Button("Focus") { showFocusPeaking.toggle() }
+                .keyboardShortcut("f", modifiers: [])
+            if !queueState.undoStack.isEmpty {
+                Button("Undo") { performUndo() }
+                    .keyboardShortcut("z", modifiers: .command)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial)
+        .frame(width: 0, height: 0)
+        .opacity(0.001)
+        .accessibilityHidden(true)
+    }
+
+    private func triggerJumpToSubject() {
+        syncZoom = true
+        fullResolution = true
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            sharedScale = 3.5
+            sharedLastScale = 3.5
+            jumpToSubjectTrigger += 1
+        }
+    }
+
+    private func currentStatus(for item: RemoteItem) -> (rating: Int, rejected: Bool) {
+        if let annotationLookup {
+            return annotationLookup(item)
+        }
+        let ann = PhotoAnnotationStore.annotation(for: item, in: location)
+        return (ann.rating, ann.rejected)
+    }
+
+    private func setRating(_ rating: Int, for item: RemoteItem) {
+        if let onApplyRating {
+            onApplyRating(item, rating)
+            return
+        }
+        updateLocalAnnotation(for: item) { ann in
+            ann.rating = min(5, max(0, rating))
+            if rating > 0 { ann.rejected = false }
+        }
+    }
+
+    private func setRejected(_ rejected: Bool, for item: RemoteItem) {
+        if let onApplyRejected {
+            onApplyRejected(item, rejected)
+            return
+        }
+        updateLocalAnnotation(for: item) { ann in
+            ann.rejected = rejected
+        }
+    }
+
+    private func cutItem(_ item: RemoteItem, previousRejected: Bool) {
+        UISelectionFeedbackGenerator().selectionChanged()
+        setRejected(true, for: item)
+        withAnimation(.easeInOut(duration: 0.2)) {
+            _ = queueState.cut(itemID: item.id, previousRejected: previousRejected)
+        }
+    }
+
+    private func applyPickWinner(_ winner: RemoteItem, rejectRemaining: Bool) {
+        let winnerStatus = currentStatus(for: winner)
+        var rejectedStates: [String: Bool] = [:]
+        for id in (queueState.activeIDs + queueState.queuedIDs) {
+            if let item = itemsByID[id] {
+                rejectedStates[id] = currentStatus(for: item).rejected
+            }
+        }
+
+        let result = queueState.pickWinner(
+            winnerID: winner.id,
+            previousWinnerRating: winnerStatus.rating,
+            previousWinnerRejected: winnerStatus.rejected,
+            rejectRemaining: rejectRemaining,
+            currentRejectedStates: rejectedStates
+        )
+
+        setRating(result.winnerNewRating, for: winner)
+        setRejected(false, for: winner)
+        for loserID in result.loserIDsToReject {
+            if let loser = itemsByID[loserID] {
+                setRejected(true, for: loser)
+            }
+        }
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+    }
+
+    private func performUndo() {
+        guard let record = withAnimation(.easeInOut(duration: 0.2), {
+            queueState.undo()
+        }) else { return }
+
+        switch record {
+        case .cut(let itemID, _, let previousRejected, _):
+            if let item = itemsByID[itemID] {
+                setRejected(previousRejected, for: item)
+            }
+        case .pickWinner(let winnerID, let prevRating, let prevRejected, let losers, let rejectApplied, _, _):
+            if let winner = itemsByID[winnerID] {
+                setRating(prevRating, for: winner)
+                setRejected(prevRejected, for: winner)
+            }
+            if rejectApplied {
+                for loser in losers {
+                    if let item = itemsByID[loser.id] {
+                        setRejected(loser.previousRejected, for: item)
+                    }
+                }
+            }
+        }
+    }
+
+    private func updateLocalAnnotation(for item: RemoteItem, mutate: (inout PhotoAnnotation) -> Void) {
+        var updated = PhotoAnnotationStore.annotation(for: item, in: location)
+        mutate(&updated)
+        let effectivePool = poolItems.isEmpty ? items : poolItems
+        let siblings = RawCompanionPairer.siblingItems(
+            for: [item],
+            in: effectivePool,
+            enabled: pairingPrefs.groupRawCompanionPairs,
+            folderPath: { RemotePath.parent(of: $0.path) },
+            filename: \.name,
+            isDirectory: \.isDirectory
+        ).filter { $0.id != item.id }
+
+        var batch: [RemoteItem: PhotoAnnotation] = [item: updated]
+        for sibling in siblings {
+            var siblingAnn = PhotoAnnotationStore.annotation(for: sibling, in: location)
+            mutate(&siblingAnn)
+            batch[sibling] = siblingAnn
+        }
+
+        do {
+            try PhotoAnnotationStore.save(batch, in: location)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 }
 
 private struct PhotoComparePane: View {
     let item: RemoteItem
     let location: StorageLocation
+    let compactMode: Bool
+    let rating: Int
+    let isRejected: Bool
+    let canCutOrWin: Bool
+
     @Binding var sharedScale: CGFloat
     @Binding var sharedLastScale: CGFloat
     @Binding var sharedOffset: CGSize
     @Binding var sharedLastOffset: CGSize
+    @Binding var sharedLoupePoint: CGPoint
+
     let syncZoom: Bool
     let fullResolution: Bool
     let showHistogram: Bool
     let showClipping: Bool
     let showFocusPeaking: Bool
+    let showFocusLoupe: Bool
     let showDetails: Bool
     let resetTrigger: Int
+    let jumpToSubjectTrigger: Int
+    let onFocusDetected: (CGPoint) -> Void
+    let onRate: (Int) -> Void
+    let onCut: () -> Void
+    let onWinner: () -> Void
 
     @State private var image: UIImage?
     @State private var exifSummary = ""
@@ -186,12 +585,16 @@ private struct PhotoComparePane: View {
     @State private var cachedRemoteURL: URL?
 
     @State private var analysis: PhotoAnalysisResult?
+    @State private var focusResult: PhotoFocusSharpnessResult?
+    @State private var loupePatch: UIImage?
     @State private var isAnalyzing = false
+    @State private var lastCanvasSize: CGSize = .zero
 
     @State private var localScale: CGFloat = 1
     @State private var localLastScale: CGFloat = 1
     @State private var localOffset: CGSize = .zero
     @State private var localLastOffset: CGSize = .zero
+    @State private var localLoupePoint = CGPoint(x: 0.5, y: 0.5)
 
     private var activeScale: CGFloat {
         syncZoom ? sharedScale : localScale
@@ -201,14 +604,35 @@ private struct PhotoComparePane: View {
         syncZoom ? sharedOffset : localOffset
     }
 
+    private var activeLoupePoint: CGPoint {
+        syncZoom ? sharedLoupePoint : localLoupePoint
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Text(item.name)
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .foregroundStyle(Theme.textPrimary)
+                    .font(.system(size: compactMode ? 10 : 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(isRejected ? Theme.danger : Theme.textPrimary)
+                    .strikethrough(isRejected, color: Theme.danger)
                     .lineLimit(1)
+
                 Spacer(minLength: 4)
+
+                if let focusResult {
+                    let tier = focusResult.qualityTier
+                    HStack(spacing: 3) {
+                        Image(systemName: focusResult.targetSource.symbol)
+                            .font(.system(size: 8))
+                        Text("\(tier.title) \(Int(focusResult.sharpnessScore.rounded()))")
+                            .font(.system(size: 9, weight: .bold, design: .rounded).monospacedDigit())
+                    }
+                    .foregroundStyle(sharpnessColor(tier))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(sharpnessColor(tier).opacity(0.14), in: Capsule())
+                }
+
                 if activeScale > 1.05 {
                     Text(String(format: "%.1f×", activeScale))
                         .font(.system(size: 10, weight: .semibold, design: .rounded).monospacedDigit())
@@ -223,6 +647,8 @@ private struct PhotoComparePane: View {
 
             GeometryReader { geometry in
                 let size = geometry.size
+                let fittedRect = image.map { Self.aspectFitRect(imageSize: $0.size, in: size) } ?? CGRect(origin: .zero, size: size)
+
                 ZStack {
                     Color.black.opacity(0.4)
 
@@ -249,6 +675,22 @@ private struct PhotoComparePane: View {
                             .frame(width: size.width, height: size.height)
                             .scaleEffect(activeScale)
                             .offset(activeOffset)
+
+                        if showFocusLoupe && activeScale <= 1.05 {
+                            let rx = fittedRect.minX + activeLoupePoint.x * fittedRect.width
+                            let ry = fittedRect.minY + activeLoupePoint.y * fittedRect.height
+                            Circle()
+                                .strokeBorder(Theme.accent, lineWidth: 1.5)
+                                .background(Circle().fill(Theme.accent.opacity(0.12)))
+                                .frame(width: 24, height: 24)
+                                .overlay(
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(Theme.accent)
+                                )
+                                .position(x: rx, y: ry)
+                                .allowsHitTesting(false)
+                        }
                     } else if isLoading {
                         ProgressView().tint(Theme.accent)
                     } else {
@@ -266,18 +708,56 @@ private struct PhotoComparePane: View {
                         }
                     }
                 }
+                .overlay(alignment: .topTrailing) {
+                    if showFocusLoupe, let loupePatch {
+                        let loupeSize: CGFloat = compactMode ? 78 : 100
+                        ZStack {
+                            Image(uiImage: loupePatch)
+                                .resizable()
+                                .interpolation(.none)
+                                .frame(width: loupeSize, height: loupeSize)
+                            Circle()
+                                .strokeBorder(.white.opacity(0.65), lineWidth: 1)
+                                .frame(width: 14, height: 14)
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Theme.accent, lineWidth: 1.5)
+                        )
+                        .overlay(alignment: .bottomLeading) {
+                            Text("1:1")
+                                .font(.system(size: 8, weight: .bold, design: .rounded))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 2)
+                                .background(.black.opacity(0.65), in: Capsule())
+                                .padding(4)
+                        }
+                        .padding(6)
+                        .allowsHitTesting(false)
+                    }
+                }
                 .frame(width: size.width, height: size.height)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .contentShape(Rectangle())
-                .gesture(zoomAndPanGesture(in: size))
+                .gesture(canvasGesture(in: size, fittedRect: fittedRect))
                 .onTapGesture(count: 2) {
                     withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
                         toggleDoubleTapZoom()
                     }
                 }
+                .onAppear {
+                    lastCanvasSize = size
+                }
+                .onChange(of: size) { _, newSize in
+                    lastCanvasSize = newSize
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            cullStrip
 
             if showDetails && !exifSummary.isEmpty {
                 Text(exifSummary)
@@ -290,9 +770,9 @@ private struct PhotoComparePane: View {
                 RGBHistogramView(histogram: histogram, compact: true)
             }
         }
-        .padding(8)
+        .padding(compactMode ? 6 : 8)
         .background(Theme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .task(id: fullResolution) {
+        .task(id: "\(item.id)-\(fullResolution)") {
             await load()
         }
         .onChange(of: syncZoom) { _, nowSynced in
@@ -301,6 +781,7 @@ private struct PhotoComparePane: View {
                 localLastScale = sharedLastScale
                 localOffset = sharedOffset
                 localLastOffset = sharedLastOffset
+                localLoupePoint = sharedLoupePoint
             }
         }
         .onChange(of: resetTrigger) { _, _ in
@@ -309,9 +790,30 @@ private struct PhotoComparePane: View {
             localOffset = .zero
             localLastOffset = .zero
         }
+        .onChange(of: jumpToSubjectTrigger) { _, _ in
+            guard let image, lastCanvasSize.width > 0 else { return }
+            let fitted = Self.aspectFitRect(imageSize: image.size, in: lastCanvasSize)
+            let p = activeLoupePoint
+            let rawOffset = CGSize(
+                width: (0.5 - p.x) * fitted.width * sharedScale,
+                height: (0.5 - p.y) * fitted.height * sharedScale
+            )
+            let clamped = clampedOffset(rawOffset, in: lastCanvasSize, scale: sharedScale)
+            sharedOffset = clamped
+            sharedLastOffset = clamped
+        }
         .onChange(of: showHistogram) { _, _ in ensureAnalysisIfNeeded() }
         .onChange(of: showClipping) { _, _ in ensureAnalysisIfNeeded() }
         .onChange(of: showFocusPeaking) { _, _ in ensureAnalysisIfNeeded() }
+        .onChange(of: showFocusLoupe) { _, nowOn in
+            if nowOn { refreshLoupePatch() }
+        }
+        .onChange(of: sharedLoupePoint) { _, _ in
+            if showFocusLoupe && syncZoom { refreshLoupePatch() }
+        }
+        .onChange(of: localLoupePoint) { _, _ in
+            if showFocusLoupe && !syncZoom { refreshLoupePatch() }
+        }
         .onDisappear {
             if let cachedRemoteURL {
                 try? FileManager.default.removeItem(at: cachedRemoteURL)
@@ -320,7 +822,53 @@ private struct PhotoComparePane: View {
         }
     }
 
-    private func zoomAndPanGesture(in size: CGSize) -> some Gesture {
+    private var cullStrip: some View {
+        HStack(spacing: compactMode ? 4 : 6) {
+            HStack(spacing: compactMode ? 2 : 4) {
+                ForEach(1...5, id: \.self) { star in
+                    Button {
+                        onRate(star)
+                    } label: {
+                        Image(systemName: star <= rating ? "star.fill" : "star")
+                            .font(.system(size: compactMode ? 11 : 13))
+                            .foregroundStyle(star <= rating ? Theme.accent : Theme.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Rate \(star) stars")
+                }
+            }
+
+            Spacer(minLength: 2)
+
+            if canCutOrWin {
+                Button {
+                    onCut()
+                } label: {
+                    Label(compactMode ? "Cut" : "Cut", systemImage: "xmark.circle.fill")
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Theme.danger)
+                        .padding(.horizontal, compactMode ? 6 : 8)
+                        .padding(.vertical, 4)
+                        .background(Theme.danger.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    onWinner()
+                } label: {
+                    Label(compactMode ? "Win" : "Winner", systemImage: "checkmark.seal.fill")
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Color.black.opacity(0.85))
+                        .padding(.horizontal, compactMode ? 7 : 9)
+                        .padding(.vertical, 4)
+                        .background(Theme.accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func canvasGesture(in size: CGSize, fittedRect: CGRect) -> some Gesture {
         let magnify = MagnificationGesture()
             .onChanged { value in
                 let base = syncZoom ? sharedLastScale : localLastScale
@@ -347,9 +895,20 @@ private struct PhotoComparePane: View {
                 }
             }
 
-        let pan = DragGesture(minimumDistance: 4)
+        let drag = DragGesture(minimumDistance: showFocusLoupe ? 0 : 4)
             .onChanged { value in
                 let scale = syncZoom ? sharedScale : localScale
+                if showFocusLoupe && scale <= 1.05, fittedRect.width > 4, fittedRect.height > 4 {
+                    let nx = (value.location.x - fittedRect.minX) / fittedRect.width
+                    let ny = (value.location.y - fittedRect.minY) / fittedRect.height
+                    let clamped = CGPoint(x: min(0.92, max(0.08, nx)), y: min(0.92, max(0.08, ny)))
+                    if syncZoom {
+                        sharedLoupePoint = clamped
+                    } else {
+                        localLoupePoint = clamped
+                    }
+                    return
+                }
                 guard scale > 1.01 else { return }
                 let baseOffset = syncZoom ? sharedLastOffset : localLastOffset
                 let proposed = CGSize(
@@ -364,6 +923,8 @@ private struct PhotoComparePane: View {
                 }
             }
             .onEnded { _ in
+                let scale = syncZoom ? sharedScale : localScale
+                guard scale > 1.01 else { return }
                 if syncZoom {
                     sharedLastOffset = sharedOffset
                 } else {
@@ -371,7 +932,7 @@ private struct PhotoComparePane: View {
                 }
             }
 
-        return magnify.simultaneously(with: pan)
+        return magnify.simultaneously(with: drag)
     }
 
     private func toggleDoubleTapZoom() {
@@ -405,6 +966,43 @@ private struct PhotoComparePane: View {
         return CGSize(
             width: max(-maxX, min(maxX, proposed.width)),
             height: max(-maxY, min(maxY, proposed.height))
+        )
+    }
+
+    private func refreshLoupePatch() {
+        guard let image else {
+            loupePatch = nil
+            return
+        }
+        loupePatch = PhotoFocusSharpnessAnalyzer.cropLoupePatch(
+            from: image,
+            normalizedCenter: activeLoupePoint,
+            outputPixelSize: 180,
+            magnification: fullResolution ? 1.0 : 1.5
+        )
+    }
+
+    private func sharpnessColor(_ tier: SharpnessQualityTier) -> Color {
+        switch tier {
+        case .sharp: return Theme.success
+        case .acceptable: return .orange
+        case .soft: return Theme.danger
+        }
+    }
+
+    private static func aspectFitRect(imageSize: CGSize, in containerSize: CGSize) -> CGRect {
+        guard imageSize.width > 0, imageSize.height > 0,
+              containerSize.width > 0, containerSize.height > 0 else {
+            return CGRect(origin: .zero, size: containerSize)
+        }
+        let scale = min(containerSize.width / imageSize.width, containerSize.height / imageSize.height)
+        let width = imageSize.width * scale
+        let height = imageSize.height * scale
+        return CGRect(
+            x: (containerSize.width - width) / 2,
+            y: (containerSize.height - height) / 2,
+            width: width,
+            height: height
         )
     }
 
@@ -457,6 +1055,18 @@ private struct PhotoComparePane: View {
             exifSummary = loaded.1
             errorText = nil
             ensureAnalysisIfNeeded()
+            if showFocusLoupe { refreshLoupePatch() }
+            if focusResult == nil {
+                let current = loaded.0
+                Task {
+                    if let res = await PhotoFocusSharpnessAnalyzer.analyze(current) {
+                        focusResult = res
+                        localLoupePoint = res.normalizedFocusPoint
+                        onFocusDetected(res.normalizedFocusPoint)
+                        if showFocusLoupe { refreshLoupePatch() }
+                    }
+                }
+            }
         } catch {
             guard !Task.isCancelled else { return }
             errorText = error.localizedDescription

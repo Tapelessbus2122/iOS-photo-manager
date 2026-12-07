@@ -1509,6 +1509,15 @@ final class MotorsportLibrary: ObservableObject {
         try updateMetadata(for: [photoID]) { $0.rejected.toggle() }
     }
 
+    func setRejected(_ rejected: Bool, for photoID: String) throws {
+        try updateMetadata(for: [photoID]) { $0.rejected = rejected }
+    }
+
+    func setRejected(_ rejected: Bool, for photoIDs: Set<String>) throws {
+        guard !photoIDs.isEmpty else { return }
+        try updateMetadata(for: photoIDs) { $0.rejected = rejected }
+    }
+
     func applyTags(_ metadata: MotorsportPhotoMetadata,
                    to photoIDs: Set<String>,
                    preservingEmptyFields: Bool) throws {

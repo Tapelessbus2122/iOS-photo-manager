@@ -752,6 +752,7 @@ struct GearItem: Identifiable, Codable, Hashable, Sendable {
     var purchaseDate: Date? = nil
     var purchasePrice: Double? = nil
     var currencyCode: String = "USD"
+    var batteryUnits: [GearBatteryUnit] = []
 
     init(id: UUID = UUID(),
          name: String,
@@ -766,7 +767,8 @@ struct GearItem: Identifiable, Codable, Hashable, Sendable {
          serialNumber: String = "",
          purchaseDate: Date? = nil,
          purchasePrice: Double? = nil,
-         currencyCode: String = "USD") {
+         currencyCode: String = "USD",
+         batteryUnits: [GearBatteryUnit] = []) {
         self.id = id
         self.name = name
         self.category = category
@@ -782,6 +784,7 @@ struct GearItem: Identifiable, Codable, Hashable, Sendable {
         self.purchasePrice = purchasePrice.flatMap { $0 >= 0 ? $0 : nil }
         let trimmedCurrency = currencyCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         self.currencyCode = trimmedCurrency.isEmpty ? "USD" : trimmedCurrency
+        self.batteryUnits = batteryUnits
     }
 
     init(from decoder: Decoder) throws {
@@ -803,6 +806,7 @@ struct GearItem: Identifiable, Codable, Hashable, Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .uppercased()
         currencyCode = decodedCurrency.isEmpty ? "USD" : decodedCurrency
+        batteryUnits = try c.decodeIfPresent([GearBatteryUnit].self, forKey: .batteryUnits) ?? []
     }
 
     var totalInsuredValue: Double {
@@ -1336,6 +1340,7 @@ final class GearPlannerStore: ObservableObject {
     func upsertInventoryItem(_ item: GearItem) {
         let trimmed = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        let existingIndex = inventory.firstIndex(where: { $0.id == item.id })
         var normalized = item
         normalized.name = trimmed
         normalized.brand = item.brand.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1346,13 +1351,175 @@ final class GearPlannerStore: ObservableObject {
         normalized.purchasePrice = item.purchasePrice.flatMap { $0 >= 0 ? $0 : nil }
         let trimmedCurrency = item.currencyCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         normalized.currencyCode = trimmedCurrency.isEmpty ? "USD" : trimmedCurrency
-        if let index = inventory.firstIndex(where: { $0.id == normalized.id }) {
+        if normalized.isTrackablePowerItem {
+            let sourceUnits = normalized.batteryUnits.isEmpty
+                ? (existingIndex.map { inventory[$0].batteryUnits } ?? [])
+                : normalized.batteryUnits
+            normalized.batteryUnits = PowerChargeCalculator.synchronizedUnits(
+                sourceUnits,
+                quantity: normalized.defaultQuantity
+            )
+        } else {
+            normalized.batteryUnits = []
+        }
+        if let index = existingIndex {
             inventory[index] = normalized
         } else {
             inventory.append(normalized)
         }
         sortInventory()
         persist()
+    }
+
+    // MARK: - Power & Battery Charge Tracking
+
+    var trackablePowerItems: [GearItem] {
+        inventory.filter(\.isTrackablePowerItem)
+    }
+
+    var cameraBatteryItems: [GearItem] {
+        trackablePowerItems.filter { !$0.isPowerBank }
+    }
+
+    var powerBankItems: [GearItem] {
+        trackablePowerItems.filter(\.isPowerBank)
+    }
+
+    func linkedLockerItem(for entry: GearChecklistEntry) -> GearItem? {
+        if let gearItemID = entry.gearItemID,
+           let byID = inventory.first(where: { $0.id == gearItemID }) {
+            return byID
+        }
+        let targetName = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetName.isEmpty else { return nil }
+        return inventory.first {
+            $0.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                .localizedCaseInsensitiveCompare(targetName) == .orderedSame
+        }
+    }
+
+    func updateBatteryUnit(
+        itemID: UUID,
+        unitIndex: Int,
+        chargePercent: Int,
+        label: String? = nil,
+        markChargedNow: Bool? = nil
+    ) {
+        guard let itemIndex = inventory.firstIndex(where: { $0.id == itemID }),
+              inventory[itemIndex].isTrackablePowerItem else { return }
+        var units = PowerChargeCalculator.synchronizedUnits(
+            inventory[itemIndex].batteryUnits,
+            quantity: inventory[itemIndex].defaultQuantity
+        )
+        guard units.indices.contains(unitIndex) else { return }
+
+        let oldPercent = units[unitIndex].chargePercent
+        let clampedPercent = min(100, max(0, chargePercent))
+        units[unitIndex].chargePercent = clampedPercent
+
+        if let label {
+            let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedLabel.isEmpty {
+                units[unitIndex].label = trimmedLabel
+            }
+        }
+
+        let shouldMarkNow = markChargedNow ?? (clampedPercent > oldPercent || clampedPercent == 100)
+        if shouldMarkNow {
+            units[unitIndex].lastChargedAt = Date()
+        }
+
+        inventory[itemIndex].batteryUnits = units
+        persist()
+    }
+
+    func updateBatteryUnitByRemainingMAh(
+        itemID: UUID,
+        unitIndex: Int,
+        remainingMAh: Int
+    ) {
+        guard let item = inventory.first(where: { $0.id == itemID }),
+              let capacityMAh = item.unitCapacityMAh, capacityMAh > 0 else { return }
+        let percent = PowerChargeCalculator.percent(forRemainingMAh: remainingMAh, capacityMAh: capacityMAh)
+        updateBatteryUnit(itemID: itemID, unitIndex: unitIndex, chargePercent: percent)
+    }
+
+    func chargeAllUnitsToFull(itemID: UUID) {
+        guard let itemIndex = inventory.firstIndex(where: { $0.id == itemID }),
+              inventory[itemIndex].isTrackablePowerItem else { return }
+        let now = Date()
+        var units = PowerChargeCalculator.synchronizedUnits(
+            inventory[itemIndex].batteryUnits,
+            quantity: inventory[itemIndex].defaultQuantity
+        )
+        for index in units.indices {
+            units[index].chargePercent = 100
+            units[index].lastChargedAt = now
+        }
+        inventory[itemIndex].batteryUnits = units
+        persist()
+    }
+
+    func chargeAllPowerGearToFull() {
+        let now = Date()
+        var changed = false
+        for itemIndex in inventory.indices where inventory[itemIndex].isTrackablePowerItem {
+            var units = PowerChargeCalculator.synchronizedUnits(
+                inventory[itemIndex].batteryUnits,
+                quantity: inventory[itemIndex].defaultQuantity
+            )
+            for unitIndex in units.indices {
+                units[unitIndex].chargePercent = 100
+                units[unitIndex].lastChargedAt = now
+            }
+            inventory[itemIndex].batteryUnits = units
+            changed = true
+        }
+        if changed {
+            persist()
+        }
+    }
+
+    @discardableResult
+    func topUpCameraBattery(
+        targetItemID: UUID,
+        targetUnitIndex: Int,
+        fromPowerBankItemID: UUID,
+        sourceUnitIndex: Int,
+        efficiency: Double = PowerChargeCalculator.defaultPowerBankEfficiency
+    ) -> PowerTopUpOutcome? {
+        guard targetItemID != fromPowerBankItemID || targetUnitIndex != sourceUnitIndex,
+              let sourceIndex = inventory.firstIndex(where: { $0.id == fromPowerBankItemID }),
+              let targetIndex = inventory.firstIndex(where: { $0.id == targetItemID }) else {
+            return nil
+        }
+
+        var sourceUnits = inventory[sourceIndex].resolvedBatteryUnits
+        var targetUnits = inventory[targetIndex].resolvedBatteryUnits
+        guard sourceUnits.indices.contains(sourceUnitIndex),
+              targetUnits.indices.contains(targetUnitIndex) else {
+            return nil
+        }
+
+        guard let outcome = PowerChargeCalculator.topUpTransfer(
+            sourceSpecs: inventory[sourceIndex].specs,
+            sourceCurrentPercent: sourceUnits[sourceUnitIndex].chargePercent,
+            targetSpecs: inventory[targetIndex].specs,
+            targetCurrentPercent: targetUnits[targetUnitIndex].chargePercent,
+            efficiency: efficiency
+        ) else {
+            return nil
+        }
+
+        sourceUnits[sourceUnitIndex].chargePercent = outcome.newSourcePercent
+        targetUnits[targetUnitIndex].chargePercent = outcome.newTargetPercent
+        if outcome.newTargetPercent > 0 && outcome.targetMAhAdded >= 0 {
+            targetUnits[targetUnitIndex].lastChargedAt = Date()
+        }
+        inventory[sourceIndex].batteryUnits = sourceUnits
+        inventory[targetIndex].batteryUnits = targetUnits
+        persist()
+        return outcome
     }
 
     func deleteInventoryItem(id: UUID) {

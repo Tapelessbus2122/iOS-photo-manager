@@ -45,12 +45,17 @@ struct GearPlannerView: View {
     @State private var showAddLockerItem = false
     @State private var showAddDatabaseEntry = false
     @State private var showFieldCalculators = false
+    @State private var showPowerChargeDashboard = false
     @State private var activeListID: UUID?
     @State private var showExporter = false
     @State private var exportURL: URL?
     @State private var showImporter = false
     @State private var statusAlertTitle = "Gear Planner"
     @State private var statusAlertMessage: String?
+
+    private var hasLowPowerGear: Bool {
+        gearPlanner.trackablePowerItems.contains { $0.lowChargeUnitCount > 0 }
+    }
 
     var body: some View {
         ScrollView {
@@ -83,6 +88,14 @@ struct GearPlannerView: View {
             AppSettingsToolbar()
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
+                    showPowerChargeDashboard = true
+                } label: {
+                    Image(systemName: hasLowPowerGear ? "battery.25" : "battery.100.bolt")
+                        .foregroundStyle(hasLowPowerGear ? Color.orange : Theme.accent)
+                }
+                .accessibilityLabel("Power and Battery Charge")
+
+                Button {
                     showFieldCalculators = true
                 } label: {
                     Image(systemName: "function")
@@ -105,6 +118,11 @@ struct GearPlannerView: View {
                         showAddDatabaseEntry = true
                     } label: {
                         Label("Add to Gear Database", systemImage: "tray.full")
+                    }
+                    Button {
+                        showPowerChargeDashboard = true
+                    } label: {
+                        Label("Power & Battery Charge", systemImage: "battery.100.bolt")
                     }
                     Button {
                         showFieldCalculators = true
@@ -154,6 +172,9 @@ struct GearPlannerView: View {
             NewPackingListSheet(initialTemplate: preselectedTemplate) { created in
                 activeListID = created.id
             }
+        }
+        .sheet(isPresented: $showPowerChargeDashboard) {
+            PowerChargeDashboardSheet()
         }
         .sheet(isPresented: $showFieldCalculators) {
             FieldCalculatorsSheet()
@@ -515,8 +536,27 @@ struct GearPlannerView: View {
                                                 }
                                                 .font(.system(size: 11, design: .rounded))
                                                 .foregroundStyle(Theme.textSecondary)
+
+                                                if item.isTrackablePowerItem {
+                                                    let status = BatteryChargeStatus(chargePercent: item.lowestChargePercent)
+                                                    HStack(spacing: 6) {
+                                                        Pill(text: item.chargeSummaryText, tone: status.color)
+                                                    }
+                                                    .padding(.top, 2)
+                                                }
                                             }
                                             Spacer()
+                                            if item.isTrackablePowerItem {
+                                                Button {
+                                                    showPowerChargeDashboard = true
+                                                } label: {
+                                                    Image(systemName: BatteryChargeStatus(chargePercent: item.lowestChargePercent).symbol)
+                                                        .font(.system(size: 15))
+                                                        .foregroundStyle(BatteryChargeStatus(chargePercent: item.lowestChargePercent).color)
+                                                        .padding(6)
+                                                }
+                                                .buttonStyle(.plain)
+                                            }
                                             Image(systemName: "pencil")
                                                 .font(.system(size: 12))
                                                 .foregroundStyle(Theme.textSecondary)
@@ -658,6 +698,7 @@ struct GearPackingChecklistDetailView: View {
     @State private var showKitIntelligence = true
     @State private var showSunLightPlanner = false
     @State private var showFieldCalculators = false
+    @State private var showPowerChargeDashboard = false
 
     private var list: GearPackingList? {
         gearPlanner.lists.first { $0.id == listID }
@@ -670,25 +711,41 @@ struct GearPackingChecklistDetailView: View {
                     VStack(alignment: .leading, spacing: 16) {
                         summaryCard(list)
                         sunAndLightCard(list)
-                        Button {
-                            showFieldCalculators = true
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "camera.aperture")
-                                    .foregroundStyle(Theme.accent)
-                                Text("Field Calculators (Panning, Framing, DoF, ND, Astro)")
-                                    .font(.system(size: 12, weight: .semibold, design: .rounded))
-                                    .foregroundStyle(Theme.textPrimary)
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(Theme.textSecondary)
+                        HStack(spacing: 10) {
+                            Button {
+                                showPowerChargeDashboard = true
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "battery.100.bolt")
+                                        .foregroundStyle(Theme.accent)
+                                    Text("Power & Charge")
+                                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                        .foregroundStyle(Theme.textPrimary)
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 11)
+                                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 11)
-                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
+                            .buttonStyle(.plain)
+
+                            Button {
+                                showFieldCalculators = true
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "camera.aperture")
+                                        .foregroundStyle(Theme.accent)
+                                    Text("Calculators")
+                                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                        .foregroundStyle(Theme.textPrimary)
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 11)
+                                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                         kitIntelligenceCard(list)
 
                         Picker("Filter", selection: $filter) {
@@ -782,6 +839,11 @@ struct GearPackingChecklistDetailView: View {
                                 Label("Sun & Light Planner", systemImage: "sun.horizon")
                             }
                             Button {
+                                showPowerChargeDashboard = true
+                            } label: {
+                                Label("Power & Battery Charge", systemImage: "battery.100.bolt")
+                            }
+                            Button {
                                 showFieldCalculators = true
                             } label: {
                                 Label("Field Calculators", systemImage: "camera.aperture")
@@ -849,6 +911,9 @@ struct GearPackingChecklistDetailView: View {
                             aimBearingDegrees: aimBearing
                         )
                     }
+                }
+                .sheet(isPresented: $showPowerChargeDashboard) {
+                    PowerChargeDashboardSheet()
                 }
                 .sheet(isPresented: $showFieldCalculators) {
                     FieldCalculatorsSheet(
@@ -1208,7 +1273,11 @@ struct GearPackingChecklistDetailView: View {
 
     @ViewBuilder
     private func kitIntelligenceCard(_ list: GearPackingList) -> some View {
-        let report = GearKitAnalyzer.analyze(list: list, lightContext: lightContext(for: list))
+        let report = GearKitAnalyzer.analyze(
+            list: list,
+            inventory: gearPlanner.inventory,
+            lightContext: lightContext(for: list)
+        )
         if !list.entries.isEmpty && (!report.issues.isEmpty || !report.capacityEstimates.isEmpty) {
             Card(padding: 14) {
                 VStack(alignment: .leading, spacing: 10) {
@@ -1351,6 +1420,17 @@ struct GearPackingChecklistDetailView: View {
                 }
                 .font(.system(size: 11, design: .rounded))
                 .foregroundStyle(Theme.textSecondary)
+
+                if let linked = gearPlanner.linkedLockerItem(for: entry), linked.isTrackablePowerItem {
+                    let status = BatteryChargeStatus(chargePercent: linked.lowestChargePercent)
+                    Button {
+                        showPowerChargeDashboard = true
+                    } label: {
+                        Pill(text: linked.chargeSummaryText, tone: status.color)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 2)
+                }
             }
             .contentShape(Rectangle())
             .onTapGesture {
@@ -1854,7 +1934,8 @@ private struct GearLockerItemEditorSheet: View {
                             serialNumber: serialNumber,
                             purchaseDate: hasPurchaseDate ? purchaseDate : nil,
                             purchasePrice: price,
-                            currencyCode: currencyCode
+                            currencyCode: currencyCode,
+                            batteryUnits: item?.batteryUnits ?? []
                         )
                         gearPlanner.upsertInventoryItem(updated)
                         dismiss()

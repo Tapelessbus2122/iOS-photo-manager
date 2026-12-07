@@ -5,6 +5,7 @@ import MapKit
 private enum MotorsportFilter: String, CaseIterable, Identifiable {
     case all = "All"
     case keepers = "Keepers"
+    case hideRejected = "Hide Rejects"
     case rejects = "Rejects"
     case unrated = "Unrated"
 
@@ -169,6 +170,8 @@ struct MotorsportView: View {
                 return true
             case .keepers:
                 return !photo.metadata.rejected && photo.metadata.rating >= 3
+            case .hideRejected:
+                return !photo.metadata.rejected
             case .rejects:
                 return photo.metadata.rejected
             case .unrated:
@@ -463,7 +466,7 @@ struct MotorsportView: View {
             MotorsportRenameSheet(photoIDs: selectedPhotoIDs)
         }
         .sheet(isPresented: $showComparison) {
-            MotorsportComparisonView(photos: Array(selectedPhotos.prefix(2)))
+            MotorsportComparisonView(photos: selectedPhotos)
         }
         .sheet(isPresented: $showTracksideMap) {
             MotorsportTracksideMapView(photoIDs: selectedPhotoIDs)
@@ -1243,15 +1246,19 @@ struct MotorsportView: View {
                     .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.surfaceRaised))
             }
 
-            if selectedPhotoIDs.count == 2 {
+            if selectedPhotoIDs.count >= 2 {
                 Button {
                     showComparison = true
                 } label: {
-                    Image(systemName: "rectangle.split.2x1")
-                        .foregroundStyle(Color.black.opacity(0.86))
-                        .padding(.vertical, 11)
-                        .padding(.horizontal, 14)
-                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.accent))
+                    HStack(spacing: 4) {
+                        Image(systemName: selectedPhotoIDs.count >= 4 ? "square.grid.2x2" : "rectangle.split.2x1")
+                        Text("\(selectedPhotoIDs.count)")
+                            .font(.system(size: 11, weight: .bold, design: .rounded).monospacedDigit())
+                    }
+                    .foregroundStyle(Color.black.opacity(0.86))
+                    .padding(.vertical, 11)
+                    .padding(.horizontal, 12)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.accent))
                 }
             }
         }
@@ -1913,6 +1920,7 @@ private struct MotorsportRenameSheet: View {
 }
 
 private struct MotorsportComparisonView: View {
+    @EnvironmentObject private var library: MotorsportLibrary
     let photos: [MotorsportPhoto]
 
     private var compareItems: [RemoteItem] {
@@ -1927,9 +1935,27 @@ private struct MotorsportComparisonView: View {
 
     var body: some View {
         NavigationStack {
-            PhotoCompareView(items: compareItems,
-                             location: .local,
-                             title: "Compare Frames")
+            PhotoCompareView(
+                items: compareItems,
+                location: .local,
+                title: "Compare Frames",
+                annotationLookup: { item in
+                    if let photo = library.photos.first(where: { $0.url.path == item.path }) {
+                        return (photo.metadata.rating, photo.metadata.rejected)
+                    }
+                    return (0, false)
+                },
+                onApplyRating: { item, rating in
+                    if let photo = library.photos.first(where: { $0.url.path == item.path }) {
+                        try? library.setRating(rating, for: photo.id)
+                    }
+                },
+                onApplyRejected: { item, rejected in
+                    if let photo = library.photos.first(where: { $0.url.path == item.path }) {
+                        try? library.setRejected(rejected, for: photo.id)
+                    }
+                }
+            )
         }
     }
 }
@@ -1937,6 +1963,7 @@ private struct MotorsportComparisonView: View {
 private struct MotorsportSinglePhotoView: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var library: MotorsportLibrary
+    @ObservedObject private var cullingPrefs = PhotoCullingPreferences.shared
     let photoIDs: [String]
     let initialPhotoID: String
     let eventID: UUID?
@@ -1945,6 +1972,9 @@ private struct MotorsportSinglePhotoView: View {
     @State private var showHistogram = false
     @State private var showClipping = false
     @State private var showFocusPeaking = false
+    @State private var showFocusLoupe = false
+    @State private var undoToast: (message: String, photoID: String, previousRating: Int, previousRejected: Bool)?
+    @State private var undoDismissTask: Task<Void, Never>?
 
     init(photoIDs: [String], initialPhotoID: String, eventID: UUID?) {
         self.photoIDs = photoIDs
@@ -1971,18 +2001,50 @@ private struct MotorsportSinglePhotoView: View {
                                 photo: photo,
                                 showHistogram: showHistogram,
                                 showClipping: showClipping,
-                                showFocusPeaking: showFocusPeaking
+                                showFocusPeaking: showFocusPeaking,
+                                showFocusLoupe: showFocusLoupe
                             )
                             .gesture(DragGesture(minimumDistance: 35).onEnded { value in
+                                guard !showFocusLoupe else { return }
                                 if value.translation.width < -40 { move(by: 1) }
                                 if value.translation.width > 40 { move(by: -1) }
                             })
 
-                            PhotoOverlayControlsBar(
-                                showHistogram: $showHistogram,
-                                showClipping: $showClipping,
-                                showFocusPeaking: $showFocusPeaking
-                            )
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    PhotoOverlayControlsBar(
+                                        showHistogram: $showHistogram,
+                                        showClipping: $showClipping,
+                                        showFocusPeaking: $showFocusPeaking
+                                    )
+
+                                    Button {
+                                        showFocusLoupe.toggle()
+                                    } label: {
+                                        Label("Loupe", systemImage: "viewfinder.circle")
+                                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                            .foregroundStyle(showFocusLoupe ? Theme.accent : Theme.textSecondary)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(Capsule().fill(showFocusLoupe ? Theme.accentSoft : Theme.surfaceRaised))
+                                            .overlay(Capsule().strokeBorder(showFocusLoupe ? Theme.accent.opacity(0.55) : Color.white.opacity(0.06), lineWidth: 1))
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button {
+                                        cullingPrefs.autoAdvanceAfterCull.toggle()
+                                    } label: {
+                                        Label("Auto-Next", systemImage: cullingPrefs.autoAdvanceAfterCull ? "forward.fill" : "forward")
+                                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                            .foregroundStyle(cullingPrefs.autoAdvanceAfterCull ? Theme.accent : Theme.textSecondary)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(Capsule().fill(cullingPrefs.autoAdvanceAfterCull ? Theme.accentSoft : Theme.surfaceRaised))
+                                            .overlay(Capsule().strokeBorder(cullingPrefs.autoAdvanceAfterCull ? Theme.accent.opacity(0.55) : Color.white.opacity(0.06), lineWidth: 1))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
 
                             HStack {
                                 Button {
@@ -2009,7 +2071,7 @@ private struct MotorsportSinglePhotoView: View {
                             HStack(spacing: 8) {
                                 ForEach(0...5, id: \.self) { rating in
                                     Button {
-                                        perform { try library.setRating(rating, for: photo.id) }
+                                        applyQuickRating(rating, for: photo)
                                     } label: {
                                         Image(systemName: rating == 0
                                               ? "star.slash"
@@ -2025,7 +2087,7 @@ private struct MotorsportSinglePhotoView: View {
 
                             HStack(spacing: 12) {
                                 Button {
-                                    perform { try library.toggleRejected(for: photo.id) }
+                                    applyQuickRejectToggle(for: photo)
                                 } label: {
                                     Label(photo.metadata.rejected ? "Rejected" : "Reject",
                                           systemImage: photo.metadata.rejected ? "xmark.circle.fill" : "xmark.circle")
@@ -2050,6 +2112,21 @@ private struct MotorsportSinglePhotoView: View {
                                 .keyboardShortcut("c", modifiers: [])
                             }
                             .buttonStyle(.bordered)
+                            .background {
+                                HStack {
+                                    Button("Reject X") { applyQuickRejectToggle(for: photo) }
+                                        .keyboardShortcut("x", modifiers: [])
+                                    Button("Pick 4 Stars") { applyQuickRating(4, for: photo) }
+                                        .keyboardShortcut("p", modifiers: [])
+                                    Button("Toggle Loupe") { showFocusLoupe.toggle() }
+                                        .keyboardShortcut("l", modifiers: [])
+                                    Button("Toggle Auto Advance") { cullingPrefs.autoAdvanceAfterCull.toggle() }
+                                        .keyboardShortcut("u", modifiers: [])
+                                }
+                                .frame(width: 0, height: 0)
+                                .opacity(0.001)
+                                .accessibilityHidden(true)
+                            }
 
                             NavigationLink {
                                 PhotoReviewView(item: RemoteItem(name: photo.url.lastPathComponent,
@@ -2069,6 +2146,34 @@ private struct MotorsportSinglePhotoView: View {
                         }
                         .padding()
                     }
+                    .overlay(alignment: .top) {
+                        if let undoToast {
+                            HStack(spacing: 10) {
+                                Image(systemName: "arrow.uturn.backward.circle.fill")
+                                    .foregroundStyle(Theme.accent)
+                                Text(undoToast.message)
+                                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(Theme.textPrimary)
+                                Button("Undo") {
+                                    perform {
+                                        try library.setRating(undoToast.previousRating, for: undoToast.photoID)
+                                        try library.setRejected(undoToast.previousRejected, for: undoToast.photoID)
+                                    }
+                                    currentPhotoID = undoToast.photoID
+                                    undoDismissTask?.cancel()
+                                    self.undoToast = nil
+                                }
+                                .font(.system(size: 12, weight: .bold, design: .rounded))
+                                .foregroundStyle(Theme.accent)
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Theme.accent.opacity(0.45), lineWidth: 1))
+                            .padding(.top, 8)
+                        }
+                    }
                 } else {
                     ContentUnavailableView("Photo unavailable", systemImage: "photo")
                 }
@@ -2081,6 +2186,39 @@ private struct MotorsportSinglePhotoView: View {
                     Button("Done") { dismiss() }
                 }
             }
+        }
+    }
+
+    private func applyQuickRating(_ rating: Int, for photo: MotorsportPhoto) {
+        let prevRating = photo.metadata.rating
+        let prevRejected = photo.metadata.rejected
+        perform { try library.setRating(rating, for: photo.id) }
+        if cullingPrefs.autoAdvanceAfterCull {
+            let label = rating == 0 ? "Cleared rating" : "Rated \(rating)★"
+            advanceWithUndo(summary: label, photoID: photo.id, previousRating: prevRating, previousRejected: prevRejected)
+        }
+    }
+
+    private func applyQuickRejectToggle(for photo: MotorsportPhoto) {
+        let prevRating = photo.metadata.rating
+        let prevRejected = photo.metadata.rejected
+        perform { try library.toggleRejected(for: photo.id) }
+        if cullingPrefs.autoAdvanceAfterCull {
+            let label = !prevRejected ? "Rejected" : "Unrejected"
+            advanceWithUndo(summary: label, photoID: photo.id, previousRating: prevRating, previousRejected: prevRejected)
+        }
+    }
+
+    private func advanceWithUndo(summary: String, photoID: String, previousRating: Int, previousRejected: Bool) {
+        if let idx = photoIDs.firstIndex(of: photoID), photoIDs.indices.contains(idx + 1) {
+            currentPhotoID = photoIDs[idx + 1]
+        }
+        undoToast = (summary, photoID, previousRating, previousRejected)
+        undoDismissTask?.cancel()
+        undoDismissTask = Task {
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled else { return }
+            undoToast = nil
         }
     }
 
@@ -3036,8 +3174,19 @@ private struct MotorsportPinEditorSheet: View {
     }
 }
 
+private struct MotorsportBurstCompareSelection: Identifiable {
+    let id = UUID()
+    let photos: [MotorsportPhoto]
+}
+
+private struct MotorsportBurstUndoState {
+    let message: String
+    let previousRejectedByID: [String: Bool]
+}
+
 private struct MotorsportBurstAssistView: View {
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var library: MotorsportLibrary
     let photos: [MotorsportBurstInput]
 
     @State private var groupingInterval = 1.0
@@ -3045,11 +3194,33 @@ private struct MotorsportBurstAssistView: View {
     @State private var isAnalyzing = false
     @State private var analysisRequest = UUID()
     @State private var regroupTask: Task<Void, Never>?
+    @State private var compareSelection: MotorsportBurstCompareSelection?
+    @State private var pendingRejectGroup: (index: Int, group: MotorsportBurstGroup)?
+    @State private var undoState: MotorsportBurstUndoState?
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
+                    if let undoState {
+                        HStack(spacing: 10) {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(Theme.danger)
+                            Text(undoState.message)
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .foregroundStyle(Theme.textPrimary)
+                            Spacer()
+                            Button("Undo") {
+                                revertUndo(undoState)
+                            }
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                            .foregroundStyle(Theme.accent)
+                            .buttonStyle(.plain)
+                        }
+                        .padding(12)
+                        .background(Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: 12))
+                    }
+
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Group consecutive frames by capture-time gap.")
                             .font(.system(size: 13, weight: .medium, design: .rounded))
@@ -3085,6 +3256,9 @@ private struct MotorsportBurstAssistView: View {
                     } else {
                         ForEach(groups.indices, id: \.self) { index in
                             let group = groups[index]
+                            let burstPhotos = matchedPhotos(for: group)
+                            let nonWinners = nonWinnerIDs(in: group)
+
                             VStack(alignment: .leading, spacing: 10) {
                                 HStack {
                                     Text("Burst \(index + 1)")
@@ -3117,6 +3291,36 @@ private struct MotorsportBurstAssistView: View {
                                         .font(.system(size: 10, design: .rounded))
                                         .foregroundStyle(Theme.textSecondary)
                                 }
+
+                                if !burstPhotos.isEmpty {
+                                    HStack(spacing: 10) {
+                                        if burstPhotos.count >= 2 {
+                                            let targets = Array(burstPhotos.prefix(4))
+                                            Button {
+                                                compareSelection = MotorsportBurstCompareSelection(photos: targets)
+                                            } label: {
+                                                Label(burstPhotos.count > 4 ? "Compare Top 4" : "Compare All (\(burstPhotos.count))",
+                                                      systemImage: targets.count >= 4 ? "square.grid.2x2" : "rectangle.split.2x1")
+                                                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                            }
+                                            .buttonStyle(SecondaryButtonStyle())
+                                        }
+
+                                        if !nonWinners.isEmpty {
+                                            Button(role: .destructive) {
+                                                pendingRejectGroup = (index, group)
+                                            } label: {
+                                                Label("Reject Rest (\(nonWinners.count))", systemImage: "xmark.circle")
+                                                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                                    .foregroundStyle(Theme.danger)
+                                                    .padding(.vertical, 10)
+                                                    .padding(.horizontal, 12)
+                                                    .background(Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: 12))
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
                             }
                             .padding(14)
                             .background(Theme.surface, in: RoundedRectangle(cornerRadius: 14))
@@ -3133,6 +3337,31 @@ private struct MotorsportBurstAssistView: View {
                     Button("Done") { dismiss() }
                 }
             }
+            .sheet(item: $compareSelection) { selection in
+                MotorsportComparisonView(photos: selection.photos)
+            }
+            .alert(
+                "Reject \(pendingRejectGroup.map { nonWinnerIDs(in: $0.group).count } ?? 0) non-winning frames?",
+                isPresented: Binding(
+                    get: { pendingRejectGroup != nil },
+                    set: { if !$0 { pendingRejectGroup = nil } }
+                )
+            ) {
+                Button("Reject Non-Winners", role: .destructive) {
+                    if let target = pendingRejectGroup {
+                        rejectRest(in: target.group, burstNumber: target.index + 1)
+                    }
+                    pendingRejectGroup = nil
+                }
+                Button("Cancel", role: .cancel) {
+                    pendingRejectGroup = nil
+                }
+            } message: {
+                if let target = pendingRejectGroup {
+                    let topName = target.group.suggestedPhoto?.input.url.lastPathComponent ?? "Rank #1"
+                    Text("\(topName) stays kept in Burst \(target.index + 1). You can Undo immediately after.")
+                }
+            }
         }
         .task { await analyze() }
         .onChange(of: groupingInterval) { _, _ in
@@ -3143,6 +3372,46 @@ private struct MotorsportBurstAssistView: View {
                 guard !Task.isCancelled else { return }
                 await analyze()
             }
+        }
+    }
+
+    private func matchedPhotos(for group: MotorsportBurstGroup) -> [MotorsportPhoto] {
+        let byID = Dictionary(library.photos.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return group.photos.compactMap { byID[$0.id] }
+    }
+
+    private func nonWinnerIDs(in group: MotorsportBurstGroup) -> [String] {
+        let topID = group.suggestedPhoto?.id ?? group.photos.first?.id
+        return group.photos.map(\.id).filter { $0 != topID }
+    }
+
+    private func rejectRest(in group: MotorsportBurstGroup, burstNumber: Int) {
+        let ids = Set(nonWinnerIDs(in: group))
+        guard !ids.isEmpty else { return }
+        var previousStates: [String: Bool] = [:]
+        for photo in library.photos where ids.contains(photo.id) {
+            previousStates[photo.id] = photo.metadata.rejected
+        }
+        do {
+            try library.setRejected(true, for: ids)
+            undoState = MotorsportBurstUndoState(
+                message: "Rejected \(ids.count) frame\(ids.count == 1 ? "" : "s") in Burst \(burstNumber).",
+                previousRejectedByID: previousStates
+            )
+        } catch {
+            library.errorMessage = error.localizedDescription
+        }
+    }
+
+    private func revertUndo(_ state: MotorsportBurstUndoState) {
+        let toRestoreTrue = Set(state.previousRejectedByID.filter(\.value).keys)
+        let toRestoreFalse = Set(state.previousRejectedByID.filter { !$0.value }.keys)
+        do {
+            if !toRestoreTrue.isEmpty { try library.setRejected(true, for: toRestoreTrue) }
+            if !toRestoreFalse.isEmpty { try library.setRejected(false, for: toRestoreFalse) }
+            undoState = nil
+        } catch {
+            library.errorMessage = error.localizedDescription
         }
     }
 
@@ -3732,10 +4001,14 @@ private struct MotorsportPreviewTile: View {
     var showHistogram: Bool = false
     var showClipping: Bool = false
     var showFocusPeaking: Bool = false
+    var showFocusLoupe: Bool = false
 
     @State private var image: UIImage?
     @State private var isLoading = true
     @State private var analysis: PhotoAnalysisResult?
+    @State private var focusResult: PhotoFocusSharpnessResult?
+    @State private var loupePoint = CGPoint(x: 0.5, y: 0.5)
+    @State private var loupePatch: UIImage?
     @State private var isAnalyzing = false
 
     var body: some View {
@@ -3746,6 +4019,24 @@ private struct MotorsportPreviewTile: View {
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
+                if let focusResult {
+                    let tier = focusResult.qualityTier
+                    let color: Color = switch tier {
+                    case .sharp: Theme.success
+                    case .acceptable: .orange
+                    case .soft: Theme.danger
+                    }
+                    HStack(spacing: 3) {
+                        Image(systemName: focusResult.targetSource.symbol)
+                            .font(.system(size: 9))
+                        Text("\(tier.title) \(Int(focusResult.sharpnessScore.rounded()))")
+                            .font(.system(size: 10, weight: .bold, design: .rounded).monospacedDigit())
+                    }
+                    .foregroundStyle(color)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(color.opacity(0.14), in: Capsule())
+                }
                 if isAnalyzing {
                     ProgressView()
                         .controlSize(.mini)
@@ -3771,6 +4062,60 @@ private struct MotorsportPreviewTile: View {
                                     .resizable()
                                     .scaledToFit()
                                     .allowsHitTesting(false)
+                            }
+                        }
+                        .overlay {
+                            GeometryReader { geo in
+                                Color.clear
+                                    .contentShape(Rectangle())
+                                    .gesture(
+                                        DragGesture(minimumDistance: 0)
+                                            .onChanged { value in
+                                                guard showFocusLoupe, geo.size.width > 4, geo.size.height > 4 else { return }
+                                                let nx = min(0.92, max(0.08, value.location.x / geo.size.width))
+                                                let ny = min(0.92, max(0.08, value.location.y / geo.size.height))
+                                                loupePoint = CGPoint(x: nx, y: ny)
+                                                refreshLoupePatch()
+                                            }
+                                    )
+                                    .allowsHitTesting(showFocusLoupe)
+
+                                if showFocusLoupe {
+                                    Circle()
+                                        .strokeBorder(Theme.accent, lineWidth: 1.5)
+                                        .background(Circle().fill(Theme.accent.opacity(0.12)))
+                                        .frame(width: 26, height: 26)
+                                        .overlay(
+                                            Image(systemName: "plus")
+                                                .font(.system(size: 9, weight: .bold))
+                                                .foregroundStyle(Theme.accent)
+                                        )
+                                        .position(
+                                            x: loupePoint.x * geo.size.width,
+                                            y: loupePoint.y * geo.size.height
+                                        )
+                                        .allowsHitTesting(false)
+                                }
+                            }
+                        }
+                        .overlay(alignment: .topTrailing) {
+                            if showFocusLoupe, let loupePatch {
+                                ZStack {
+                                    Image(uiImage: loupePatch)
+                                        .resizable()
+                                        .interpolation(.none)
+                                        .frame(width: 100, height: 100)
+                                    Circle()
+                                        .strokeBorder(.white.opacity(0.7), lineWidth: 1)
+                                        .frame(width: 14, height: 14)
+                                }
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(Theme.accent, lineWidth: 1.5)
+                                )
+                                .padding(8)
+                                .allowsHitTesting(false)
                             }
                         }
                 } else if isLoading {
@@ -3804,6 +4149,8 @@ private struct MotorsportPreviewTile: View {
         .task(id: photo.id) {
             isLoading = true
             analysis = nil
+            focusResult = nil
+            loupePatch = nil
             isAnalyzing = false
             image = await Task.detached(priority: .utility) {
                 Thumbnails.load(url: photo.url, maxPixel: 1600)
@@ -3811,10 +4158,36 @@ private struct MotorsportPreviewTile: View {
             isLoading = false
             isAnalyzing = false
             ensureAnalysisIfNeeded()
+            if let loadedImage = image {
+                let expectedID = photo.id
+                Task {
+                    if let res = await PhotoFocusSharpnessAnalyzer.analyze(loadedImage), photo.id == expectedID {
+                        focusResult = res
+                        loupePoint = res.normalizedFocusPoint
+                        if showFocusLoupe { refreshLoupePatch() }
+                    }
+                }
+            }
         }
         .onChange(of: showHistogram) { _, _ in ensureAnalysisIfNeeded() }
         .onChange(of: showClipping) { _, _ in ensureAnalysisIfNeeded() }
         .onChange(of: showFocusPeaking) { _, _ in ensureAnalysisIfNeeded() }
+        .onChange(of: showFocusLoupe) { _, nowOn in
+            if nowOn { refreshLoupePatch() }
+        }
+    }
+
+    private func refreshLoupePatch() {
+        guard let image else {
+            loupePatch = nil
+            return
+        }
+        loupePatch = PhotoFocusSharpnessAnalyzer.cropLoupePatch(
+            from: image,
+            normalizedCenter: loupePoint,
+            outputPixelSize: 180,
+            magnification: 1.5
+        )
     }
 
     @MainActor

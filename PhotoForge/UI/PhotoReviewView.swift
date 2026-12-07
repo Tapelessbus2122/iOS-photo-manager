@@ -355,7 +355,10 @@ struct PhotoReviewPager: View {
     let gpxClockOffset: TimeInterval
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @ObservedObject private var pairingPrefs = PhotoPairingPreferences.shared
     @State private var selectedItemID: String
+    @State private var undoToast: (message: String, targetItemID: String, previousAnnotation: PhotoAnnotation)?
+    @State private var undoDismissTask: Task<Void, Never>?
 
     init(items: [RemoteItem],
          selectedItemID: String,
@@ -390,7 +393,10 @@ struct PhotoReviewPager: View {
                                     location: location,
                                     gpxEventID: gpxEventID,
                                     gpxClockOffset: gpxClockOffset,
-                                    showsToolbar: true)
+                                    showsToolbar: true,
+                                    onAutoAdvanceAfterCull: { prev, summary in
+                                        handleAutoAdvance(previousAnnotation: prev, summary: summary, for: activeItem.id)
+                                    })
                         .id(activeItem.id)
 
                     Divider().background(Theme.divider)
@@ -419,19 +425,89 @@ struct PhotoReviewPager: View {
                                         location: location,
                                         gpxEventID: gpxEventID,
                                         gpxClockOffset: gpxClockOffset,
-                                        showsToolbar: selectedItemID == item.id)
+                                        showsToolbar: selectedItemID == item.id,
+                                        onAutoAdvanceAfterCull: { prev, summary in
+                                            handleAutoAdvance(previousAnnotation: prev, summary: summary, for: item.id)
+                                        })
                             .tag(item.id)
                     }
                 }
                 .tabViewStyle(.page(indexDisplayMode: .never))
             }
         }
+        .overlay(alignment: .top) {
+            if let undoToast {
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.uturn.backward.circle.fill")
+                        .foregroundStyle(Theme.accent)
+                    Text(undoToast.message)
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Theme.textPrimary)
+                    Button("Undo") {
+                        performUndoToast()
+                    }
+                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                    .foregroundStyle(Theme.accent)
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(Theme.accent.opacity(0.45), lineWidth: 1))
+                .padding(.top, 8)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: undoToast != nil)
     }
 
     private func moveSelection(by offset: Int) {
         let next = currentIndex + offset
         guard items.indices.contains(next) else { return }
         selectedItemID = items[next].id
+    }
+
+    private func handleAutoAdvance(previousAnnotation: PhotoAnnotation, summary: String, for itemID: String) {
+        if let idx = items.firstIndex(where: { $0.id == itemID }) {
+            let nextIndex = idx + 1
+            if items.indices.contains(nextIndex) {
+                selectedItemID = items[nextIndex].id
+            }
+        }
+        undoToast = (summary, itemID, previousAnnotation)
+        undoDismissTask?.cancel()
+        undoDismissTask = Task {
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled else { return }
+            undoToast = nil
+        }
+    }
+
+    private func performUndoToast() {
+        guard let toast = undoToast,
+              let targetItem = items.first(where: { $0.id == toast.targetItemID }) else {
+            undoToast = nil
+            return
+        }
+        var batch: [(item: RemoteItem, annotation: PhotoAnnotation)] = [(targetItem, toast.previousAnnotation)]
+        let siblings = RawCompanionPairer.siblingItems(
+            for: [targetItem],
+            in: items,
+            enabled: pairingPrefs.groupRawCompanionPairs,
+            folderPath: { RemotePath.parent(of: $0.path) },
+            filename: \.name,
+            isDirectory: \.isDirectory
+        ).filter { $0.id != targetItem.id }
+        for sibling in siblings {
+            var siblingAnn = PhotoAnnotationStore.annotation(for: sibling, in: location)
+            siblingAnn.rating = toast.previousAnnotation.rating
+            siblingAnn.rejected = toast.previousAnnotation.rejected
+            batch.append((sibling, siblingAnn))
+        }
+        try? PhotoAnnotationStore.save(batch, in: location)
+        selectedItemID = toast.targetItemID
+        undoDismissTask?.cancel()
+        undoToast = nil
     }
 }
 
@@ -614,20 +690,30 @@ struct PhotoReviewView: View {
     @State private var showHistogram = false
     @State private var showClipping = false
     @State private var showFocusPeaking = false
+    @State private var showFocusLoupe = false
     @State private var analysis: PhotoAnalysisResult?
+    @State private var focusResult: PhotoFocusSharpnessResult?
+    @State private var loupePoint = CGPoint(x: 0.5, y: 0.5)
+    @State private var loupePatch: UIImage?
+    @State private var zoomTargetPoint: CGPoint?
     @State private var isAnalyzing = false
     @FocusState private var isEditingTextField: Bool
+    @ObservedObject private var cullingPrefs = PhotoCullingPreferences.shared
+
+    let onAutoAdvanceAfterCull: ((PhotoAnnotation, String) -> Void)?
 
     init(item: RemoteItem,
          location: StorageLocation,
          gpxEventID: UUID? = nil,
          gpxClockOffset: TimeInterval = 0,
-         showsToolbar: Bool = true) {
+         showsToolbar: Bool = true,
+         onAutoAdvanceAfterCull: ((PhotoAnnotation, String) -> Void)? = nil) {
         self.item = item
         self.location = location
         self.gpxEventID = gpxEventID
         self.gpxClockOffset = gpxClockOffset
         self.showsToolbar = showsToolbar
+        self.onAutoAdvanceAfterCull = onAutoAdvanceAfterCull
     }
 
     private var isRawPhoto: Bool {
@@ -701,6 +787,7 @@ struct PhotoReviewView: View {
         .fullScreenCover(isPresented: $showZoomViewer, onDismiss: {
             zoomImage = nil
             zoomLoadError = nil
+            zoomTargetPoint = nil
         }) {
             if let zoomImage {
                 ZoomablePhotoView(
@@ -708,7 +795,8 @@ struct PhotoReviewView: View {
                     showHistogram: $showHistogram,
                     showClipping: $showClipping,
                     showFocusPeaking: $showFocusPeaking,
-                    initialAnalysis: analysis
+                    initialAnalysis: analysis,
+                    initialNormalizedFocusPoint: zoomTargetPoint
                 )
             } else {
                 ZStack(alignment: .topTrailing) {
@@ -811,12 +899,18 @@ struct PhotoReviewView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 14))
 
                 if activeCanvasImage != nil {
-                    PhotoOverlayControlsBar(
-                        showHistogram: $showHistogram,
-                        showClipping: $showClipping,
-                        showFocusPeaking: $showFocusPeaking,
-                        isAnalyzing: isAnalyzing
-                    )
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            PhotoOverlayControlsBar(
+                                showHistogram: $showHistogram,
+                                showClipping: $showClipping,
+                                showFocusPeaking: $showFocusPeaking,
+                                isAnalyzing: isAnalyzing
+                            )
+
+                            triageOverlayControls
+                        }
+                    }
                     if showHistogram, let histogram = analysis?.histogram {
                         RGBHistogramView(histogram: histogram)
                     }
@@ -917,6 +1011,8 @@ struct PhotoReviewView: View {
                                     isAnalyzing: isAnalyzing
                                 )
 
+                                triageOverlayControls
+
                                 Spacer(minLength: 0)
 
                                 if let saveMessage {
@@ -972,35 +1068,158 @@ struct PhotoReviewView: View {
     }
 
     @ViewBuilder
+    private var triageOverlayControls: some View {
+        HStack(spacing: 8) {
+            if let focusResult {
+                let tier = focusResult.qualityTier
+                let tone = sharpnessTierColor(tier)
+                HStack(spacing: 4) {
+                    Image(systemName: focusResult.targetSource.symbol)
+                        .font(.system(size: 10))
+                    Text("\(tier.title) \(Int(focusResult.sharpnessScore.rounded()))")
+                        .font(.system(size: 11, weight: .bold, design: .rounded).monospacedDigit())
+                }
+                .foregroundStyle(tone)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(tone.opacity(0.14), in: Capsule())
+            }
+
+            Button {
+                showFocusLoupe.toggle()
+                if showFocusLoupe { refreshLoupePatch() }
+            } label: {
+                Label("Loupe", systemImage: showFocusLoupe ? "viewfinder.circle.fill" : "viewfinder.circle")
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(showFocusLoupe ? Theme.accent : Theme.textSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(showFocusLoupe ? Theme.accentSoft : Theme.surfaceRaised))
+                    .overlay(Capsule().strokeBorder(showFocusLoupe ? Theme.accent.opacity(0.55) : Color.white.opacity(0.06), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                openSubjectZoom()
+            } label: {
+                Label("1:1 Subject", systemImage: "scope")
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Theme.textPrimary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(Theme.surfaceRaised))
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.06), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+
+            if onAutoAdvanceAfterCull != nil {
+                Button {
+                    cullingPrefs.autoAdvanceAfterCull.toggle()
+                } label: {
+                    Label("Auto-Next", systemImage: cullingPrefs.autoAdvanceAfterCull ? "forward.fill" : "forward")
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundStyle(cullingPrefs.autoAdvanceAfterCull ? Theme.accent : Theme.textSecondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(cullingPrefs.autoAdvanceAfterCull ? Theme.accentSoft : Theme.surfaceRaised))
+                        .overlay(Capsule().strokeBorder(cullingPrefs.autoAdvanceAfterCull ? Theme.accent.opacity(0.55) : Color.white.opacity(0.06), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    @ViewBuilder
     private func photoCanvas(minHeight: CGFloat, expandToFill: Bool) -> some View {
         if let canvasImage = activeCanvasImage {
             ZStack {
-                Button {
-                    openZoomViewer()
-                } label: {
-                    Image(uiImage: canvasImage)
-                        .resizable()
-                        .scaledToFit()
-                        .overlay {
-                            if !isHoldingOriginal && showClipping, let clipping = analysis?.clippingOverlay {
-                                Image(uiImage: clipping)
-                                    .resizable()
-                                    .scaledToFit()
+                Image(uiImage: canvasImage)
+                    .resizable()
+                    .scaledToFit()
+                    .overlay {
+                        if !isHoldingOriginal && showClipping, let clipping = analysis?.clippingOverlay {
+                            Image(uiImage: clipping)
+                                .resizable()
+                                .scaledToFit()
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .overlay {
+                        if !isHoldingOriginal && showFocusPeaking, let peaking = analysis?.focusPeakingOverlay {
+                            Image(uiImage: peaking)
+                                .resizable()
+                                .scaledToFit()
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .overlay {
+                        GeometryReader { geo in
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .gesture(
+                                    DragGesture(minimumDistance: showFocusLoupe ? 0 : 120)
+                                        .onChanged { value in
+                                            guard showFocusLoupe, geo.size.width > 4, geo.size.height > 4 else { return }
+                                            let nx = min(0.92, max(0.08, value.location.x / geo.size.width))
+                                            let ny = min(0.92, max(0.08, value.location.y / geo.size.height))
+                                            loupePoint = CGPoint(x: nx, y: ny)
+                                            refreshLoupePatch()
+                                        }
+                                )
+                                .onTapGesture {
+                                    if !showFocusLoupe {
+                                        openZoomViewer()
+                                    }
+                                }
+
+                            if showFocusLoupe {
+                                Circle()
+                                    .strokeBorder(Theme.accent, lineWidth: 1.5)
+                                    .background(Circle().fill(Theme.accent.opacity(0.12)))
+                                    .frame(width: 26, height: 26)
+                                    .overlay(
+                                        Image(systemName: "plus")
+                                            .font(.system(size: 9, weight: .bold))
+                                            .foregroundStyle(Theme.accent)
+                                    )
+                                    .position(
+                                        x: loupePoint.x * geo.size.width,
+                                        y: loupePoint.y * geo.size.height
+                                    )
                                     .allowsHitTesting(false)
                             }
                         }
-                        .overlay {
-                            if !isHoldingOriginal && showFocusPeaking, let peaking = analysis?.focusPeakingOverlay {
-                                Image(uiImage: peaking)
-                                    .resizable()
-                                    .scaledToFit()
-                                    .allowsHitTesting(false)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: expandToFill ? .infinity : nil)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: expandToFill ? .infinity : nil)
+            }
+            .overlay(alignment: .topTrailing) {
+                if showFocusLoupe, let loupePatch {
+                    ZStack {
+                        Image(uiImage: loupePatch)
+                            .resizable()
+                            .interpolation(.none)
+                            .frame(width: 108, height: 108)
+                        Circle()
+                            .strokeBorder(.white.opacity(0.7), lineWidth: 1)
+                            .frame(width: 14, height: 14)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Theme.accent, lineWidth: 1.5)
+                    )
+                    .overlay(alignment: .bottomLeading) {
+                        Text(focusResult?.targetSource.title ?? "100%")
+                            .font(.system(size: 8, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(.black.opacity(0.68), in: Capsule())
+                            .padding(5)
+                    }
+                    .padding(10)
+                    .allowsHitTesting(false)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Zoom photo")
             }
             .overlay(alignment: .bottomTrailing) {
                 HStack(spacing: 8) {
@@ -1048,10 +1267,18 @@ struct PhotoReviewView: View {
             Button("Rate 4") { setQuickRating(4) }.keyboardShortcut("4", modifiers: [])
             Button("Rate 5") { setQuickRating(5) }.keyboardShortcut("5", modifiers: [])
             Button("Clear Rating") { clearRating() }.keyboardShortcut("0", modifiers: [])
+            Button("Pick 4 Stars") { setQuickRating(4) }.keyboardShortcut("p", modifiers: [])
             Button("Toggle Reject") { toggleQuickReject() }.keyboardShortcut("x", modifiers: [])
             Button("Histogram") { showHistogram.toggle() }.keyboardShortcut("h", modifiers: [])
             Button("Clipping") { showClipping.toggle() }.keyboardShortcut("c", modifiers: [])
             Button("Focus Peaking") { showFocusPeaking.toggle() }.keyboardShortcut("f", modifiers: [])
+            Button("Toggle Loupe") {
+                showFocusLoupe.toggle()
+                if showFocusLoupe { refreshLoupePatch() }
+            }.keyboardShortcut("l", modifiers: [])
+            Button("Toggle Auto Advance") {
+                cullingPrefs.autoAdvanceAfterCull.toggle()
+            }.keyboardShortcut("u", modifiers: [])
             Button("Adjust") {
                 if horizontalSizeClass == .regular {
                     showInspector = true
@@ -1074,7 +1301,18 @@ struct PhotoReviewView: View {
     private var cullingCard: some View {
         Card {
             VStack(alignment: .leading, spacing: 12) {
-                SectionLabel(text: "Cull")
+                HStack {
+                    SectionLabel(text: "Cull")
+                    Spacer()
+                    if onAutoAdvanceAfterCull != nil {
+                        Toggle("Auto-Next", isOn: $cullingPrefs.autoAdvanceAfterCull)
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                        Text("Auto-Next")
+                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
                 HStack(spacing: 8) {
                     ForEach(1...5, id: \.self) { rating in
                         Button {
@@ -1266,18 +1504,73 @@ struct PhotoReviewView: View {
     }
 
     private func setQuickRating(_ rating: Int) {
-        annotation.rating = annotation.rating == rating ? 0 : rating
+        let previous = annotation
+        let nextRating = annotation.rating == rating ? 0 : rating
+        annotation.rating = nextRating
+        if nextRating > 0 { annotation.rejected = false }
         saveAnnotation(silentMessage: true)
+        if cullingPrefs.autoAdvanceAfterCull {
+            let label = nextRating == 0 ? "Cleared rating" : "Rated \(nextRating)★"
+            onAutoAdvanceAfterCull?(previous, label)
+        }
     }
 
     private func clearRating() {
+        let previous = annotation
         annotation.rating = 0
         saveAnnotation(silentMessage: true)
+        if cullingPrefs.autoAdvanceAfterCull {
+            onAutoAdvanceAfterCull?(previous, "Cleared rating")
+        }
     }
 
     private func toggleQuickReject() {
+        let previous = annotation
         annotation.rejected.toggle()
         saveAnnotation(silentMessage: true)
+        if cullingPrefs.autoAdvanceAfterCull {
+            onAutoAdvanceAfterCull?(previous, annotation.rejected ? "Rejected" : "Unrejected")
+        }
+    }
+
+    private func openSubjectZoom() {
+        zoomTargetPoint = focusResult?.normalizedFocusPoint ?? loupePoint
+        openZoomViewer()
+    }
+
+    private func sharpnessTierColor(_ tier: SharpnessQualityTier) -> Color {
+        switch tier {
+        case .sharp: return Theme.success
+        case .acceptable: return .orange
+        case .soft: return Theme.danger
+        }
+    }
+
+    private func refreshLoupePatch() {
+        guard let canvasImage = activeCanvasImage else {
+            loupePatch = nil
+            return
+        }
+        loupePatch = PhotoFocusSharpnessAnalyzer.cropLoupePatch(
+            from: canvasImage,
+            normalizedCenter: loupePoint,
+            outputPixelSize: 180,
+            magnification: 1.5
+        )
+    }
+
+    @MainActor
+    private func refreshFocusAnalysis(for image: UIImage) {
+        let expectedID = item.id
+        Task {
+            let result = await PhotoFocusSharpnessAnalyzer.analyze(image)
+            guard !hasDisappeared, item.id == expectedID else { return }
+            focusResult = result
+            if let result {
+                loupePoint = result.normalizedFocusPoint
+                if showFocusLoupe { refreshLoupePatch() }
+            }
+        }
     }
 
     @MainActor
@@ -1325,6 +1618,8 @@ struct PhotoReviewView: View {
     private func loadPreview() async {
         isLoading = true
         analysis = nil
+        focusResult = nil
+        loupePatch = nil
         defer { isLoading = false }
         do {
             let url: URL
@@ -1342,6 +1637,7 @@ struct PhotoReviewView: View {
                 captureDate = loaded.2
                 exifCoordinate = loaded.3
                 updateGPXMatch()
+                refreshFocusAnalysis(for: loaded.0)
                 if !adjustments.isIdentity {
                     scheduleAdjustedPreviewRender(delayNanoseconds: 0)
                 } else {
@@ -1365,6 +1661,7 @@ struct PhotoReviewView: View {
             captureDate = loaded.2
             exifCoordinate = loaded.3
             updateGPXMatch()
+            refreshFocusAnalysis(for: loaded.0)
             if !adjustments.isIdentity {
                 scheduleAdjustedPreviewRender(delayNanoseconds: 0)
             } else {
@@ -1723,6 +2020,7 @@ private struct ZoomablePhotoView: View {
     @Binding var showClipping: Bool
     @Binding var showFocusPeaking: Bool
     let initialAnalysis: PhotoAnalysisResult?
+    let initialNormalizedFocusPoint: CGPoint?
 
     @Environment(\.dismiss) private var dismiss
     @State private var scale: CGFloat = 1
@@ -1731,17 +2029,20 @@ private struct ZoomablePhotoView: View {
     @State private var savedOffset: CGSize = .zero
     @State private var analysis: PhotoAnalysisResult?
     @State private var isAnalyzing = false
+    @State private var didApplyInitialFocusZoom = false
 
     init(image: UIImage,
          showHistogram: Binding<Bool> = .constant(false),
          showClipping: Binding<Bool> = .constant(false),
          showFocusPeaking: Binding<Bool> = .constant(false),
-         initialAnalysis: PhotoAnalysisResult? = nil) {
+         initialAnalysis: PhotoAnalysisResult? = nil,
+         initialNormalizedFocusPoint: CGPoint? = nil) {
         self.image = image
         _showHistogram = showHistogram
         _showClipping = showClipping
         _showFocusPeaking = showFocusPeaking
         self.initialAnalysis = initialAnalysis
+        self.initialNormalizedFocusPoint = initialNormalizedFocusPoint
         _analysis = State(initialValue: initialAnalysis)
     }
 
@@ -1850,12 +2151,41 @@ private struct ZoomablePhotoView: View {
                 }
                 .padding(.bottom, 24)
             }
+            .onAppear {
+                applyInitialFocusZoomIfNeeded(in: geometry.size)
+            }
         }
         .statusBarHidden()
         .task { ensureAnalysisIfNeeded() }
         .onChange(of: showHistogram) { _, _ in ensureAnalysisIfNeeded() }
         .onChange(of: showClipping) { _, _ in ensureAnalysisIfNeeded() }
         .onChange(of: showFocusPeaking) { _, _ in ensureAnalysisIfNeeded() }
+    }
+
+    private func applyInitialFocusZoomIfNeeded(in containerSize: CGSize) {
+        guard !didApplyInitialFocusZoom,
+              let point = initialNormalizedFocusPoint,
+              containerSize.width > 0, containerSize.height > 0,
+              image.size.width > 0, image.size.height > 0 else {
+            return
+        }
+        didApplyInitialFocusZoom = true
+        let fitScale = min(containerSize.width / image.size.width, containerSize.height / image.size.height)
+        let fitW = image.size.width * fitScale
+        let fitH = image.size.height * fitScale
+        let targetScale: CGFloat = 3.5
+        let maxX = max(0, (containerSize.width * (targetScale - 1)) / 2)
+        let maxY = max(0, (containerSize.height * (targetScale - 1)) / 2)
+        let rawX = (0.5 - point.x) * fitW * targetScale
+        let rawY = (0.5 - point.y) * fitH * targetScale
+        let clamped = CGSize(
+            width: max(-maxX, min(maxX, rawX)),
+            height: max(-maxY, min(maxY, rawY))
+        )
+        scale = targetScale
+        savedScale = targetScale
+        offset = clamped
+        savedOffset = clamped
     }
 
     @MainActor

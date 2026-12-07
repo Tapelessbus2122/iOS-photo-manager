@@ -100,7 +100,12 @@ enum GearMediaSlotFormat: String, CaseIterable, Hashable, Sendable {
 }
 
 enum GearKitAnalyzer {
-    static func analyze(list: GearPackingList, lightContext: GearKitLightContext? = nil) -> GearKitAnalysisReport {
+    static func analyze(
+        list: GearPackingList,
+        inventory: [GearItem] = [],
+        lightContext: GearKitLightContext? = nil,
+        now: Date = Date()
+    ) -> GearKitAnalysisReport {
         var issues: [GearKitIssue] = []
 
         let bodies = list.entries.filter { $0.category == .cameraBody }
@@ -113,6 +118,7 @@ enum GearKitAnalyzer {
         }
 
         analyzeBatteries(bodies: bodies, powerEntries: powerEntries, issues: &issues)
+        analyzeBatteryChargeReadiness(list: list, inventory: inventory, now: now, issues: &issues)
         analyzeLensMounts(bodies: bodies, lenses: lenses, issues: &issues)
         analyzeMediaAndReaders(bodies: bodies, cards: cards, readers: readers, issues: &issues)
         analyzeBurstSpeed(bodies: bodies, cards: cards, issues: &issues)
@@ -225,6 +231,89 @@ enum GearKitAnalyzer {
                         detail: "\(body.name) requires \(requiredModel), which does not fit packed batteries (\(packedNames))."
                     ))
                 }
+            }
+        }
+    }
+
+    private static func analyzeBatteryChargeReadiness(
+        list: GearPackingList,
+        inventory: [GearItem],
+        now: Date,
+        issues: inout [GearKitIssue]
+    ) {
+        let trackableInventory = inventory.filter(\.isTrackablePowerItem)
+        guard !trackableInventory.isEmpty else { return }
+
+        let powerEntries = list.entries.filter { $0.category == .power }
+        for entry in powerEntries {
+            let matchedItem: GearItem?
+            if let gearItemID = entry.gearItemID {
+                matchedItem = trackableInventory.first { $0.id == gearItemID }
+            } else {
+                let targetName = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                matchedItem = trackableInventory.first {
+                    $0.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                        .localizedCaseInsensitiveCompare(targetName) == .orderedSame
+                }
+            }
+            guard let item = matchedItem else { continue }
+
+            let units = item.resolvedBatteryUnits
+            guard !units.isEmpty else { continue }
+
+            let packedNeeded = min(max(1, entry.quantity), units.count)
+            let packedUnits = Array(units.sorted { $0.chargePercent > $1.chargePercent }.prefix(packedNeeded))
+            let readyCount = packedUnits.filter {
+                $0.chargePercent >= PowerChargeCalculator.lowChargeWarningThreshold
+            }.count
+
+            if readyCount < packedNeeded {
+                let unitCap = item.unitCapacityMAh
+                let remMAh = unitCap.map { cap in
+                    packedUnits.reduce(0) {
+                        $0 + (PowerChargeCalculator.remainingMAh(capacityMAh: cap, percent: $1.chargePercent) ?? 0)
+                    }
+                }
+                let ratedMAh = unitCap.map { $0 * packedNeeded }
+
+                let detail: String
+                if packedNeeded == 1, let single = packedUnits.first {
+                    if let rem = remMAh, let rated = ratedMAh, rated > 0 {
+                        detail = "Currently at \(single.chargePercent)% (\(PowerChargeCalculator.formattedInteger(rem)) / \(PowerChargeCalculator.formattedMAh(rated)) remaining). Top up before shoot."
+                    } else {
+                        detail = "Currently at \(single.chargePercent)% (below 80% ready threshold)."
+                    }
+                } else {
+                    if let rem = remMAh, let rated = ratedMAh, rated > 0 {
+                        detail = "Only \(readyCount) of \(packedNeeded) packed units ≥80% · \(PowerChargeCalculator.formattedInteger(rem)) / \(PowerChargeCalculator.formattedMAh(rated)) remaining."
+                    } else {
+                        detail = "Only \(readyCount) of \(packedNeeded) packed units are at ≥80%."
+                    }
+                }
+
+                issues.append(GearKitIssue(
+                    id: "power-low-\(entry.id.uuidString)",
+                    severity: .warning,
+                    title: "\(entry.name): low charge",
+                    detail: detail
+                ))
+            }
+
+            let staleUnits = packedUnits.filter {
+                PowerChargeCalculator.isStaleCharge(
+                    lastChargedAt: $0.lastChargedAt,
+                    chargePercent: $0.chargePercent,
+                    now: now
+                )
+            }
+            if !staleUnits.isEmpty {
+                let noun = staleUnits.count == 1 ? "unit was" : "\(staleUnits.count) units were"
+                issues.append(GearKitIssue(
+                    id: "power-stale-\(entry.id.uuidString)",
+                    severity: .info,
+                    title: "\(entry.name): check self-discharge",
+                    detail: "\(noun) last charged over \(PowerChargeCalculator.defaultStaleChargeDays) days ago — verify charge before packing."
+                ))
             }
         }
     }

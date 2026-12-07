@@ -7,7 +7,7 @@ struct PhotoForgeAppSnapshot: Codable {
     var format: String = Self.formatIdentifier
     var schemaVersion: Int = Self.currentSchemaVersion
     var exportedAt: Date = Date()
-    var appVersion: String = "1.11.2"
+    var appVersion: String = "1.13.0"
     var gearPlanner: GearPlannerSnapshot? = nil
     var motorsportProfile: MotorsportProfile? = nil
     var motorsportMetadataPresets: [MotorsportMetadataPreset] = []
@@ -16,19 +16,20 @@ struct PhotoForgeAppSnapshot: Codable {
     var serverProfiles: [ServerProfile] = []
     var appearance: AppearancePreferencesSnapshot? = nil
     var groupRawCompanionPairs: Bool? = nil
+    var autoAdvanceAfterCull: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case format, schemaVersion, exportedAt, appVersion
         case gearPlanner, motorsportProfile, motorsportMetadataPresets
         case backupPresets, transferHistory, serverProfiles
-        case appearance, groupRawCompanionPairs
+        case appearance, groupRawCompanionPairs, autoAdvanceAfterCull
     }
 
     init(
         format: String = Self.formatIdentifier,
         schemaVersion: Int = Self.currentSchemaVersion,
         exportedAt: Date = Date(),
-        appVersion: String = "1.11.2",
+        appVersion: String = "1.13.0",
         gearPlanner: GearPlannerSnapshot? = nil,
         motorsportProfile: MotorsportProfile? = nil,
         motorsportMetadataPresets: [MotorsportMetadataPreset] = [],
@@ -36,7 +37,8 @@ struct PhotoForgeAppSnapshot: Codable {
         transferHistory: [TransferHistoryEntry] = [],
         serverProfiles: [ServerProfile] = [],
         appearance: AppearancePreferencesSnapshot? = nil,
-        groupRawCompanionPairs: Bool? = nil
+        groupRawCompanionPairs: Bool? = nil,
+        autoAdvanceAfterCull: Bool? = nil
     ) {
         self.format = format
         self.schemaVersion = schemaVersion
@@ -50,6 +52,7 @@ struct PhotoForgeAppSnapshot: Codable {
         self.serverProfiles = serverProfiles
         self.appearance = appearance
         self.groupRawCompanionPairs = groupRawCompanionPairs
+        self.autoAdvanceAfterCull = autoAdvanceAfterCull
     }
 
     init(from decoder: Decoder) throws {
@@ -57,7 +60,7 @@ struct PhotoForgeAppSnapshot: Codable {
         format = try container.decodeIfPresent(String.self, forKey: .format) ?? Self.formatIdentifier
         schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? Self.currentSchemaVersion
         exportedAt = try container.decodeIfPresent(Date.self, forKey: .exportedAt) ?? Date()
-        appVersion = try container.decodeIfPresent(String.self, forKey: .appVersion) ?? "1.11.2"
+        appVersion = try container.decodeIfPresent(String.self, forKey: .appVersion) ?? "1.12.0"
         gearPlanner = try container.decodeIfPresent(GearPlannerSnapshot.self, forKey: .gearPlanner)
         motorsportProfile = try container.decodeIfPresent(MotorsportProfile.self, forKey: .motorsportProfile)
         motorsportMetadataPresets = try container.decodeIfPresent([MotorsportMetadataPreset].self, forKey: .motorsportMetadataPresets) ?? []
@@ -66,6 +69,7 @@ struct PhotoForgeAppSnapshot: Codable {
         serverProfiles = try container.decodeIfPresent([ServerProfile].self, forKey: .serverProfiles) ?? []
         appearance = try container.decodeIfPresent(AppearancePreferencesSnapshot.self, forKey: .appearance)
         groupRawCompanionPairs = try container.decodeIfPresent(Bool.self, forKey: .groupRawCompanionPairs)
+        autoAdvanceAfterCull = try container.decodeIfPresent(Bool.self, forKey: .autoAdvanceAfterCull)
     }
 
     func validate() throws {
@@ -95,6 +99,7 @@ struct AppBackupSnapshotImportSummary: Equatable, Sendable {
     var serverProfilesMerged: Int = 0
     var appliedAppearance: Bool = false
     var appliedPairingPreference: Bool = false
+    var appliedCullingPreference: Bool = false
 
     var message: String {
         var parts: [String] = []
@@ -123,6 +128,9 @@ struct AppBackupSnapshotImportSummary: Equatable, Sendable {
         if appliedPairingPreference {
             parts.append("RAW+companion preference")
         }
+        if appliedCullingPreference {
+            parts.append("culling preferences")
+        }
         let body = parts.isEmpty
             ? "Everything in this snapshot was already present."
             : "Imported: " + parts.joined(separator: ", ") + "."
@@ -139,9 +147,11 @@ enum AppBackupSnapshotManager {
         transferHistory: TransferHistoryStore,
         servers: ServerStore,
         appearance: AppearanceSettings,
-        pairingPreferences: PhotoPairingPreferences
+        pairingPreferences: PhotoPairingPreferences,
+        cullingPreferences: PhotoCullingPreferences? = nil
     ) throws -> PhotoForgeAppSnapshot {
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.12.0"
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.13.0"
+        let activeCullingPrefs = cullingPreferences ?? .shared
         return PhotoForgeAppSnapshot(
             exportedAt: Date(),
             appVersion: appVersion,
@@ -152,7 +162,8 @@ enum AppBackupSnapshotManager {
             transferHistory: transferHistory.entries,
             serverProfiles: servers.profiles,
             appearance: appearance.makeSnapshot(),
-            groupRawCompanionPairs: pairingPreferences.groupRawCompanionPairs
+            groupRawCompanionPairs: pairingPreferences.groupRawCompanionPairs,
+            autoAdvanceAfterCull: activeCullingPrefs.autoAdvanceAfterCull
         )
     }
 
@@ -170,7 +181,8 @@ enum AppBackupSnapshotManager {
         transferHistory: TransferHistoryStore? = nil,
         servers: ServerStore? = nil,
         appearance: AppearanceSettings? = nil,
-        pairingPreferences: PhotoPairingPreferences? = nil
+        pairingPreferences: PhotoPairingPreferences? = nil,
+        cullingPreferences: PhotoCullingPreferences? = nil
     ) throws -> URL {
         let snapshot = try exportSnapshot(
             gearPlanner: gearPlanner ?? .shared,
@@ -179,7 +191,8 @@ enum AppBackupSnapshotManager {
             transferHistory: transferHistory ?? .shared,
             servers: servers ?? .shared,
             appearance: appearance ?? .shared,
-            pairingPreferences: pairingPreferences ?? .shared
+            pairingPreferences: pairingPreferences ?? .shared,
+            cullingPreferences: cullingPreferences ?? .shared
         )
         let data = try encodeSnapshot(snapshot)
         let url = FileManager.default.temporaryDirectory
@@ -211,7 +224,8 @@ enum AppBackupSnapshotManager {
         transferHistory: TransferHistoryStore,
         servers: ServerStore,
         appearance: AppearanceSettings,
-        pairingPreferences: PhotoPairingPreferences
+        pairingPreferences: PhotoPairingPreferences,
+        cullingPreferences: PhotoCullingPreferences? = nil
     ) throws -> AppBackupSnapshotImportSummary {
         try snapshot.validate()
 
@@ -242,6 +256,10 @@ enum AppBackupSnapshotManager {
         if let groupPairs = snapshot.groupRawCompanionPairs {
             pairingPreferences.groupRawCompanionPairs = groupPairs
             summary.appliedPairingPreference = true
+        }
+        if let autoAdvance = snapshot.autoAdvanceAfterCull {
+            (cullingPreferences ?? .shared).autoAdvanceAfterCull = autoAdvance
+            summary.appliedCullingPreference = true
         }
 
         return summary

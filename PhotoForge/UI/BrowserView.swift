@@ -3,14 +3,20 @@ import UniformTypeIdentifiers
 
 private enum PhotoReviewFilter: String, CaseIterable, Identifiable, Hashable {
     case all
+    case unrated
+    case hideRejected
     case rated
+    case keepers
     case rejected
 
     var id: String { rawValue }
     var title: String {
         switch self {
         case .all: return "All photos"
-        case .rated: return "Rated"
+        case .unrated: return "Unrated only"
+        case .hideRejected: return "Hide rejected"
+        case .rated: return "Rated (1★+)"
+        case .keepers: return "Keepers (4★+)"
         case .rejected: return "Rejected"
         }
     }
@@ -37,6 +43,7 @@ struct BrowserView: View {
     @State private var showBatchRename = false
     @State private var batchRenamePrefix = ""
     @State private var showCompare = false
+    @State private var showBurstAssist = false
     @State private var showCleanupSheet = false
     @State private var confirmDelete = false
     @State private var searchText = ""
@@ -108,7 +115,10 @@ struct BrowserView: View {
             let annotation = PhotoAnnotationStore.annotation(for: item, in: model.location)
             switch reviewFilter {
             case .all: return true
+            case .unrated: return annotation.rating == 0 && !annotation.rejected
+            case .hideRejected: return !annotation.rejected
             case .rated: return annotation.rating > 0
+            case .keepers: return annotation.rating >= 4 && !annotation.rejected
             case .rejected: return annotation.rejected
             }
         }
@@ -272,9 +282,19 @@ struct BrowserView: View {
             }
             .sheet(isPresented: $showCompare) {
                 NavigationStack {
-                    PhotoCompareView(items: selectedItems.filter(Self.isPhoto),
-                                     location: model.location)
+                    PhotoCompareView(
+                        items: selectedItems.filter(Self.isPhoto),
+                        location: model.location,
+                        poolItems: pairPoolItems
+                    )
                 }
+            }
+            .sheet(isPresented: $showBurstAssist) {
+                FilesBurstAssistView(
+                    items: displayedGroups.map(\.primary).filter(Self.isPhoto),
+                    poolItems: pairPoolItems,
+                    location: model.location
+                )
             }
             .sheet(isPresented: $showCleanupSheet) {
                 PhotoCleanupSheet(title: "Folder Cleanup", entries: cleanupEntries) { plan in
@@ -428,6 +448,9 @@ struct BrowserView: View {
                 }
                 if model.location.isLocalFilesystem {
                     Button {
+                        showBurstAssist = true
+                    } label: { Label("Burst Assist & Ranking…", systemImage: "square.stack.3d.up") }
+                    Button {
                         showCleanupSheet = true
                     } label: { Label("Safe Cleanup…", systemImage: "sparkles") }
                 }
@@ -453,10 +476,10 @@ struct BrowserView: View {
                     }
                     .disabled(isAddingToDenoise)
                 }
-                if editing && selectedItems.filter(Self.isPhoto).count == 2 {
+                if editing && selectedItems.filter(Self.isPhoto).count >= 2 {
                     Button {
                         showCompare = true
-                    } label: { Label("Compare Selected Photos", systemImage: "rectangle.split.2x1") }
+                    } label: { Label("Compare \(selectedItems.filter(Self.isPhoto).count) Selected Photos", systemImage: "rectangle.split.2x1") }
                 }
                 Button {
                     Task { await model.refresh() }
@@ -468,7 +491,17 @@ struct BrowserView: View {
     }
 
     private var actionBar: some View {
-        HStack(spacing: 10) {
+        let selectedPhotoCount = selectedItems.filter(Self.isPhoto).count
+        return HStack(spacing: 10) {
+            if selectedPhotoCount >= 2 {
+                Button {
+                    showCompare = true
+                } label: {
+                    Label("Compare (\(selectedPhotoCount))", systemImage: selectedPhotoCount >= 4 ? "square.grid.2x2" : "rectangle.split.2x1")
+                }
+                .buttonStyle(SecondaryButtonStyle())
+            }
+
             Button {
                 destinationIsMove = false
                 showDestination = true
