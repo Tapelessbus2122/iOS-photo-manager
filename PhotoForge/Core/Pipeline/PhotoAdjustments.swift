@@ -477,13 +477,24 @@ enum PhotoAdjustmentRenderer {
         }
 
         let extent = output.extent
-        let renderFormat: CIFormat = options.format == .tiff16 ? .RGBA16 : .RGBA8
-        guard extent.width > 0, extent.height > 0,
-              let renderedCG = context.createCGImage(output, from: extent, format: renderFormat, colorSpace: srgbColorSpace) else {
-            throw CocoaError(.fileWriteUnknown)
+        let renderedCG: CGImage
+        if options.format == .tiff16 {
+            guard let tiffCG = render16BitCGImage(output, extent: extent) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            renderedCG = tiffCG
+        } else {
+            guard extent.width > 0, extent.height > 0,
+                  let eightBitCG = context.createCGImage(output, from: extent, format: .RGBA8, colorSpace: srgbColorSpace) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            renderedCG = eightBitCG
         }
 
         var metadata: [CFString: Any] = options.preserveMetadata ? sourceProps : [:]
+        metadata.removeValue(forKey: kCGImagePropertyJFIFDictionary)
+        metadata.removeValue(forKey: kCGImagePropertyPNGDictionary)
+        metadata[kCGImagePropertyDepth] = options.format == .tiff16 ? 16 : 8
         metadata[kCGImagePropertyOrientation] = 1
         metadata[kCGImagePropertyPixelWidth] = renderedCG.width
         metadata[kCGImagePropertyPixelHeight] = renderedCG.height
@@ -508,6 +519,42 @@ enum PhotoAdjustmentRenderer {
         guard CGImageDestinationFinalize(destination) else {
             throw CocoaError(.fileWriteUnknown)
         }
+    }
+
+    private static func render16BitCGImage(_ image: CIImage, extent: CGRect) -> CGImage? {
+        let width = Int(extent.width.rounded())
+        let height = Int(extent.height.rounded())
+        guard width > 0, height > 0 else { return nil }
+        let bytesPerRow = width * 8
+        var buffer = Data(count: bytesPerRow * height)
+        buffer.withUnsafeMutableBytes { rawBuffer in
+            guard let ptr = rawBuffer.baseAddress else { return }
+            context.render(
+                image,
+                toBitmap: ptr,
+                rowBytes: bytesPerRow,
+                bounds: extent,
+                format: .RGBA16,
+                colorSpace: srgbColorSpace
+            )
+        }
+        guard let provider = CGDataProvider(data: buffer as CFData) else { return nil }
+        let bitmapInfo = CGBitmapInfo(
+            rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue
+        )
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 16,
+            bitsPerPixel: 64,
+            bytesPerRow: bytesPerRow,
+            space: srgbColorSpace,
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        )
     }
 
     private static func resolvedCropRect(for adjustments: PhotoAdjustments, extent: CGRect) -> NormalizedCropRect? {
