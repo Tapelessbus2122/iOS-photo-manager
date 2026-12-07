@@ -190,7 +190,11 @@ final class PowerChargeTrackerTests: XCTestCase {
           "id": "55555555-5555-5555-5555-555555555555",
           "name": "Sony NP-FZ100 Z-Series Battery",
           "category": "power",
-          "defaultQuantity": 2
+          "defaultQuantity": 2,
+          "specs": {
+            "powerKind": "cameraBattery",
+            "capacityMAh": 2280
+          }
         }
         """
         let legacyItem = try JSONDecoder().decode(GearItem.self, from: Data(legacyJSON.utf8))

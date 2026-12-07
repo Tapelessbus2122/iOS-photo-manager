@@ -535,11 +535,11 @@ struct PhotoCompareView: View {
             isDirectory: \.isDirectory
         ).filter { $0.id != item.id }
 
-        var batch: [RemoteItem: PhotoAnnotation] = [item: updated]
+        var batch: [(item: RemoteItem, annotation: PhotoAnnotation)] = [(item: item, annotation: updated)]
         for sibling in siblings {
             var siblingAnn = PhotoAnnotationStore.annotation(for: sibling, in: location)
             mutate(&siblingAnn)
-            batch[sibling] = siblingAnn
+            batch.append((item: sibling, annotation: siblingAnn))
         }
 
         do {

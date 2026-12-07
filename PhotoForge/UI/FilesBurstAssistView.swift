@@ -251,12 +251,12 @@ struct FilesBurstAssistView: View {
         )
 
         var snapshots: [(item: RemoteItem, previousRejected: Bool)] = []
-        var updates: [RemoteItem: PhotoAnnotation] = [:]
+        var updates: [(item: RemoteItem, annotation: PhotoAnnotation)] = []
         for target in allTargets {
             var current = PhotoAnnotationStore.annotation(for: target, in: location)
             snapshots.append((target, current.rejected))
             current.rejected = true
-            updates[target] = current
+            updates.append((item: target, annotation: current))
         }
 
         do {
@@ -271,11 +271,11 @@ struct FilesBurstAssistView: View {
     }
 
     private func revertUndo(_ state: FilesBurstUndoState) {
-        var updates: [RemoteItem: PhotoAnnotation] = [:]
+        var updates: [(item: RemoteItem, annotation: PhotoAnnotation)] = []
         for entry in state.snapshots {
             var current = PhotoAnnotationStore.annotation(for: entry.item, in: location)
             current.rejected = entry.previousRejected
-            updates[entry.item] = current
+            updates.append((item: entry.item, annotation: current))
         }
         do {
             try PhotoAnnotationStore.save(updates, in: location)
