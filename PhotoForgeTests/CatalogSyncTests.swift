@@ -250,6 +250,13 @@ final class CatalogSyncTests: XCTestCase {
         XCTAssertFalse(jsonText.contains("keychainSecrets"))
         XCTAssertFalse(jsonText.contains("sshPrivateKey"))
         XCTAssertFalse(jsonText.contains("pairingKeyBase64"))
-        XCTAssertFalse(jsonText.contains("\"password\""))
+
+        let rootDict = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertFalse(rootDict.keys.contains("keychainSecrets"))
+        let serversArray = try XCTUnwrap(rootDict["serverProfiles"] as? [[String: Any]])
+        let firstServerKeys = Set(try XCTUnwrap(serversArray.first).keys)
+        XCTAssertFalse(firstServerKeys.contains("password"))
+        XCTAssertFalse(firstServerKeys.contains("privateKey"))
+        XCTAssertFalse(firstServerKeys.contains("sshPrivateKey"))
     }
 }

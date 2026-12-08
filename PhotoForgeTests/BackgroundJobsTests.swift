@@ -205,7 +205,9 @@ final class BackgroundJobsTests: XCTestCase {
             nasHubSyncConfig: nasConfig
         )
         let data = try AppBackupSnapshotManager.encodeSnapshot(snap)
-        let decoded = try JSONDecoder().decode(PhotoForgeAppSnapshot.self, from: data)
+        let isoDecoder = JSONDecoder()
+        isoDecoder.dateDecodingStrategy = .iso8601
+        let decoded = try isoDecoder.decode(PhotoForgeAppSnapshot.self, from: data)
         XCTAssertNoThrow(try decoded.validate())
         XCTAssertEqual(decoded.schemaVersion, 1)
         XCTAssertEqual(decoded.workflows?.count, 1)

@@ -48,12 +48,12 @@ enum FTPCommand: Equatable, Sendable {
 
 enum FTPCommandParser {
     static func parse(line: String) -> FTPCommand? {
-        let trimmed = line.trimmingCharacters(in: CharacterSet.newlines.union(.init(charactersIn: "\r")))
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
         let parts = trimmed.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false)
         let verb = String(parts[0]).trimmingCharacters(in: .whitespaces).uppercased()
-        let arg = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: CharacterSet(charactersIn: "\r\n")) : ""
+        let arg = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
 
         switch verb {
         case "USER": return .user(arg)

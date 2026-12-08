@@ -121,7 +121,7 @@ final class WorkflowEngineTests: XCTestCase {
         let steps: [(String, WorkflowStepConfig, Bool)] = [
             ("Apply Exposure", .adjustments(WorkflowAdjustmentsConfig(adjustments: PhotoAdjustments(exposureEV: 0.25), includeExistingItemAdjustments: false)), true),
             ("Add Watermark", .watermark(WorkflowWatermarkConfig(text: "© PhotoForge Test", position: .bottomRight)), true),
-            ("Rename Output", .rename(WorkflowRenameConfig(pattern: "\(uniquePrefix)_{seq}_{variant}", sequenceStart: 1, sequenceDigits: 3)), true),
+            ("Rename Output", .rename(WorkflowRenameConfig(pattern: "\(uniquePrefix)_{seq}", sequenceStart: 1, sequenceDigits: 3)), true),
             ("Export JPEG", .export(WorkflowExportConfig(variants: [variant])), true),
             ("Save Local Folder", .save(WorkflowSaveConfig(destinations: [.folder(location: .local, path: localDestDir.path)])), true),
             ("Verified Dual Backup", .backup(WorkflowBackupConfig(target: .motorsportDual(targets: []), abortOnPriorVerificationError: true)), true)
@@ -147,8 +147,7 @@ final class WorkflowEngineTests: XCTestCase {
         XCTAssertTrue(backupCalledFlag.get())
         let savedFiles = try FileManager.default.contentsOfDirectory(atPath: localDestDir.path)
         XCTAssertEqual(savedFiles.count, 1)
-        XCTAssertTrue(savedFiles[0].hasPrefix("\(uniquePrefix)_001_Web"))
-        XCTAssertTrue(savedFiles[0].lowercased().hasSuffix(".jpg"))
+        XCTAssertEqual(savedFiles[0], "\(uniquePrefix)_001.jpg")
 
         // 2. Upstream failure (missing source file) must block backupRunner when abortOnPriorVerificationError is true
         let backupBlockedFlag = LockedFlag()
