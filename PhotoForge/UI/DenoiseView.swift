@@ -12,6 +12,13 @@ enum Thumbnails {
 
     static func load(url: URL, maxPixel: CGFloat = 240) -> UIImage? {
         if let cached = cache.object(forKey: url.path as NSString) { return cached }
+        if PhotoFileFormat.isVideo(url.lastPathComponent) {
+            if let frame = VideoToolkit.generateThumbnailSync(url: url, maxPixel: maxPixel) {
+                cache.setObject(frame, forKey: url.path as NSString)
+                return frame
+            }
+            return nil
+        }
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -47,6 +54,7 @@ struct DenoiseView: View {
     @State private var compareJob: DenoiseJob?
     @State private var previewJob: DenoiseJob?
     @State private var cubeProcessJob: DenoiseJob?
+    @State private var workflowJob: DenoiseJob?
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var isImportingPhotos = false
     @State private var photosImportAlert: String?
@@ -135,6 +143,11 @@ struct DenoiseView: View {
                         initialItems: [CubeBatchSourceItem(localURL: outputURL, title: "\(job.title)_denoised.dng")]
                     )
                 }
+            }
+        }
+        .sheet(item: $workflowJob) { job in
+            if let outputURL = job.outputURL {
+                RunWorkflowSheet(title: job.title, inputURLs: [outputURL])
             }
         }
         .fullScreenCover(item: $compareJob) { job in
@@ -553,6 +566,9 @@ struct DenoiseView: View {
                        onProcessCube: {
                            cubeProcessJob = job
                        },
+                       onRunWorkflow: {
+                           workflowJob = job
+                       },
                        onShare: {
                            shareURL = job.outputURL
                            showShare = true
@@ -628,6 +644,7 @@ private struct JobRow: View {
     let onPreview: () -> Void
     let onCompare: () -> Void
     let onProcessCube: () -> Void
+    let onRunWorkflow: () -> Void
     let onShare: () -> Void
     let onExportToFiles: () -> Void
     let onRemove: () -> Void
@@ -716,6 +733,11 @@ private struct JobRow: View {
                                 Button(action: onProcessCube) {
                                     Label("Process with .cube", systemImage: "camera.filters")
                                 }
+                                if FeatureFlags.shared.workflowsEnabled {
+                                    Button(action: onRunWorkflow) {
+                                        Label("Workflow", systemImage: "flowchart")
+                                    }
+                                }
                             }
                             Button {
                                 queue.exportToPhotoLibrary(job)
@@ -749,6 +771,9 @@ private struct JobRow: View {
                 Button("Before / After Compare") { onCompare() }
                 if job.outputURL != nil {
                     Button("Process with .cube…") { onProcessCube() }
+                    if FeatureFlags.shared.workflowsEnabled {
+                        Button("Run Workflow…") { onRunWorkflow() }
+                    }
                 }
                 Button("Save to Photos") { queue.exportToPhotoLibrary(job) }
                 Button("Share") { onShare() }

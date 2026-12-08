@@ -46,6 +46,7 @@ struct BrowserView: View {
     @State private var showBurstAssist = false
     @State private var showCleanupSheet = false
     @State private var showBatchCubeSheet = false
+    @State private var showRunWorkflowSheet = false
     @State private var confirmDelete = false
     @State private var searchText = ""
     @State private var reviewFilter = PhotoReviewFilter.all
@@ -315,6 +316,16 @@ struct BrowserView: View {
                     BatchCubeProcessorSheet(initialItems: batchItems)
                 }
             }
+            .sheet(isPresented: $showRunWorkflowSheet) {
+                let urls = selectedItems.compactMap { item -> URL? in
+                    guard model.location.isLocalFilesystem else { return nil }
+                    return try? LocalStore.localURL(path: item.path, in: model.location)
+                }
+                RunWorkflowSheet(
+                    title: "Browser Selection",
+                    inputURLs: urls
+                )
+            }
             .sheet(isPresented: $showBurstAssist) {
                 FilesBurstAssistView(
                     items: displayedGroups.map(\.primary).filter(Self.isPhoto),
@@ -358,7 +369,9 @@ struct BrowserView: View {
                 let item = group.primary
                 if !searchText.isEmpty, model.location.drive != nil, !item.isDirectory {
                     NavigationLink {
-                        if Self.isPhoto(item) {
+                        if Self.isVideo(item) {
+                            VideoReviewView(item: item, location: model.location)
+                        } else if Self.isPhoto(item) {
                             PhotoReviewPager(items: displayedGroups.map(\.primary).filter(Self.isPhoto),
                                              selectedItemID: item.id,
                                              location: model.location)
@@ -390,6 +403,22 @@ struct BrowserView: View {
                 ItemRow(item: item)
             }
             .tag(item.id)
+        } else if Self.isVideo(item) {
+            NavigationLink {
+                VideoReviewView(item: item, location: model.location)
+            } label: {
+                ItemRow(item: item, pairBadge: pairBadge)
+            }
+            .tag(item.id)
+            .contextMenu {
+                Button {
+                    beginRename(item)
+                } label: { Label("Rename", systemImage: "pencil") }
+                Button(role: .destructive) {
+                    let targets = expandedItems([item])
+                    Task { await model.delete(targets) }
+                } label: { Label("Delete", systemImage: "trash") }
+            }
         } else if Self.isPhoto(item) {
             NavigationLink {
                 PhotoReviewPager(items: displayedGroups.map(\.primary).filter(Self.isPhoto),
@@ -530,6 +559,14 @@ struct BrowserView: View {
                         showBatchRename = true
                     } label: { Label("Batch Rename Photos", systemImage: "textformat") }
                 }
+                if editing && model.location.isLocalFilesystem && FeatureFlags.shared.workflowsEnabled && !selectedItems.isEmpty {
+                    Button {
+                        showRunWorkflowSheet = true
+                    } label: {
+                        Label("Run Workflow on \(selectedItems.count) Item\(selectedItems.count == 1 ? "" : "s")…",
+                              systemImage: "flowchart")
+                    }
+                }
                 if editing && !selectedDenoiseItems.isEmpty {
                     Button {
                         addToDenoise(selectedDenoiseItems)
@@ -563,6 +600,15 @@ struct BrowserView: View {
                     showBatchCubeSheet = true
                 } label: {
                     Label(".cube", systemImage: "camera.filters")
+                }
+                .buttonStyle(SecondaryButtonStyle())
+            }
+
+            if model.location.isLocalFilesystem && FeatureFlags.shared.workflowsEnabled && !selectedItems.isEmpty {
+                Button {
+                    showRunWorkflowSheet = true
+                } label: {
+                    Label("Workflow", systemImage: "flowchart")
                 }
                 .buttonStyle(SecondaryButtonStyle())
             }
@@ -850,6 +896,12 @@ struct BrowserView: View {
          "TIF", "TIFF", "JPG", "JPEG", "HEIC", "HEIF", "HIF", "PNG"].contains(item.extensionLabel)
     }
 
+    private static func isVideo(_ item: RemoteItem) -> Bool {
+        !item.isDirectory
+            && FeatureFlags.isVideoSupportEnabled
+            && PhotoFileFormat.videoExtensionsUpper.contains(item.extensionLabel)
+    }
+
     private static func isCubeLUT(_ item: RemoteItem) -> Bool {
         !item.isDirectory && item.extensionLabel == "CUBE"
     }
@@ -902,7 +954,7 @@ struct ItemRow: View {
             return "photo"
         case "CUBE":
             return "camera.filters"
-        case "MP4", "MOV":
+        case "MP4", "MOV", "M4V", "MTS", "M2TS":
             return "video"
         default:
             return "doc"

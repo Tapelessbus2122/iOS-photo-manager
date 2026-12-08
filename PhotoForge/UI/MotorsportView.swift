@@ -133,6 +133,9 @@ struct MotorsportView: View {
     @State private var showCleanupSheet = false
     @State private var cubeBatchPhotos: [MotorsportPhoto] = []
     @State private var showCubeBatchSheet = false
+    @State private var workflowInputPhotos: [MotorsportPhoto] = []
+    @State private var showRunWorkflowSheet = false
+    @State private var showWorkflowLibrary = false
     @State private var denoiseQueueMessage: String?
     @State private var previewPhoto: MotorsportPhoto?
     @State private var destinationSlot: BackupDestinationSlot?
@@ -240,7 +243,7 @@ struct MotorsportView: View {
 
     private var keeperAllPhotos: [MotorsportPhoto] {
         library.photos.filter {
-            !$0.metadata.rejected && $0.metadata.rating >= 4
+            !$0.isVideo && !$0.metadata.rejected && $0.metadata.rating >= 4
         }
     }
 
@@ -359,6 +362,20 @@ struct MotorsportView: View {
                         Label("Process Keepers (4★+) with .cube…", systemImage: "camera.filters")
                     }
                     .disabled(keeperAllPhotos.isEmpty)
+                    if FeatureFlags.shared.workflowsEnabled {
+                        Button {
+                            workflowInputPhotos = keeperAllPhotos
+                            showRunWorkflowSheet = true
+                        } label: {
+                            Label("Run Workflow on Keepers (4★+)…", systemImage: "flowchart")
+                        }
+                        .disabled(keeperAllPhotos.isEmpty)
+                        Button {
+                            showWorkflowLibrary = true
+                        } label: {
+                            Label("Manage Workflows…", systemImage: "slider.horizontal.3")
+                        }
+                    }
                     Divider()
                     Toggle(isOn: $pairingPrefs.groupRawCompanionPairs) {
                         Label("Group RAW + JPEG/HEIF", systemImage: "square.stack")
@@ -541,11 +558,43 @@ struct MotorsportView: View {
                 }
             }
         }
+        .sheet(isPresented: $showRunWorkflowSheet) {
+            RunWorkflowSheet(
+                title: "Motorsport Session",
+                inputURLs: workflowInputPhotos.map(\.url),
+                eventID: library.selectedEventID,
+                sessionID: library.selectedSessionID
+            )
+        }
+        .sheet(isPresented: $showWorkflowLibrary) {
+            NavigationStack {
+                WorkflowLibraryView()
+            }
+        }
         .sheet(item: $previewPhoto, onDismiss: refreshPhotosAfterReview) { photo in
-            MotorsportSinglePhotoView(photoIDs: library.photos.map(\.id),
-                                       initialPhotoID: photo.id,
-                                       eventID: library.selectedEventID)
+            if photo.isVideo {
+                NavigationStack {
+                    VideoReviewView(
+                        item: RemoteItem(
+                            name: photo.url.lastPathComponent,
+                            path: photo.url.path,
+                            isDirectory: false,
+                            size: 0,
+                            modified: photo.captureDate
+                        ),
+                        location: .local,
+                        motorsportEventID: library.selectedEventID,
+                        motorsportSessionID: library.selectedSessionID,
+                        onAnnotationSaved: refreshPhotosAfterReview
+                    )
+                }
                 .presentationDetents([.large])
+            } else {
+                MotorsportSinglePhotoView(photoIDs: library.photos.filter { !$0.isVideo }.map(\.id),
+                                           initialPhotoID: photo.id,
+                                           eventID: library.selectedEventID)
+                    .presentationDetents([.large])
+            }
         }
         .confirmationDialog("Possible duplicate photos",
                             isPresented: $showDuplicateImportDialog,
@@ -942,6 +991,14 @@ struct MotorsportView: View {
             .sheet(isPresented: $showCardIngest) {
                 MotorsportCardIngestView()
             }
+            if FeatureFlags.shared.ftpLiveIngestEnabled {
+                NavigationLink {
+                    FTPLiveIngestView()
+                } label: {
+                    Label("Camera FTP Live Ingest", systemImage: "antenna.radiowaves.left.and.right")
+                        .foregroundStyle(Theme.accent)
+                }
+            }
             if library.selectedSession == nil {
                 Text("Select or create an event session before importing photos.")
                     .font(.system(size: 11, design: .rounded))
@@ -1254,13 +1311,23 @@ struct MotorsportView: View {
             .buttonStyle(SecondaryButtonStyle())
 
             Menu {
+                let selectedStills = selectedPhotos.filter { !$0.isVideo }
                 Button {
-                    cubeBatchPhotos = selectedPhotos
+                    cubeBatchPhotos = selectedStills
                     showCubeBatchSheet = true
                 } label: {
                     Label("Apply .cube Preset…", systemImage: "camera.filters")
                 }
-                .disabled(selectedPhotos.isEmpty)
+                .disabled(selectedStills.isEmpty)
+                if FeatureFlags.shared.workflowsEnabled {
+                    Button {
+                        workflowInputPhotos = selectedPhotos
+                        showRunWorkflowSheet = true
+                    } label: {
+                        Label("Run Workflow…", systemImage: "flowchart")
+                    }
+                    .disabled(selectedPhotos.isEmpty)
+                }
                 Button {
                     queueForDenoise(selectedPhotos, label: "selected")
                 } label: {
@@ -1422,6 +1489,16 @@ private struct MotorsportGridTile: View {
                     .frame(height: 100)
                     .frame(maxWidth: .infinity)
                     .clipped()
+                    if photo.isVideo {
+                        Label("VIDEO", systemImage: "video.fill")
+                            .font(.system(size: 8, weight: .bold, design: .rounded))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(.black.opacity(0.72), in: Capsule())
+                            .foregroundStyle(.white)
+                            .padding(5)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    }
                     if let pairBadge {
                         Text(pairBadge)
                             .font(.system(size: 9, weight: .bold, design: .rounded))
@@ -1521,7 +1598,7 @@ private struct MotorsportPhotoRow: View {
                             .resizable()
                             .scaledToFill()
                     } else {
-                        Image(systemName: "camera.aperture")
+                        Image(systemName: photo.isVideo ? "video.fill" : "camera.aperture")
                             .font(.system(size: 24))
                             .foregroundStyle(Theme.textSecondary)
                     }
@@ -1529,6 +1606,16 @@ private struct MotorsportPhotoRow: View {
                 .frame(width: 72, height: 64)
                 .background(Theme.surfaceRaised)
                 .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(alignment: .topLeading) {
+                    if photo.isVideo {
+                        Image(systemName: "video.fill")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(4)
+                            .background(.black.opacity(0.72), in: Capsule())
+                            .padding(4)
+                    }
+                }
             }
             .buttonStyle(.plain)
 
@@ -1538,7 +1625,9 @@ private struct MotorsportPhotoRow: View {
                         .font(.system(size: 12, weight: .semibold, design: .rounded))
                         .foregroundStyle(photo.metadata.rejected ? Theme.textSecondary : Theme.textPrimary)
                         .lineLimit(1)
-                    if let pairBadge {
+                    if photo.isVideo {
+                        Pill(text: "VIDEO", tone: Theme.accent)
+                    } else if let pairBadge {
                         Pill(text: pairBadge, tone: Theme.accent)
                     }
                 }

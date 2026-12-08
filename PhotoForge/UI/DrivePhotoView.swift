@@ -68,11 +68,16 @@ struct DrivePhotoView: View {
                 .padding(.top, 48)
             } else {
                 LazyVGrid(columns: columns, spacing: 3) {
+                    let stillPhotos = filteredPhotos.filter { !PhotoFileFormat.isVideo($0.name) }
                     ForEach(filteredPhotos) { photo in
                         NavigationLink {
-                            PhotoReviewPager(items: filteredPhotos,
-                                             selectedItemID: photo.id,
-                                             location: .external(drive))
+                            if PhotoFileFormat.isVideo(photo.name) {
+                                VideoReviewView(item: photo, location: .external(drive))
+                            } else {
+                                PhotoReviewPager(items: stillPhotos,
+                                                 selectedItemID: photo.id,
+                                                 location: .external(drive))
+                            }
                         } label: {
                             DrivePhotoThumbnail(item: photo, drive: drive)
                         }
@@ -176,7 +181,7 @@ private struct DrivePhotoThumbnail: View {
                     .scaledToFit()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if errorText == nil {
-                Image(systemName: "photo")
+                Image(systemName: PhotoFileFormat.isVideo(item.name) ? "video.fill" : "photo")
                     .font(.system(size: 24))
                     .foregroundStyle(Theme.textSecondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -185,6 +190,21 @@ private struct DrivePhotoThumbnail: View {
                     .font(.system(size: 20))
                     .foregroundStyle(Theme.danger)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+
+            if PhotoFileFormat.isVideo(item.name) {
+                VStack {
+                    HStack {
+                        Spacer()
+                        Image(systemName: "video.fill")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(5)
+                            .background(Capsule().fill(Color.black.opacity(0.65)))
+                            .padding(5)
+                    }
+                    Spacer()
+                }
             }
 
             LinearGradient(colors: [.clear, .black.opacity(0.7)], startPoint: .center, endPoint: .bottom)

@@ -779,6 +779,7 @@ final class CubeLUTLibrary: ObservableObject {
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(payload)
         try data.write(to: indexURL, options: .atomic)
+        CatalogSyncEngine.shared.recordLocalChange(entityKind: .cubeLUTPreset, entityKey: "luts")
     }
 
     private func persistExportOptions() {

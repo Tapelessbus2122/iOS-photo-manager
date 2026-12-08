@@ -102,10 +102,14 @@ final class TiledDenoiser {
              height: Int,
              iso: Double,
              progress: @escaping (Double) -> Void,
-             isCancelled: @escaping () -> Bool) throws -> PlanarImage {
+             isCancelled: @escaping () -> Bool,
+             computeUnitsProvider: (() -> MLComputeUnits)? = nil,
+             softwareRendererProvider: (() -> Bool)? = nil,
+             pauseGate: (() -> Bool)? = nil) throws -> PlanarImage {
         guard width > 1, height > 1 else { throw DenoiseError.emptyImage }
 
-        let context = RawDecoder.makeContext()
+        var gpuContext: CIContext?
+        var cpuContext: CIContext?
         let tile = configuration.tileSize
         let overlap = min(configuration.overlap, tile / 2)
         let step = tile - overlap
@@ -141,18 +145,38 @@ final class TiledDenoiser {
             let top = rowIndex * step
             let ciY = height - top - tile
             for columnIndex in 0..<cols {
+                while pauseGate?() == true {
+                    if isCancelled() { throw DenoiseError.cancelled }
+                    Thread.sleep(forTimeInterval: 0.25)
+                }
                 if isCancelled() { throw DenoiseError.cancelled }
+
                 let left = columnIndex * step
                 let rect = CGRect(x: left, y: ciY, width: tile, height: tile)
                 let patch = clampImage.cropped(to: rect)
 
+                let requestedUnits = computeUnitsProvider?() ?? configuration.computeUnits
+                let useSoftwareCI = (softwareRendererProvider?() ?? false) || requestedUnits == .cpuOnly
+                let activeContext: CIContext
+                if useSoftwareCI {
+                    if cpuContext == nil {
+                        cpuContext = RawDecoder.makeContext(softwareRenderer: true)
+                    }
+                    activeContext = cpuContext!
+                } else {
+                    if gpuContext == nil {
+                        gpuContext = RawDecoder.makeContext(softwareRenderer: false)
+                    }
+                    activeContext = gpuContext!
+                }
+
                 rgba.withUnsafeMutableBytes { raw in
-                    context.render(patch,
-                                   toBitmap: raw.baseAddress!,
-                                   rowBytes: tile * 8,
-                                   bounds: rect,
-                                   format: .RGBAh,
-                                   colorSpace: RawDecoder.linearSpace)
+                    activeContext.render(patch,
+                                         toBitmap: raw.baseAddress!,
+                                         rowBytes: tile * 8,
+                                         bounds: rect,
+                                         format: .RGBAh,
+                                         colorSpace: RawDecoder.linearSpace)
                 }
 
                 rgba.withUnsafeBufferPointer { source in
@@ -164,19 +188,28 @@ final class TiledDenoiser {
                     }
                 }
 
-                // Predict; if the Neural Engine / GPU returns garbage (NaN, Inf or
-                // values far from the input, which shows up as a coloured grid),
-                // redo the tile in full precision on the CPU, and as a last
-                // resort keep the original pixels.
-                var usable = try predict(model, input: input, conditioning: conditioning,
-                                         tile: tile, inputPointer: inputPointer, into: &tilePlane)
-                if !usable {
+                // Predict; when backgrounded or if Neural Engine / GPU returns garbage
+                // or is revoked mid-transition, fall back cleanly to CPU-only Core ML.
+                var usable = false
+                if requestedUnits == .cpuOnly {
                     if cpuModel == nil {
                         cpuModel = try? Self.loadModel(configuration.model, computeUnits: .cpuOnly)
                     }
                     if let cpuModel {
-                        usable = try predict(cpuModel, input: input, conditioning: conditioning,
-                                             tile: tile, inputPointer: inputPointer, into: &tilePlane)
+                        usable = (try? predict(cpuModel, input: input, conditioning: conditioning,
+                                               tile: tile, inputPointer: inputPointer, into: &tilePlane)) ?? false
+                    }
+                } else {
+                    usable = (try? predict(model, input: input, conditioning: conditioning,
+                                           tile: tile, inputPointer: inputPointer, into: &tilePlane)) ?? false
+                    if !usable {
+                        if cpuModel == nil {
+                            cpuModel = try? Self.loadModel(configuration.model, computeUnits: .cpuOnly)
+                        }
+                        if let cpuModel {
+                            usable = (try? predict(cpuModel, input: input, conditioning: conditioning,
+                                                   tile: tile, inputPointer: inputPointer, into: &tilePlane)) ?? false
+                        }
                     }
                 }
                 if !usable {

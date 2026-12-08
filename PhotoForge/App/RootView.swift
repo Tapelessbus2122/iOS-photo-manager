@@ -1,12 +1,14 @@
 import SwiftUI
 
 struct RootView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var transfers: TransferManager
     @EnvironmentObject private var backup: BackupModel
     @EnvironmentObject private var motorsport: MotorsportLibrary
     @EnvironmentObject private var denoiseQueue: DenoiseQueue
     @EnvironmentObject private var appearance: AppearanceSettings
     @EnvironmentObject private var navigation: AppNavigationState
+    @ObservedObject private var jobManager = JobManager.shared
 
     enum Tab: Hashable {
         case files
@@ -71,17 +73,47 @@ struct RootView: View {
             .background(.clear)
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            if let text = bannerText {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small).tint(Theme.accent)
-                    Text(text)
+            VStack(spacing: 0) {
+                if jobManager.interruptedCount > 0 {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.clockwise.circle.fill")
+                            .foregroundStyle(Theme.accent)
+                        Text("\(jobManager.interruptedCount) job\(jobManager.interruptedCount == 1 ? "" : "s") interrupted")
+                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                            .foregroundStyle(Theme.textPrimary)
+                        Spacer()
+                        Button("Resume All") {
+                            jobManager.resumeAllInterrupted()
+                        }
+                        .font(.system(size: 12, weight: .bold, design: .rounded))
+                        .foregroundStyle(Theme.accent)
+                        Button("Jobs") {
+                            navigation.showJobsCenter = true
+                        }
                         .font(.system(size: 12, weight: .medium, design: .rounded))
                         .foregroundStyle(Theme.textSecondary)
-                    Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(Theme.surfaceRaised)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-                .background(Theme.surface)
+                if let text = bannerText {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small).tint(Theme.accent)
+                        Text(text)
+                            .font(.system(size: 12, weight: .medium, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                        Spacer()
+                        Button("Jobs") {
+                            navigation.showJobsCenter = true
+                        }
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Theme.accent)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(Theme.surface)
+                }
             }
         }
         .confirmationDialog(
@@ -101,7 +133,9 @@ struct RootView: View {
                         navigation.selectedTab = .denoise
                     }
                 }
-                if Self.supportedImageExtensions.contains(ext) && motorsport.selectedSession != nil {
+                if (Self.supportedImageExtensions.contains(ext)
+                    || (FeatureFlags.shared.videoSupportEnabled && PhotoFileFormat.videoExtensionsUpper.contains(ext)))
+                    && motorsport.selectedSession != nil {
                     Button("Import to Motorsport Session") {
                         importIncomingToMotorsport(url)
                     }
@@ -137,6 +171,25 @@ struct RootView: View {
             Button("OK", role: .cancel) { navigation.incomingBannerMessage = nil }
         } message: {
             Text(navigation.incomingBannerMessage ?? "")
+        }
+        .onAppear {
+            ConditionMonitor.shared.setScenePhase(scenePhase)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            ConditionMonitor.shared.setScenePhase(phase)
+        }
+        .sheet(isPresented: $navigation.showJobsCenter) {
+            JobsCenterView()
+        }
+        .sheet(isPresented: $navigation.showWorkflows) {
+            NavigationStack {
+                WorkflowLibraryView()
+            }
+        }
+        .sheet(isPresented: $navigation.showCatalogSync) {
+            NavigationStack {
+                CatalogSyncView()
+            }
         }
     }
 

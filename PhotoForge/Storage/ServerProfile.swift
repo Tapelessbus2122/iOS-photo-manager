@@ -249,6 +249,7 @@ final class ServerStore: ObservableObject {
         }
         persist()
         disconnect(profile.id)
+        CatalogSyncEngine.shared.recordLocalChange(entityKind: .serverProfile, entityKey: profile.id.uuidString)
     }
 
     /// Merges server profiles from an app backup snapshot without reading or modifying Keychain secrets.
@@ -279,6 +280,7 @@ final class ServerStore: ObservableObject {
         Keychain.remove(account: Self.sshKeyAccount(for: profile.id))
         disconnect(profile.id)
         persist()
+        CatalogSyncEngine.shared.recordLocalChange(entityKind: .serverProfile, entityKey: profile.id.uuidString, isDelete: true)
     }
 
     func password(for profile: ServerProfile) -> String {

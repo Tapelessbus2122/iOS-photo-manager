@@ -79,6 +79,7 @@ struct BatchCubeProcessorSheet: View {
 
     @State private var isProcessing = false
     @State private var processingCancelled = false
+    @State private var activeJobID: UUID?
     @State private var processedCount = 0
     @State private var currentItemName = ""
 
@@ -132,6 +133,9 @@ struct BatchCubeProcessorSheet: View {
                 Button(isProcessing ? "Cancel Run" : "Close") {
                     if isProcessing {
                         processingCancelled = true
+                        if let activeJobID {
+                            JobManager.shared.cancel(jobID: activeJobID)
+                        }
                     } else {
                         dismiss()
                     }
@@ -650,121 +654,57 @@ struct BatchCubeProcessorSheet: View {
         processingCancelled = false
         processedCount = 0
         currentItemName = ""
-        defer { isProcessing = false }
 
         let chosenOptions = exportOptions
         let chosenDestination = destination
         let lutIDSnapshot = selectedLUTID
-        let lutIntensitySnapshot = lutIntensity
         let lutNameSnapshot = lutIDSnapshot.flatMap { lutLibrary.preset(id: $0)?.name }
         let preparedCube = lutIDSnapshot.flatMap { lutLibrary.preparedCube(for: $0) }
-        let keepEdits = includeExistingEdits
+        let totalCount = items.count
 
-        var succeeded = 0
-        var failures: [String] = []
-        var collectedShareURLs: [URL] = []
+        let spec = BatchCubeExportSpec(
+            items: items,
+            lutID: lutIDSnapshot,
+            lutName: lutNameSnapshot,
+            lutIntensity: lutIntensity,
+            includeExistingEdits: includeExistingEdits,
+            options: chosenOptions,
+            destination: chosenDestination,
+            preparedCube: preparedCube
+        )
 
-        for entry in items {
-            if processingCancelled { break }
-            currentItemName = entry.title
+        activeJobID = BatchCubeRunner.startManagedExport(
+            spec: spec,
+            onProgress: { processed, currentName in
+                processedCount = processed
+                currentItemName = currentName
+            },
+            onCompleted: { outcome in
+                isProcessing = false
+                activeJobID = nil
 
-            var adjustments: PhotoAdjustments
-            if keepEdits, let remote = entry.remoteItem, let loc = entry.location {
-                adjustments = PhotoAnnotationStore.annotation(for: remote, in: loc).adjustments ?? PhotoAdjustments()
-            } else {
-                adjustments = PhotoAdjustments()
-            }
-            adjustments.lutID = lutIDSnapshot
-            adjustments.lutIntensity = lutIntensitySnapshot
-
-            let outFilename = PhotoAdjustmentRenderer.suggestedExportFilename(
-                sourceName: entry.title,
-                adjustments: adjustments,
-                lutName: lutNameSnapshot,
-                format: chosenOptions.format
-            )
-
-            let renderTempURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("PhotoForge-BatchOut-\(UUID().uuidString)")
-                .appendingPathExtension(chosenOptions.format.fileExtension)
-            var downloadedSourceURL: URL?
-            var activeDrive: ExternalDrive?
-
-            do {
-                let sourceURL: URL
-                switch entry.sourceKind {
-                case .localURL(let url):
-                    sourceURL = url
-                case .remote(let remoteItem, let location):
-                    switch location {
-                    case .local:
-                        sourceURL = try LocalStore.localURL(path: remoteItem.path, in: .local)
-                    case .external(let drive):
-                        _ = try ExternalDriveStore.shared.beginAccess(drive)
-                        activeDrive = drive
-                        sourceURL = try LocalStore.localURL(path: remoteItem.path, in: .external(drive))
-                    case .server(let profile):
-                        let tempDL = FileManager.default.temporaryDirectory
-                            .appendingPathComponent("PhotoForge-BatchSrc-\(UUID().uuidString)")
-                            .appendingPathExtension(entry.fileExtension.lowercased())
-                        let provider = ServerStore.shared.provider(for: profile)
-                        try await provider.connect()
-                        try await provider.download(path: remoteItem.path, to: tempDL) { _ in }
-                        sourceURL = tempDL
-                        downloadedSourceURL = tempDL
-                    }
+                if !outcome.shareURLs.isEmpty {
+                    shareURLs = outcome.shareURLs
+                    showShareSheet = true
                 }
 
-                try await Task.detached(priority: .userInitiated) {
-                    try PhotoAdjustmentRenderer.exportAdjustedImage(
-                        from: sourceURL,
-                        adjustments: adjustments,
-                        options: chosenOptions,
-                        lutCube: preparedCube,
-                        to: renderTempURL
-                    )
-                }.value
-
-                let delivered = try await PhotoExportDelivery.deliverFile(
-                    at: renderTempURL,
-                    preferredFilename: outFilename,
-                    to: chosenDestination
-                )
-                if case .share = chosenDestination, let shareURL = delivered.deliveredURL {
-                    collectedShareURLs.append(shareURL)
+                if outcome.cancelled || processingCancelled {
+                    resultTitle = "Batch Export Cancelled"
+                    resultMessage = "Exported \(outcome.succeeded) of \(totalCount) photo\(totalCount == 1 ? "" : "s") before cancellation."
+                } else if outcome.expired {
+                    resultTitle = "Batch Export Interrupted"
+                    resultMessage = "Exported \(outcome.succeeded) of \(totalCount) photo\(totalCount == 1 ? "" : "s"). Resume from the Jobs Center."
+                } else if outcome.failures.isEmpty {
+                    resultTitle = "Export Complete"
+                    resultMessage = "Exported \(outcome.succeeded) \(chosenOptions.format.title) photo\(outcome.succeeded == 1 ? "" : "s") to \(chosenDestination.title)."
+                    onCompleted?()
+                } else {
+                    resultTitle = "Export Finished With Issues"
+                    let prefix = outcome.succeeded > 0 ? "Exported \(outcome.succeeded) photo\(outcome.succeeded == 1 ? "" : "s").\n\n" : ""
+                    resultMessage = prefix + outcome.failures.prefix(4).joined(separator: "\n")
                 }
-                succeeded += 1
-            } catch {
-                failures.append("\(entry.title): \(error.localizedDescription)")
             }
-
-            if let activeDrive {
-                ExternalDriveStore.shared.endAccess(activeDrive)
-            }
-            if let downloadedSourceURL {
-                try? FileManager.default.removeItem(at: downloadedSourceURL)
-            }
-            try? FileManager.default.removeItem(at: renderTempURL)
-            processedCount += 1
-        }
-
-        if !collectedShareURLs.isEmpty {
-            shareURLs = collectedShareURLs
-            showShareSheet = true
-        }
-
-        if processingCancelled {
-            resultTitle = "Batch Export Cancelled"
-            resultMessage = "Exported \(succeeded) of \(items.count) photo\(items.count == 1 ? "" : "s") before cancellation."
-        } else if failures.isEmpty {
-            resultTitle = "Export Complete"
-            resultMessage = "Exported \(succeeded) \(chosenOptions.format.title) photo\(succeeded == 1 ? "" : "s") to \(chosenDestination.title)."
-            onCompleted?()
-        } else {
-            resultTitle = "Export Finished With Issues"
-            let prefix = succeeded > 0 ? "Exported \(succeeded) photo\(succeeded == 1 ? "" : "s").\n\n" : ""
-            resultMessage = prefix + failures.prefix(4).joined(separator: "\n")
-        }
+        )
     }
 
     private func appendPickedFiles(_ urls: [URL]) {

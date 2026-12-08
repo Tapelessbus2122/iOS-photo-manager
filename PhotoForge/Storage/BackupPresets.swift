@@ -196,11 +196,13 @@ final class BackupPresetStore: ObservableObject {
             presets.insert(normalized, at: 0)
         }
         persist()
+        CatalogSyncEngine.shared.recordLocalChange(entityKind: .backupPreset, entityKey: normalized.id.uuidString)
     }
 
     func delete(_ id: UUID) {
         presets.removeAll { $0.id == id }
         persist()
+        CatalogSyncEngine.shared.recordLocalChange(entityKind: .backupPreset, entityKey: id.uuidString, isDelete: true)
     }
 
     func recordRun(presetID: UUID, summary: String, at date: Date = Date()) {

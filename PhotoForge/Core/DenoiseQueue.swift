@@ -252,7 +252,10 @@ enum DenoisePipeline {
                         settings: DenoiseSettings = DenoiseSettings(),
                         xmpData: Data? = nil,
                         progress: @escaping (Double) -> Void,
-                        isCancelled: @escaping () -> Bool) throws -> URL {
+                        isCancelled: @escaping () -> Bool,
+                        computeUnitsProvider: (() -> MLComputeUnits)? = nil,
+                        softwareRendererProvider: (() -> Bool)? = nil,
+                        pauseGate: (() -> Bool)? = nil) throws -> URL {
         let raw = try RawDecoder.decode(url: url)
         progress(Stage.decoding.rawValue)
 
@@ -265,7 +268,10 @@ enum DenoisePipeline {
                                       height: raw.height,
                                       iso: raw.iso,
                                       progress: { value in progress(0.02 + value * 0.96) },
-                                      isCancelled: isCancelled)
+                                      isCancelled: isCancelled,
+                                      computeUnitsProvider: computeUnitsProvider,
+                                      softwareRendererProvider: softwareRendererProvider,
+                                      pauseGate: pauseGate)
 
         if isCancelled() { throw DenoiseError.cancelled }
 
@@ -298,7 +304,21 @@ enum DenoisePipeline {
 }
 
 final class CancelFlag: @unchecked Sendable {
-    var cancelled = false
+    private let lock = NSLock()
+    private var _cancelled = false
+
+    var cancelled: Bool {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _cancelled
+        }
+        set {
+            lock.lock()
+            _cancelled = newValue
+            lock.unlock()
+        }
+    }
 }
 
 @MainActor
@@ -326,6 +346,7 @@ final class DenoiseQueue: ObservableObject {
     private let defaults: UserDefaults
     private var worker: Task<Void, Never>?
     private var cancelFlag: CancelFlag?
+    private var activeManagedJobID: UUID?
 
     init(persistenceURL: URL? = nil, defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -340,6 +361,7 @@ final class DenoiseQueue: ObservableObject {
         exportsDirectory = documents.appendingPathComponent("Exports", isDirectory: true)
         try? FileManager.default.createDirectory(at: exportsDirectory, withIntermediateDirectories: true)
 
+        let isDefaultSharedStore = (persistenceURL == nil)
         if let persistenceURL {
             self.persistenceURL = persistenceURL
         } else {
@@ -349,6 +371,13 @@ final class DenoiseQueue: ObservableObject {
                 .appendingPathComponent("denoise-queue.json")
         }
         self.jobs = Self.loadPersistedJobs(from: self.persistenceURL)
+
+        if isDefaultSharedStore {
+            JobManager.shared.registerPayloadResumer(for: .denoise) { [weak self] _, context in
+                guard let self else { return .failed("Denoise queue unavailable.") }
+                return await self.executeManagedQueue(context: context)
+            }
+        }
     }
 
     private func persistPostLUTSettings() {
@@ -417,37 +446,113 @@ final class DenoiseQueue: ObservableObject {
 
     func start() {
         guard !isRunning else { return }
+        let queuedCount = jobs.filter { $0.status == .queued }.count
+        guard queuedCount > 0 else { return }
+
         for index in jobs.indices where jobs[index].status == .queued && !jobs[index].usesCustomTuning {
             jobs[index].model = selectedModel
             jobs[index].settings = settings
         }
         persistQueue()
         isRunning = true
-        worker = Task { await runAll() }
+
+        let payload = BackgroundJobPayload.denoise(
+            model: selectedModel,
+            destinationPath: exportDestination.displayTitle
+        )
+        let requiresNetwork = !exportDestination.location.isLocalFilesystem
+        activeManagedJobID = JobManager.shared.enqueue(
+            kind: .denoise,
+            title: "RAW Denoise (\(queuedCount) file\(queuedCount == 1 ? "" : "s"))",
+            subtitle: "Starting queue…",
+            totalItems: queuedCount,
+            payload: payload,
+            requiresNetwork: requiresNetwork
+        ) { [weak self] context in
+            guard let self else { return .cancelled }
+            return await self.executeManagedQueue(context: context)
+        }
     }
 
     func cancelAll() {
         cancelFlag?.cancelled = true
         worker?.cancel()
+        if let activeManagedJobID {
+            self.activeManagedJobID = nil
+            JobManager.shared.cancel(jobID: activeManagedJobID)
+        }
         for index in jobs.indices where jobs[index].status == .queued {
             jobs[index].status = .cancelled
         }
         persistQueue()
     }
 
-    private func runAll() async {
+    private func executeManagedQueue(context: JobExecutionContext) async -> BackgroundJobOutcome {
+        isRunning = true
+        let flag = CancelFlag()
+        cancelFlag = flag
+        context.taskHandle.onExpire {
+            flag.cancelled = true
+        }
         defer {
             isRunning = false
             worker = nil
+            activeManagedJobID = nil
             persistQueue()
         }
+
+        let initialQueued = jobs.filter { $0.status == .queued }
+        let total = max(1, initialQueued.count)
+        var completed = 0
+        var failedCount = 0
+        var lastErrText: String?
+
         while let next = jobs.first(where: { $0.status == .queued }) {
-            if Task.isCancelled { break }
-            await runJob(next.id)
+            if Task.isCancelled || context.taskHandle.isCancelled {
+                if context.taskHandle.isExpired {
+                    return .interrupted
+                }
+                return .cancelled
+            }
+            do {
+                try await context.waitIfPaused(nil)
+            } catch {
+                return context.taskHandle.isExpired ? .interrupted : .cancelled
+            }
+
+            let fileIndex = completed
+            await runJob(next.id, jobContext: context, fileIndex: fileIndex, totalFiles: total, sharedFlag: flag)
+
+            if let updated = jobs.first(where: { $0.id == next.id }) {
+                if updated.status == .failed {
+                    failedCount += 1
+                    lastErrText = updated.message
+                } else if updated.status == .cancelled {
+                    if context.taskHandle.isExpired {
+                        return .interrupted
+                    }
+                    return .cancelled
+                }
+            }
+            completed += 1
         }
+
+        if context.taskHandle.isExpired {
+            return .interrupted
+        }
+        if failedCount > 0 {
+            return .needsAttention("\(failedCount) RAW file\(failedCount == 1 ? "" : "s") failed: \(lastErrText ?? "Check Denoise tab.")")
+        }
+        return .finished(subtitle: "Denoised \(completed) file\(completed == 1 ? "" : "s")")
     }
 
-    private func runJob(_ id: UUID) async {
+    private func runJob(
+        _ id: UUID,
+        jobContext: JobExecutionContext? = nil,
+        fileIndex: Int = 0,
+        totalFiles: Int = 1,
+        sharedFlag: CancelFlag? = nil
+    ) async {
         guard let index = jobs.firstIndex(where: { $0.id == id }) else { return }
         let job = jobs[index]
         jobs[index].status = .running
@@ -457,11 +562,14 @@ final class DenoiseQueue: ObservableObject {
 
         let model = job.model
         let jobSettings = job.settings
-        let units: MLComputeUnits = computeOnNeuralEngine ? .cpuAndNeuralEngine : .cpuOnly
+        let preferANE = computeOnNeuralEngine
+        let initialUnits: MLComputeUnits = (preferANE && !AppRuntimeState.shared.isBackgrounded)
+            ? .cpuAndNeuralEngine
+            : .cpuOnly
         let targetDestination = exportDestination
         let jobXMP = job.xmpData
         let source = job.url
-        let flag = CancelFlag()
+        let flag = sharedFlag ?? CancelFlag()
         cancelFlag = flag
 
         let needsRemoteDelivery = !targetDestination.location.isLocalFilesystem || targetDestination.location.drive != nil
@@ -478,10 +586,23 @@ final class DenoiseQueue: ObservableObject {
             return
         }
 
+        let jobTitle = job.title
         let relay: @Sendable (Double) -> Void = { value in
             let scaled = needsRemoteDelivery ? value * 0.90 : value
             Task { @MainActor [weak self] in
                 self?.updateProgress(id, scaled)
+                if let jobContext {
+                    let overall = (Double(fileIndex) + scaled) / Double(max(totalFiles, 1))
+                    let bgCPU = AppRuntimeState.shared.isBackgrounded
+                    await jobContext.updateProgress(
+                        overall,
+                        fileIndex,
+                        totalFiles,
+                        "\(jobTitle) (\(fileIndex + 1)/\(totalFiles))",
+                        bgCPU,
+                        nil
+                    )
+                }
             }
         }
 
@@ -490,11 +611,17 @@ final class DenoiseQueue: ObservableObject {
                 try DenoisePipeline.process(url: source,
                                             model: model,
                                             destination: localWriteURL,
-                                            computeUnits: units,
+                                            computeUnits: initialUnits,
                                             settings: jobSettings,
                                             xmpData: jobXMP,
                                             progress: relay,
-                                            isCancelled: { flag.cancelled })
+                                            isCancelled: { flag.cancelled },
+                                            computeUnitsProvider: {
+                                                (preferANE && !AppRuntimeState.shared.isBackgrounded) ? .cpuAndNeuralEngine : .cpuOnly
+                                            },
+                                            softwareRendererProvider: {
+                                                AppRuntimeState.shared.isBackgrounded
+                                            })
             }.value
 
             var summary: String?
@@ -517,6 +644,9 @@ final class DenoiseQueue: ObservableObject {
                 }
                 summary = "Saved to \(drive.name) · \(deliveredName)"
             case .server(let profile):
+                if let jobContext {
+                    try await jobContext.waitIfPaused(true)
+                }
                 isTemporary = true
                 let deliveredName = try await deliverToServer(dngURL: output,
                                                               baseName: job.title,
@@ -555,6 +685,7 @@ final class DenoiseQueue: ObservableObject {
                             adjustments: gradedAdjustments,
                             options: postLUT.exportOptions,
                             lutCube: preparedCube,
+                            useCPU: AppRuntimeState.shared.isBackgrounded,
                             to: tempGradedURL
                         )
                     }.value
@@ -598,6 +729,15 @@ final class DenoiseQueue: ObservableObject {
             }
             if let index = jobs.firstIndex(where: { $0.id == id }) {
                 jobs[index].status = .cancelled
+                persistQueue()
+            }
+        } catch DenoiseError.cancelled {
+            if targetDestination.location != .local {
+                try? FileManager.default.removeItem(at: localWriteURL)
+                try? FileManager.default.removeItem(at: localWriteURL.deletingPathExtension().appendingPathExtension("xmp"))
+            }
+            if let index = jobs.firstIndex(where: { $0.id == id }) {
+                jobs[index].status = (jobContext?.taskHandle.isExpired == true) ? .queued : .cancelled
                 persistQueue()
             }
         } catch {

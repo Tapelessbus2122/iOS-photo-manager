@@ -1993,5 +1993,6 @@ final class GearPlannerStore: ObservableObject {
         } catch {
             AppDiagnostics.recordError("gear_planner.persist_failed", error: error)
         }
+        CatalogSyncEngine.shared.recordLocalChange(entityKind: .gearPlanner, entityKey: "gear")
     }
 }

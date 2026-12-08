@@ -7,7 +7,7 @@ struct PhotoForgeAppSnapshot: Codable {
     var format: String = Self.formatIdentifier
     var schemaVersion: Int = Self.currentSchemaVersion
     var exportedAt: Date = Date()
-    var appVersion: String = "1.14.0"
+    var appVersion: String = "1.15.0"
     var gearPlanner: GearPlannerSnapshot? = nil
     var motorsportProfile: MotorsportProfile? = nil
     var motorsportMetadataPresets: [MotorsportMetadataPreset] = []
@@ -18,6 +18,10 @@ struct PhotoForgeAppSnapshot: Codable {
     var groupRawCompanionPairs: Bool? = nil
     var autoAdvanceAfterCull: Bool? = nil
     var cubeLUTLibrary: CubeLUTLibrarySnapshot? = nil
+    var workflows: [WorkflowDefinition]? = nil
+    var jobConcurrencyMode: JobConcurrencyMode? = nil
+    var jobGuardRails: JobGuardRailSettings? = nil
+    var nasHubSyncConfig: NASHubSyncConfig? = nil
 
     enum CodingKeys: String, CodingKey {
         case format, schemaVersion, exportedAt, appVersion
@@ -25,13 +29,14 @@ struct PhotoForgeAppSnapshot: Codable {
         case backupPresets, transferHistory, serverProfiles
         case appearance, groupRawCompanionPairs, autoAdvanceAfterCull
         case cubeLUTLibrary
+        case workflows, jobConcurrencyMode, jobGuardRails, nasHubSyncConfig
     }
 
     init(
         format: String = Self.formatIdentifier,
         schemaVersion: Int = Self.currentSchemaVersion,
         exportedAt: Date = Date(),
-        appVersion: String = "1.14.0",
+        appVersion: String = "1.15.0",
         gearPlanner: GearPlannerSnapshot? = nil,
         motorsportProfile: MotorsportProfile? = nil,
         motorsportMetadataPresets: [MotorsportMetadataPreset] = [],
@@ -41,7 +46,11 @@ struct PhotoForgeAppSnapshot: Codable {
         appearance: AppearancePreferencesSnapshot? = nil,
         groupRawCompanionPairs: Bool? = nil,
         autoAdvanceAfterCull: Bool? = nil,
-        cubeLUTLibrary: CubeLUTLibrarySnapshot? = nil
+        cubeLUTLibrary: CubeLUTLibrarySnapshot? = nil,
+        workflows: [WorkflowDefinition]? = nil,
+        jobConcurrencyMode: JobConcurrencyMode? = nil,
+        jobGuardRails: JobGuardRailSettings? = nil,
+        nasHubSyncConfig: NASHubSyncConfig? = nil
     ) {
         self.format = format
         self.schemaVersion = schemaVersion
@@ -57,6 +66,10 @@ struct PhotoForgeAppSnapshot: Codable {
         self.groupRawCompanionPairs = groupRawCompanionPairs
         self.autoAdvanceAfterCull = autoAdvanceAfterCull
         self.cubeLUTLibrary = cubeLUTLibrary
+        self.workflows = workflows
+        self.jobConcurrencyMode = jobConcurrencyMode
+        self.jobGuardRails = jobGuardRails
+        self.nasHubSyncConfig = nasHubSyncConfig
     }
 
     init(from decoder: Decoder) throws {
@@ -75,6 +88,10 @@ struct PhotoForgeAppSnapshot: Codable {
         groupRawCompanionPairs = try container.decodeIfPresent(Bool.self, forKey: .groupRawCompanionPairs)
         autoAdvanceAfterCull = try container.decodeIfPresent(Bool.self, forKey: .autoAdvanceAfterCull)
         cubeLUTLibrary = try container.decodeIfPresent(CubeLUTLibrarySnapshot.self, forKey: .cubeLUTLibrary)
+        workflows = try container.decodeIfPresent([WorkflowDefinition].self, forKey: .workflows)
+        jobConcurrencyMode = try container.decodeIfPresent(JobConcurrencyMode.self, forKey: .jobConcurrencyMode)
+        jobGuardRails = try container.decodeIfPresent(JobGuardRailSettings.self, forKey: .jobGuardRails)
+        nasHubSyncConfig = try container.decodeIfPresent(NASHubSyncConfig.self, forKey: .nasHubSyncConfig)
     }
 
     func validate() throws {
@@ -108,6 +125,9 @@ struct AppBackupSnapshotImportSummary: Equatable, Sendable {
     var lutPresetsMerged: Int = 0
     var lutFilesRestored: Int = 0
     var appliedLUTPreferences: Bool = false
+    var workflowsMerged: Int = 0
+    var appliedJobSettings: Bool = false
+    var appliedNASHubSyncConfig: Bool = false
 
     var message: String {
         var parts: [String] = []
@@ -144,10 +164,19 @@ struct AppBackupSnapshotImportSummary: Equatable, Sendable {
         } else if appliedLUTPreferences {
             parts.append(".cube LUT preferences")
         }
+        if workflowsMerged > 0 {
+            parts.append("\(workflowsMerged) workflow\(workflowsMerged == 1 ? "" : "s")")
+        }
+        if appliedJobSettings {
+            parts.append("background job settings")
+        }
+        if appliedNASHubSyncConfig {
+            parts.append("NAS Hub sync config")
+        }
         let body = parts.isEmpty
             ? "Everything in this snapshot was already present."
             : "Imported: " + parts.joined(separator: ", ") + "."
-        return "\(body)\n\nNote: Server passwords and SSH private keys live in Keychain only and are never stored in snapshots—re-enter credentials on a new device."
+        return "\(body)\n\nNote: Server passwords, SSH private keys, and P2P pairing keys stay in local Keychain/storage only and are never stored in snapshots—re-enter credentials on a new device."
     }
 }
 
@@ -164,12 +193,18 @@ enum AppBackupSnapshotManager {
         cullingPreferences: PhotoCullingPreferences? = nil,
         cubeLUTLibrary: CubeLUTLibrary? = nil,
         denoiseQueue: DenoiseQueue? = nil,
-        includeEmbeddedCubeFiles: Bool? = nil
+        includeEmbeddedCubeFiles: Bool? = nil,
+        workflowStore: WorkflowStore? = nil,
+        jobManager: JobManager? = nil,
+        catalogSync: CatalogSyncEngine? = nil
     ) throws -> PhotoForgeAppSnapshot {
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.14.0"
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.15.0"
         let activeCullingPrefs = cullingPreferences ?? .shared
         let activeLUTLibrary = cubeLUTLibrary ?? .shared
         let activeDenoiseQueue = denoiseQueue ?? .shared
+        let activeWorkflowStore = workflowStore ?? .shared
+        let activeJobManager = jobManager ?? .shared
+        let activeCatalogSync = catalogSync ?? .shared
         let lutSnapshot = activeLUTLibrary.makeSnapshot(
             includeEmbeddedFiles: includeEmbeddedCubeFiles,
             denoisePostLUTSettings: activeDenoiseQueue.postLUTSettings
@@ -186,7 +221,11 @@ enum AppBackupSnapshotManager {
             appearance: appearance.makeSnapshot(),
             groupRawCompanionPairs: pairingPreferences.groupRawCompanionPairs,
             autoAdvanceAfterCull: activeCullingPrefs.autoAdvanceAfterCull,
-            cubeLUTLibrary: lutSnapshot
+            cubeLUTLibrary: lutSnapshot,
+            workflows: activeWorkflowStore.workflows,
+            jobConcurrencyMode: activeJobManager.concurrencyMode,
+            jobGuardRails: activeJobManager.guardRails,
+            nasHubSyncConfig: activeCatalogSync.nasConfig
         )
     }
 
@@ -208,7 +247,10 @@ enum AppBackupSnapshotManager {
         cullingPreferences: PhotoCullingPreferences? = nil,
         cubeLUTLibrary: CubeLUTLibrary? = nil,
         denoiseQueue: DenoiseQueue? = nil,
-        includeEmbeddedCubeFiles: Bool? = nil
+        includeEmbeddedCubeFiles: Bool? = nil,
+        workflowStore: WorkflowStore? = nil,
+        jobManager: JobManager? = nil,
+        catalogSync: CatalogSyncEngine? = nil
     ) throws -> URL {
         let snapshot = try exportSnapshot(
             gearPlanner: gearPlanner ?? .shared,
@@ -221,7 +263,10 @@ enum AppBackupSnapshotManager {
             cullingPreferences: cullingPreferences ?? .shared,
             cubeLUTLibrary: cubeLUTLibrary ?? .shared,
             denoiseQueue: denoiseQueue ?? .shared,
-            includeEmbeddedCubeFiles: includeEmbeddedCubeFiles
+            includeEmbeddedCubeFiles: includeEmbeddedCubeFiles,
+            workflowStore: workflowStore ?? .shared,
+            jobManager: jobManager ?? .shared,
+            catalogSync: catalogSync ?? .shared
         )
         let data = try encodeSnapshot(snapshot)
         let url = FileManager.default.temporaryDirectory
@@ -256,7 +301,10 @@ enum AppBackupSnapshotManager {
         pairingPreferences: PhotoPairingPreferences,
         cullingPreferences: PhotoCullingPreferences? = nil,
         cubeLUTLibrary: CubeLUTLibrary? = nil,
-        denoiseQueue: DenoiseQueue? = nil
+        denoiseQueue: DenoiseQueue? = nil,
+        workflowStore: WorkflowStore? = nil,
+        jobManager: JobManager? = nil,
+        catalogSync: CatalogSyncEngine? = nil
     ) throws -> AppBackupSnapshotImportSummary {
         try snapshot.validate()
 
@@ -303,6 +351,22 @@ enum AppBackupSnapshotManager {
             } else if lutImport.updatedFavorites > 0 || lutSnapshot.defaultExportOptions != nil || lutSnapshot.embedFilesInAppSnapshot != nil {
                 summary.appliedLUTPreferences = true
             }
+        }
+        if let importedWorkflows = snapshot.workflows, !importedWorkflows.isEmpty {
+            summary.workflowsMerged = (workflowStore ?? .shared).mergeImported(importedWorkflows)
+        }
+        let targetJobManager = jobManager ?? .shared
+        if let concurrencyMode = snapshot.jobConcurrencyMode {
+            targetJobManager.concurrencyMode = concurrencyMode
+            summary.appliedJobSettings = true
+        }
+        if let guardRails = snapshot.jobGuardRails {
+            targetJobManager.guardRails = guardRails
+            summary.appliedJobSettings = true
+        }
+        if let importedNASConfig = snapshot.nasHubSyncConfig {
+            (catalogSync ?? .shared).nasConfig = importedNASConfig
+            summary.appliedNASHubSyncConfig = true
         }
 
         return summary

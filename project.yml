@@ -2,7 +2,7 @@ name: PhotoForge
 options:
   bundleIdPrefix: com.tapelessbus
   deploymentTarget:
-    iOS: "17.0"
+    iOS: "26.0"
   createIntermediateGroups: true
   groupSortPosition: top
 
@@ -23,7 +23,7 @@ packages:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "26.0"
     ENABLE_USER_SCRIPT_SANDBOXING: NO
     SWIFT_STRICT_CONCURRENCY: minimal
     LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
@@ -47,12 +47,15 @@ targets:
         product: NIOSSH
       - package: swift-nio
         product: NIO
+      - target: PhotoForgeWidgets
+        embed: true
+        codeSign: false
     info:
       path: PhotoForge/Resources/Info.plist
       properties:
         CFBundleDisplayName: PhotoForge
-        CFBundleShortVersionString: "1.14.0"
-        CFBundleVersion: "64"
+        CFBundleShortVersionString: "1.15.0"
+        CFBundleVersion: "65"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -60,12 +63,22 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
-        NSLocalNetworkUsageDescription: PhotoForge connects to SMB, FTP, SFTP and WebDAV servers on your local network to browse and transfer photos.
-        NSPhotoLibraryAddUsageDescription: PhotoForge can save exported DNG files to your photo library.
-        NSPhotoLibraryUsageDescription: PhotoForge can import RAW photos from your photo library.
+        NSLocalNetworkUsageDescription: PhotoForge uses the local network for SMB, FTP, SFTP, and WebDAV NAS transfers, receiving live photos from Sony cameras over FTP, and syncing your catalog with your iPad or iPhone.
+        NSPhotoLibraryAddUsageDescription: PhotoForge can save exported DNG files, graded photos, and video frame grabs to your photo library.
+        NSPhotoLibraryUsageDescription: PhotoForge can import RAW photos and videos from your photo library.
         NSLocationWhenInUseUsageDescription: PhotoForge uses your location only when you tap Use My Location in the Sun & Light Planner to calculate local sun and moon angles.
         UIBackgroundModes:
-          - fetch
+          - processing
+        BGTaskSchedulerPermittedIdentifiers:
+          - "$(PRODUCT_BUNDLE_IDENTIFIER).job.*"
+        NSBonjourServices:
+          - "_photoforge-sync._tcp"
+          - "_ftp._tcp"
+        NSSupportsLiveActivities: true
+        CFBundleURLTypes:
+          - CFBundleURLName: com.tapelessbus.photoforge
+            CFBundleURLSchemes:
+              - photoforge
         UIRequiresFullScreen: false
         ITSAppUsesNonExemptEncryption: false
         LSApplicationCategoryType: public.app-category.photography
@@ -89,6 +102,13 @@ targets:
             CFBundleTypeRole: Viewer
             LSItemContentTypes:
               - public.image
+          - CFBundleTypeName: Video Clip
+            LSHandlerRank: Alternate
+            CFBundleTypeRole: Viewer
+            LSItemContentTypes:
+              - public.movie
+              - public.mpeg-4
+              - com.apple.quicktime-movie
           - CFBundleTypeName: GPX Track
             LSHandlerRank: Alternate
             CFBundleTypeRole: Viewer
@@ -109,8 +129,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tapelessbus.photoforge
-        MARKETING_VERSION: "1.14.0"
-        CURRENT_PROJECT_VERSION: "64"
+        MARKETING_VERSION: "1.15.0"
+        CURRENT_PROJECT_VERSION: "65"
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
@@ -124,6 +144,35 @@ targets:
     scheme:
       testTargets:
         - PhotoForgeTests
+
+  PhotoForgeWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: PhotoForgeWidgets
+        excludes:
+          - "Info.plist"
+      - path: PhotoForge/Core/Jobs/JobWidgetSnapshot.swift
+    info:
+      path: PhotoForgeWidgets/Info.plist
+      properties:
+        CFBundleDisplayName: PhotoForge Widgets
+        CFBundleShortVersionString: "1.15.0"
+        CFBundleVersion: "65"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tapelessbus.photoforge.widgets
+        MARKETING_VERSION: "1.15.0"
+        CURRENT_PROJECT_VERSION: "65"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Manual
+        DEVELOPMENT_TEAM: ""
+        SWIFT_VERSION: "5.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"
 
   PhotoForgeTests:
     type: bundle.unit-test
@@ -139,4 +188,4 @@ targets:
         DEVELOPMENT_TEAM: ""
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_VERSION: "5.0"
-        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "26.0"

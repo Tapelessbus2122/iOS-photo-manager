@@ -4,6 +4,7 @@ import UIKit
 struct ServersView: View {
     @EnvironmentObject private var servers: ServerStore
     @EnvironmentObject private var appearance: AppearanceSettings
+    @ObservedObject private var featureFlags = FeatureFlags.shared
     @State private var draft: ServerProfile?
 
     var body: some View {
@@ -43,6 +44,16 @@ struct ServersView: View {
             } footer: {
                 Text("Credentials and SSH keys are stored in the iOS keychain. Plain FTP is unencrypted; use FTPS or SFTP (password or SSH key) for encrypted transfers.")
                     .font(.system(size: 11, design: .rounded))
+            }
+
+            if featureFlags.catalogSyncEnabled {
+                Section("Catalog Sync") {
+                    NavigationLink {
+                        CatalogSyncView()
+                    } label: {
+                        Label("iPhone & iPad Catalog Sync", systemImage: "arrow.triangle.2.circlepath.circle")
+                    }
+                }
             }
         }
         .listStyle(.insetGrouped)

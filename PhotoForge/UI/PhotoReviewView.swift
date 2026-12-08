@@ -15,6 +15,9 @@ struct PhotoAnnotation: Codable, Equatable {
     var corner = ""
     var captureDetails = ""
     var adjustments: PhotoAdjustments? = nil
+    var mediaType: MediaKind = .photo
+    var stableID: UUID? = nil
+    var fieldTimestamps: PhotoAnnotationFieldTimestamps? = nil
 
     enum CodingKeys: String, CodingKey {
         case rating
@@ -27,6 +30,9 @@ struct PhotoAnnotation: Codable, Equatable {
         case corner
         case captureDetails
         case adjustments
+        case mediaType
+        case stableID
+        case fieldTimestamps
     }
 
     init(rating: Int = 0,
@@ -38,7 +44,10 @@ struct PhotoAnnotation: Codable, Equatable {
          driver: String = "",
          corner: String = "",
          captureDetails: String = "",
-         adjustments: PhotoAdjustments? = nil) {
+         adjustments: PhotoAdjustments? = nil,
+         mediaType: MediaKind = .photo,
+         stableID: UUID? = nil,
+         fieldTimestamps: PhotoAnnotationFieldTimestamps? = nil) {
         self.rating = rating
         self.rejected = rejected
         self.event = event
@@ -49,6 +58,9 @@ struct PhotoAnnotation: Codable, Equatable {
         self.corner = corner
         self.captureDetails = captureDetails
         self.adjustments = adjustments
+        self.mediaType = mediaType
+        self.stableID = stableID
+        self.fieldTimestamps = fieldTimestamps
     }
 
     init(from decoder: Decoder) throws {
@@ -63,6 +75,23 @@ struct PhotoAnnotation: Codable, Equatable {
         corner = try container.decodeIfPresent(String.self, forKey: .corner) ?? ""
         captureDetails = try container.decodeIfPresent(String.self, forKey: .captureDetails) ?? ""
         adjustments = try container.decodeIfPresent(PhotoAdjustments.self, forKey: .adjustments)
+        mediaType = try container.decodeIfPresent(MediaKind.self, forKey: .mediaType) ?? .photo
+        stableID = try container.decodeIfPresent(UUID.self, forKey: .stableID)
+        fieldTimestamps = try container.decodeIfPresent(PhotoAnnotationFieldTimestamps.self, forKey: .fieldTimestamps)
+    }
+
+    static func == (lhs: PhotoAnnotation, rhs: PhotoAnnotation) -> Bool {
+        lhs.rating == rhs.rating &&
+        lhs.rejected == rhs.rejected &&
+        lhs.event == rhs.event &&
+        lhs.track == rhs.track &&
+        lhs.session == rhs.session &&
+        lhs.carNumber == rhs.carNumber &&
+        lhs.driver == rhs.driver &&
+        lhs.corner == rhs.corner &&
+        lhs.captureDetails == rhs.captureDetails &&
+        lhs.adjustments == rhs.adjustments &&
+        lhs.mediaType == rhs.mediaType
     }
 
     var searchableText: String {
@@ -107,11 +136,41 @@ enum PhotoAnnotationStore {
                   annotation.searchableText.localizedCaseInsensitiveContains(query) else { return nil }
             let path = String(storedKey.dropFirst(prefix.count))
             let name = RemotePath.lastComponent(path)
-            let ext = URL(fileURLWithPath: name).pathExtension.uppercased()
-            guard ["DNG", "CR2", "CR3", "NEF", "ARW", "RAF", "ORF", "RW2",
-                   "TIF", "TIFF", "JPG", "JPEG", "HEIC", "HEIF", "HIF", "PNG"].contains(ext) else { return nil }
+            let allowed = FeatureFlags.isVideoSupportEnabled
+                ? PhotoFileFormat.allMediaExtensionsUpper
+                : PhotoFileFormat.allPhotoExtensionsUpper
+            guard allowed.contains(URL(fileURLWithPath: name).pathExtension.uppercased()) else { return nil }
             return RemoteItem(name: name, path: path, isDirectory: false, size: 0, modified: nil)
         }
+    }
+
+    static func annotationsSnapshot() -> [String: PhotoAnnotation] {
+        annotations
+    }
+
+    @discardableResult
+    static func mergeSyncedAnnotations(_ incoming: [String: PhotoAnnotation]) throws -> Int {
+        guard !incoming.isEmpty else { return 0 }
+        var updated = annotations
+        var changed = 0
+        for (annotationKey, remoteValue) in incoming {
+            if let existing = updated[annotationKey] {
+                let merged = SyncConflictMerger.merge(local: existing, remote: remoteValue)
+                if merged != existing || merged.fieldTimestamps != existing.fieldTimestamps {
+                    updated[annotationKey] = merged
+                    changed += 1
+                }
+            } else {
+                updated[annotationKey] = remoteValue
+                changed += 1
+            }
+        }
+        if changed > 0 {
+            try persist(updated)
+            annotations = updated
+            PhotoAnnotationObserver.shared.notifyChanged()
+        }
+        return changed
     }
 
     static func save(_ annotation: PhotoAnnotation, for item: RemoteItem, in location: StorageLocation) throws {
@@ -122,12 +181,34 @@ enum PhotoAnnotationStore {
                      in location: StorageLocation) throws {
         guard !updates.isEmpty else { return }
         var updated = annotations
+        let suppressSync = CatalogSyncEngine.suppressionGate.isSuppressed
+        let nowHLC = CatalogSyncEngine.currentHLCNow()
+        var changedKeys: [String] = []
+
         for update in updates {
-            updated[key(for: update.item, in: location)] = update.annotation
+            let k = key(for: update.item, in: location)
+            if suppressSync {
+                updated[k] = update.annotation
+            } else {
+                updated[k] = SyncConflictMerger.stampModifiedAnnotation(
+                    previous: updated[k],
+                    current: update.annotation,
+                    clock: nowHLC
+                )
+                changedKeys.append(k)
+            }
         }
         try persist(updated)
         annotations = updated
         PhotoAnnotationObserver.shared.notifyChanged()
+
+        if !suppressSync && !changedKeys.isEmpty {
+            Task { @MainActor in
+                for k in changedKeys {
+                    CatalogSyncEngine.shared.recordLocalChange(entityKind: .photoAnnotation, entityKey: k)
+                }
+            }
+        }
     }
 
     static func removeAnnotations(for items: [RemoteItem], in location: StorageLocation) throws {

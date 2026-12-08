@@ -215,10 +215,12 @@ final class BrowserModel: ObservableObject {
     }
 
     func importPhotosByCaptureDate(_ urls: [URL]) async {
-        let photoExtensions: Set<String> = [
-            "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2",
-            "tif", "tiff", "jpg", "jpeg", "heic", "heif", "hif", "png"
-        ]
+        let supportedExtensions: Set<String> = FeatureFlags.isVideoSupportEnabled
+            ? PhotoFileFormat.allMediaExtensionsLower
+            : [
+                "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2",
+                "tif", "tiff", "jpg", "jpeg", "heic", "heif", "hif", "png"
+            ]
         var folderPaths: [String: String] = [:]
         var failures: [String] = []
         var serverProvider: RemoteProvider?
@@ -236,8 +238,8 @@ final class BrowserModel: ObservableObject {
 
             for url in urls {
                 statusText = "Organizing \(url.lastPathComponent)"
-                guard photoExtensions.contains(url.pathExtension.lowercased()) else {
-                    failures.append("\(url.lastPathComponent): unsupported photo type")
+                guard supportedExtensions.contains(url.pathExtension.lowercased()) else {
+                    failures.append("\(url.lastPathComponent): unsupported media type")
                     continue
                 }
                 let accessed = url.startAccessingSecurityScopedResource()

@@ -712,6 +712,8 @@ final class BackupModel: ObservableObject {
 
     // MARK: Backup
 
+    private var activeManagedJobID: UUID?
+
     func startBackup() {
         guard phase == .scanned,
               let plan,
@@ -732,17 +734,36 @@ final class BackupModel: ObservableObject {
         lastThroughputSampleBytes = 0
         progress = BackupProgress(totalFiles: totalFiles, totalBytes: totalBytes, startedAt: Date())
         knownFolders = plan.existingFolders
-        beginBackgroundWork()
         AppDiagnostics.record("backup.started mode=\(mode.rawValue) files=\(totalFiles) bytes=\(totalBytes) secondary=\(sec != nil)")
-        runTask = Task {
-            await runBackup(
+
+        let usesNetwork = !source.isLocalFilesystem || !destination.isLocalFilesystem || (sec.map { !$0.isLocalFilesystem } ?? false)
+        let title = "\(mode.title) (\(totalFiles) file\(totalFiles == 1 ? "" : "s"))"
+        let subtitle = "\(source.title) → \(destination.title)"
+        let payload = BackgroundJobPayload.transferBackup(
+            presetID: activePresetID,
+            modeRaw: mode.rawValue,
+            summary: subtitle
+        )
+
+        activeManagedJobID = JobManager.shared.enqueue(
+            kind: .transferBackup,
+            title: title,
+            subtitle: subtitle,
+            totalItems: totalFiles,
+            payload: payload,
+            requiresNetwork: usesNetwork
+        ) { [weak self] context in
+            guard let self else { return .cancelled }
+            return await self.runBackup(
                 primaryPlan: plan,
                 primaryDestination: destination,
-                primaryPath: destinationPath,
+                primaryPath: self.destinationPath,
                 secondaryPlan: secPlan,
                 secondaryDestination: sec,
                 secondaryPath: secPath,
-                mode: mode
+                mode: mode,
+                totalPlannedFiles: totalFiles,
+                jobContext: context
             )
         }
     }
@@ -750,8 +771,63 @@ final class BackupModel: ObservableObject {
     func cancel() {
         scanTask?.cancel()
         runTask?.cancel()
+        if let activeManagedJobID {
+            self.activeManagedJobID = nil
+            JobManager.shared.cancel(jobID: activeManagedJobID)
+        }
     }
 
+    func executePresetSynchronously(
+        _ preset: BackupPreset,
+        jobContext: JobExecutionContext? = nil
+    ) async throws -> BackupResult {
+        try applyPreset(
+            preset,
+            drives: ExternalDriveStore.shared.drives,
+            servers: ServerStore.shared.profiles
+        )
+        guard let destination else {
+            throw RemoteError.connection("Backup destination is unavailable.")
+        }
+        let sec = mode == .backup ? secondaryDestination : nil
+        let secPath = mode == .backup ? secondaryDestinationPath : "/"
+        await runScan(
+            destination: destination,
+            primaryPath: destinationPath,
+            secondaryDestination: sec,
+            secondaryPath: secPath
+        )
+        if let errorText {
+            throw RemoteError.protocolError(errorText)
+        }
+        guard let scannedPlan = plan else {
+            return BackupResult()
+        }
+        let total = totalPlannedTransferFiles
+        if total == 0 {
+            return BackupResult()
+        }
+        phase = .running
+        runningMode = mode
+        result = BackupResult()
+        verifiedFiles = 0
+        progress = BackupProgress(totalFiles: total, totalBytes: totalPlannedTransferBytes, startedAt: Date())
+        knownFolders = scannedPlan.existingFolders
+        _ = await runBackup(
+            primaryPlan: scannedPlan,
+            primaryDestination: destination,
+            primaryPath: destinationPath,
+            secondaryPlan: secondaryPlan,
+            secondaryDestination: sec,
+            secondaryPath: secPath,
+            mode: mode,
+            totalPlannedFiles: total,
+            jobContext: jobContext
+        )
+        return result ?? BackupResult()
+    }
+
+    @discardableResult
     private func runBackup(
         primaryPlan: BackupPlan,
         primaryDestination: StorageLocation,
@@ -759,13 +835,21 @@ final class BackupModel: ObservableObject {
         secondaryPlan: BackupPlan?,
         secondaryDestination: StorageLocation?,
         secondaryPath: String,
-        mode: Mode
-    ) async {
+        mode: Mode,
+        totalPlannedFiles: Int = 0,
+        jobContext: JobExecutionContext? = nil
+    ) async -> BackgroundJobOutcome {
         let source = self.source
         let startedAt = Date()
         var outcome = BackupResult()
+        if jobContext == nil {
+            beginBackgroundWork()
+        }
         defer {
-            endBackgroundWork()
+            if jobContext == nil {
+                endBackgroundWork()
+            }
+            activeManagedJobID = nil
         }
 
         if !primaryPlan.files.isEmpty || mode == .move {
@@ -778,7 +862,9 @@ final class BackupModel: ObservableObject {
                 rawDestinationPath: primaryPath,
                 mode: mode,
                 indexOffset: 0,
-                initialOutcome: outcome
+                totalPlannedFiles: max(totalPlannedFiles, primaryPlan.files.count),
+                initialOutcome: outcome,
+                jobContext: jobContext
             )
         }
 
@@ -798,7 +884,9 @@ final class BackupModel: ObservableObject {
                 rawDestinationPath: secondaryPath,
                 mode: .backup,
                 indexOffset: primaryPlan.files.count,
-                initialOutcome: outcome
+                totalPlannedFiles: max(totalPlannedFiles, primaryPlan.files.count + secondaryPlan.files.count),
+                initialOutcome: outcome,
+                jobContext: jobContext
             )
         }
 
@@ -852,6 +940,18 @@ final class BackupModel: ObservableObject {
             )
         )
         AppDiagnostics.record("backup.finished mode=\(mode.rawValue) copied=\(outcome.copied) failed=\(outcome.failures.count) cancelled=\(outcome.cancelled) removed_folders=\(outcome.removedFolders)")
+
+        if jobContext?.taskHandle.isExpired == true {
+            return .interrupted
+        }
+        if outcome.cancelled {
+            return .cancelled
+        }
+        if !outcome.failures.isEmpty {
+            return .needsAttention("\(outcome.failures.count) item\(outcome.failures.count == 1 ? "" : "s") failed: \(errorSummary ?? "Check Transfer tab.")")
+        }
+        let verb = mode == .move ? "Moved" : "Copied"
+        return .finished(subtitle: "\(verb) \(outcome.copied) files (\(outcome.copiedBytes.byteString))")
     }
 
     private func transferLeg(
@@ -863,7 +963,9 @@ final class BackupModel: ObservableObject {
         rawDestinationPath: String,
         mode: Mode,
         indexOffset: Int,
-        initialOutcome: BackupResult
+        totalPlannedFiles: Int,
+        initialOutcome: BackupResult,
+        jobContext: JobExecutionContext?
     ) async -> BackupResult {
         var outcome = initialOutcome
         let root = Self.normalizedPath(rawDestinationPath, in: destination)
@@ -879,17 +981,34 @@ final class BackupModel: ObservableObject {
             try await connect(source)
             try await connect(destination)
             let rootURL: URL? = try destination.isLocalFilesystem ? LocalStore.localURL(path: root, in: destination) : nil
+            let legUsesNetwork = !source.isLocalFilesystem || !destination.isLocalFilesystem
 
             for (localIndex, file) in files.enumerated() {
-                if Task.isCancelled {
+                if Task.isCancelled || jobContext?.taskHandle.isCancelled == true {
                     outcome.cancelled = true
                     break
+                }
+                if let jobContext {
+                    do {
+                        try await jobContext.waitIfPaused(legUsesNetwork)
+                    } catch {
+                        outcome.cancelled = true
+                        break
+                    }
                 }
                 let globalIndex = indexOffset + localIndex
                 progress.currentIndex = globalIndex
                 progress.currentName = file.name
                 progress.currentSize = file.size
                 progress.currentFraction = 0
+                await jobContext?.updateProgress(
+                    Double(globalIndex) / Double(max(totalPlannedFiles, 1)),
+                    globalIndex,
+                    totalPlannedFiles,
+                    "\(file.name) (\(globalIndex + 1)/\(max(totalPlannedFiles, 1)))",
+                    nil,
+                    nil
+                )
                 do {
                     switch mode {
                     case .backup:
