@@ -94,13 +94,16 @@ final class FTPLiveIngestTests: XCTestCase {
         XCTAssertTrue(banner.hasPrefix("220"), "Unexpected FTP banner: \(banner)")
 
         try await client.sendLine("USER sony")
-        XCTAssertTrue(try await client.readResponse().hasPrefix("331"))
+        let userReply = try await client.readResponse()
+        XCTAssertTrue(userReply.hasPrefix("331"))
 
         try await client.sendLine("PASS TESTPASS")
-        XCTAssertTrue(try await client.readResponse().hasPrefix("230"))
+        let passReply = try await client.readResponse()
+        XCTAssertTrue(passReply.hasPrefix("230"))
 
         try await client.sendLine("TYPE I")
-        XCTAssertTrue(try await client.readResponse().hasPrefix("200"))
+        let typeReply = try await client.readResponse()
+        XCTAssertTrue(typeReply.hasPrefix("200"))
 
         // Upload 1: unique file -> wasDuplicate == false
         let payload = Data("RAW-TEST-IMAGE-BYTES-0123456789".utf8)
@@ -111,10 +114,11 @@ final class FTPLiveIngestTests: XCTestCase {
         let dataPort1 = try XCTUnwrap(Self.parsePASVPort(from: pasv1), "Could not parse PASV port from \(pasv1)")
 
         let dataConn1 = try await LoopbackFTPTestClient.connectData(port: dataPort1)
+        defer { dataConn1.close() }
         try await client.sendLine("STOR DSC00001.JPG")
         let pre1 = try await client.readResponse()
         XCTAssertTrue(pre1.hasPrefix("150") || pre1.hasPrefix("125"), "Unexpected STOR 150 reply: \(pre1)")
-        try await dataConn1.sendAllAndClose(payload)
+        try await dataConn1.sendFinal(payload)
         let done1 = try await client.readResponse()
         XCTAssertTrue(done1.hasPrefix("226"), "Expected 226 transfer complete, got \(done1)")
 
@@ -129,10 +133,11 @@ final class FTPLiveIngestTests: XCTestCase {
         let dataPort2 = try XCTUnwrap(Self.parsePASVPort(from: pasv2), "Could not parse PASV port from \(pasv2)")
 
         let dataConn2 = try await LoopbackFTPTestClient.connectData(port: dataPort2)
+        defer { dataConn2.close() }
         try await client.sendLine("STOR DSC00002.JPG")
         let pre2 = try await client.readResponse()
         XCTAssertTrue(pre2.hasPrefix("150") || pre2.hasPrefix("125"))
-        try await dataConn2.sendAllAndClose(payload)
+        try await dataConn2.sendFinal(payload)
         let done2 = try await client.readResponse()
         XCTAssertTrue(done2.hasPrefix("226"))
 
@@ -263,7 +268,7 @@ private final class LoopbackFTPTestClient: @unchecked Sendable {
         }
     }
 
-    func sendAllAndClose(_ data: Data) async throws {
+    func sendFinal(_ data: Data) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             connection.send(content: data, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { error in
                 if let error {
@@ -273,7 +278,6 @@ private final class LoopbackFTPTestClient: @unchecked Sendable {
                 }
             })
         }
-        connection.cancel()
     }
 
     func close() {
