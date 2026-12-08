@@ -1717,34 +1717,12 @@ final class MotorsportLibrary: ObservableObject {
             guard case .motorsportBackup(let eventID, let sessionID, let targetRefs) = record.payload else {
                 return .failed("Missing Motorsport dual backup parameters.")
             }
-            let targets = targetRefs.compactMap {
-                $0.resolve(drives: ExternalDriveStore.shared.drives, servers: ServerStore.shared.profiles)
-            }
-            guard targets.count == 2 else {
-                return .needsAttention("Reconnect both backup destinations to resume dual backup.")
-            }
-            do {
-                let summary = try await self.executeBackupSession(
-                    eventID: eventID,
-                    sessionID: sessionID,
-                    targets: targets,
-                    jobContext: context
-                )
-                if context.taskHandle.isExpired {
-                    return .interrupted
-                }
-                if Task.isCancelled || context.taskHandle.isCancelled {
-                    return .cancelled
-                }
-                if !summary.failures.isEmpty {
-                    return .needsAttention("\(summary.failures.count) copy failure\(summary.failures.count == 1 ? "" : "s"): \(summary.failures.first ?? "")")
-                }
-                return .finished(subtitle: "Verified \(summary.verifiedCopies) new · \(summary.alreadyVerified) existing")
-            } catch is CancellationError {
-                return context.taskHandle.isExpired ? .interrupted : .cancelled
-            } catch {
-                return .failed(error.localizedDescription)
-            }
+            return await self.resumeMotorsportBackup(
+                eventID: eventID,
+                sessionID: sessionID,
+                targetRefs: targetRefs,
+                jobContext: context
+            )
         }
 
         JobManager.shared.registerPayloadResumer(for: .cardIngest) { [weak self] record, context in
@@ -1754,19 +1732,75 @@ final class MotorsportLibrary: ObservableObject {
             guard case .cardIngest(let eventID, let sessionID, let driveID, _, let skipDuplicates, let filePaths) = record.payload else {
                 return .failed("Missing card ingest job parameters.")
             }
-            guard let drive = ExternalDriveStore.shared.drives.first(where: { $0.id == driveID }) else {
-                return .needsAttention("Reconnect the memory card / external drive to resume ingest.")
-            }
-            let urls = filePaths.map { URL(fileURLWithPath: $0) }
-            return await self.executeCardIngest(
-                drive: drive,
-                urls: urls,
-                skipDuplicates: skipDuplicates,
+            return await self.resumeCardIngest(
                 eventID: eventID,
                 sessionID: sessionID,
+                driveID: driveID,
+                skipDuplicates: skipDuplicates,
+                filePaths: filePaths,
                 jobContext: context
             )
         }
+    }
+
+    @MainActor
+    private func resumeMotorsportBackup(
+        eventID: UUID,
+        sessionID: UUID,
+        targetRefs: [MotorsportBackupTargetRef],
+        jobContext: JobExecutionContext
+    ) async -> BackgroundJobOutcome {
+        let targets = targetRefs.compactMap {
+            $0.resolve(drives: ExternalDriveStore.shared.drives, servers: ServerStore.shared.profiles)
+        }
+        guard targets.count == 2 else {
+            return .needsAttention("Reconnect both backup destinations to resume dual backup.")
+        }
+        do {
+            let summary = try await executeBackupSession(
+                eventID: eventID,
+                sessionID: sessionID,
+                targets: targets,
+                jobContext: jobContext
+            )
+            if jobContext.taskHandle.isExpired {
+                return .interrupted
+            }
+            if Task.isCancelled || jobContext.taskHandle.isCancelled {
+                return .cancelled
+            }
+            if !summary.failures.isEmpty {
+                return .needsAttention("\(summary.failures.count) copy failure\(summary.failures.count == 1 ? "" : "s"): \(summary.failures.first ?? "")")
+            }
+            return .finished(subtitle: "Verified \(summary.verifiedCopies) new · \(summary.alreadyVerified) existing")
+        } catch is CancellationError {
+            return jobContext.taskHandle.isExpired ? .interrupted : .cancelled
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    @MainActor
+    private func resumeCardIngest(
+        eventID: UUID,
+        sessionID: UUID,
+        driveID: UUID,
+        skipDuplicates: Bool,
+        filePaths: [String],
+        jobContext: JobExecutionContext
+    ) async -> BackgroundJobOutcome {
+        guard let drive = ExternalDriveStore.shared.drives.first(where: { $0.id == driveID }) else {
+            return .needsAttention("Reconnect the memory card / external drive to resume ingest.")
+        }
+        let urls = filePaths.map { URL(fileURLWithPath: $0) }
+        return await executeCardIngest(
+            drive: drive,
+            urls: urls,
+            skipDuplicates: skipDuplicates,
+            eventID: eventID,
+            sessionID: sessionID,
+            jobContext: jobContext
+        )
     }
 
     private func libraryPhotoURLs() throws -> [URL] {

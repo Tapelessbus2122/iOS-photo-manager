@@ -94,18 +94,31 @@ final class CatalogSyncEngine: ObservableObject {
             guard case .catalogSync(let modeDescription, let peerDeviceID) = record.payload else {
                 return .failed("Missing catalog sync parameters.")
             }
-            if let peerID = peerDeviceID,
-               let peer = self.pairedPeers.first(where: { $0.id == peerID }) {
-                guard let discovered = PeerSyncTransport.shared.discoveredPeers.first(where: { $0.deviceID == peerID }) else {
-                    return .needsAttention("Peer “\(peer.name)” is not currently visible on the local network.")
-                }
-                return await self.executePeerSync(peer: peer, endpoint: discovered.endpoint, jobContext: context)
-            }
-            if modeDescription.contains("NAS") {
-                return await self.executeNASHubSync(jobContext: context)
-            }
-            return .needsAttention("Start sync from the Catalog Sync screen.")
+            return await self.resumeCatalogSync(
+                modeDescription: modeDescription,
+                peerDeviceID: peerDeviceID,
+                jobContext: context
+            )
         }
+    }
+
+    @MainActor
+    private func resumeCatalogSync(
+        modeDescription: String,
+        peerDeviceID: String?,
+        jobContext: JobExecutionContext
+    ) async -> BackgroundJobOutcome {
+        if let peerID = peerDeviceID,
+           let peer = pairedPeers.first(where: { $0.id == peerID }) {
+            guard let discovered = PeerSyncTransport.shared.discoveredPeers.first(where: { $0.deviceID == peerID }) else {
+                return .needsAttention("Peer “\(peer.name)” is not currently visible on the local network.")
+            }
+            return await executePeerSync(peer: peer, endpoint: discovered.endpoint, jobContext: jobContext)
+        }
+        if modeDescription.contains("NAS") {
+            return await executeNASHubSync(jobContext: jobContext)
+        }
+        return .needsAttention("Start sync from the Catalog Sync screen.")
     }
 
     // MARK: - Pairing
