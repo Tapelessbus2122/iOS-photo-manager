@@ -160,11 +160,17 @@ final class SyncCryptoSession {
         guard seq == expectedReceiveCounter else {
             throw SyncCryptoError.replayDetected
         }
-        expectedReceiveCounter += 1
 
         let boxData = frame.dropFirst(8)
-        let box = try ChaChaPoly.SealedBox(combined: boxData)
-        return try ChaChaPoly.open(box, using: receiveKey)
+        let plaintext: Data
+        do {
+            let box = try ChaChaPoly.SealedBox(combined: boxData)
+            plaintext = try ChaChaPoly.open(box, using: receiveKey)
+        } catch {
+            throw SyncCryptoError.corruptedPayload
+        }
+        expectedReceiveCounter += 1
+        return plaintext
     }
 
     private static func transcriptForAuth(deviceID: String, publicKeyData: Data, nonce: Data) -> Data {

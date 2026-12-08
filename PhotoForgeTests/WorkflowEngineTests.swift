@@ -136,7 +136,7 @@ final class WorkflowEngineTests: XCTestCase {
             inputURLs: [sourcePhoto]
         ) { _, _, _, _ in
             backupCalledFlag.set(true)
-            return (1, 0)
+            return ("OK", 0)
         }
 
         if case .finished = cleanOutcome {
@@ -158,7 +158,7 @@ final class WorkflowEngineTests: XCTestCase {
             inputURLs: [missingURL]
         ) { _, _, _, _ in
             backupBlockedFlag.set(true)
-            return (1, 0)
+            return ("OK", 0)
         }
 
         XCTAssertFalse(backupBlockedFlag.get(), "Backup step must not run when upstream step produced verification/processing errors")

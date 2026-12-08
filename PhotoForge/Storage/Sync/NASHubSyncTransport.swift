@@ -155,7 +155,7 @@ enum NASHubSyncTransport {
             current += "/" + comp
             let existing = (try? await provider.list(path: RemotePath.parent(of: current))) ?? []
             if !existing.contains(where: { $0.isDirectory && $0.name == comp }) {
-                try await provider.createDirectory(at: current)
+                try await provider.createDirectory(path: current)
             }
         }
     }

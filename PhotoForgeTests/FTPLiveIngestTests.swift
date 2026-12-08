@@ -265,7 +265,7 @@ private final class LoopbackFTPTestClient: @unchecked Sendable {
 
     func sendAllAndClose(_ data: Data) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            connection.send(content: data, isComplete: true, completion: .contentProcessed { error in
+            connection.send(content: data, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { error in
                 if let error {
                     continuation.resume(throwing: error)
                 } else {

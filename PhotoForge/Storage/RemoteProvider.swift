@@ -142,6 +142,11 @@ enum RemoteProviderFactory {
 
 /// Shared helpers for POSIX style paths used by FTP, SFTP and WebDAV.
 enum RemotePath {
+    static func normalized(_ path: String) -> String {
+        let parts = path.split(separator: "/").filter { !$0.isEmpty && $0 != "." }
+        return "/" + parts.joined(separator: "/")
+    }
+
     static func join(_ base: String, _ component: String) -> String {
         let trimmed = component.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let root = base.hasPrefix("/") ? base : "/" + base
