@@ -274,7 +274,7 @@ private extension StorageLocationRef {
         switch self {
         case .local: return "local"
         case .external(let id, _): return "ext-\(id.uuidString)"
-        case .server(let id, _): return "srv-\(id.uuidString)"
+        case .server(let id, _, _): return "srv-\(id.uuidString)"
         }
     }
 
@@ -282,7 +282,7 @@ private extension StorageLocationRef {
         switch self {
         case .local: return "On Device"
         case .external(_, let name): return name
-        case .server(_, let name): return name
+        case .server(_, let name, _): return name
         }
     }
 }

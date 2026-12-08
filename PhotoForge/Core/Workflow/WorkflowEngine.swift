@@ -214,18 +214,37 @@ final class WorkflowEngine: ObservableObject {
             guard case .workflowRun(let workflowID, let workflowName, let inputPaths, let eventID, let sessionID) = record.payload else {
                 return .failed("Missing workflow run parameters.")
             }
-            guard let workflow = WorkflowStore.shared.workflow(id: workflowID) else {
-                return .needsAttention("Workflow “\(workflowName)” was deleted before resumption.")
-            }
-            let urls = inputPaths.map { URL(fileURLWithPath: $0) }
-            return await self.runSynchronously(
-                workflow: workflow,
-                inputURLs: urls,
+            return await self.resumeWorkflowRun(
+                workflowID: workflowID,
+                workflowName: workflowName,
+                inputPaths: inputPaths,
                 eventID: eventID,
                 sessionID: sessionID,
                 jobContext: context
             )
         }
+    }
+
+    @MainActor
+    private func resumeWorkflowRun(
+        workflowID: UUID,
+        workflowName: String,
+        inputPaths: [String],
+        eventID: UUID?,
+        sessionID: UUID?,
+        jobContext: JobExecutionContext
+    ) async -> BackgroundJobOutcome {
+        guard let workflow = WorkflowStore.shared.workflow(id: workflowID) else {
+            return .needsAttention("Workflow “\(workflowName)” was deleted before resumption.")
+        }
+        let urls = inputPaths.map { URL(fileURLWithPath: $0) }
+        return await runSynchronously(
+            workflow: workflow,
+            inputURLs: urls,
+            eventID: eventID,
+            sessionID: sessionID,
+            jobContext: jobContext
+        )
     }
 
     @discardableResult
@@ -843,7 +862,7 @@ final class WorkflowEngine: ObservableObject {
         let colorLabel = motorsportPhoto?.metadata.colorLabel
         let eventName = event?.name ?? annotation.event
         let sessionName = session?.name ?? annotation.session
-        let cameraName = exif.camera.isEmpty ? (motorsportPhoto?.camera.label ?? "") : exif.camera
+        let cameraName = exif.camera.isEmpty ? (motorsportPhoto?.camera.displayName ?? "") : exif.camera
         let iso = exif.iso > 0 ? exif.iso : Double(motorsportPhoto?.captureSettings.iso ?? 0)
 
         let tokens = WorkflowRenameTokens(
