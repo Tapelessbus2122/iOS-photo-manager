@@ -12,6 +12,7 @@ struct CatalogSyncView: View {
     @State private var showAcceptPairingSheet = false
     @State private var pastedPairingText = ""
     @State private var pairingAlert: String?
+    @State private var isCompletingPairing = false
 
     var body: some View {
         List {
@@ -29,6 +30,12 @@ struct CatalogSyncView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             transport.startAdvertisingAndBrowsing()
+        }
+        .onChange(of: sync.recentPairingNotice) { _, notice in
+            guard let notice else { return }
+            activePairingPayload = nil
+            pairingAlert = notice
+            sync.recentPairingNotice = nil
         }
         .sheet(item: $activePairingPayload) { payload in
             pairingCodeSheet(payload)
@@ -267,7 +274,14 @@ struct CatalogSyncView: View {
                         .font(.system(size: 20, weight: .bold, design: .monospaced))
                         .foregroundStyle(Theme.accent)
 
-                    Text("Copy this pairing token and paste it on your second device to establish an encrypted trust link (or scan the QR payload via Camera/Universal Clipboard).")
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small).tint(Theme.accent)
+                        Text("Waiting for other device to connect on Wi-Fi…")
+                            .font(.system(size: 12, weight: .medium, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+
+                    Text("Copy this pairing token and paste it on your second device on the same Wi-Fi/Hotspot. Both devices will confirm pairing automatically.")
                         .font(.system(size: 13, design: .rounded))
                         .foregroundStyle(Theme.textSecondary)
                         .multilineTextAlignment(.center)
@@ -300,7 +314,7 @@ struct CatalogSyncView: View {
                 }
 
                 Section {
-                    Button("Pair Device") {
+                    Button {
                         let trimmed = pastedPairingText.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard let decoded = SyncPairingPayload.decode(qrString: trimmed) else {
                             pairingAlert = "Could not decode pairing payload. Copy the complete pairing payload from the other device."
@@ -310,11 +324,54 @@ struct CatalogSyncView: View {
                             pairingAlert = "That pairing payload belongs to this same device."
                             return
                         }
-                        sync.acceptPairing(payload: decoded)
-                        showAcceptPairingSheet = false
-                        pairingAlert = "Paired cleanly with \(decoded.deviceName) (code \(decoded.code6))."
+                        guard let peer = sync.acceptPairing(payload: decoded) else {
+                            return
+                        }
+                        transport.startAdvertisingAndBrowsing()
+                        isCompletingPairing = true
+
+                        Task {
+                            defer { isCompletingPairing = false }
+                            // Wait briefly for Bonjour discovery if the peer hasn't appeared yet
+                            var match = transport.discoveredPeers.first(where: { $0.deviceID == decoded.deviceID })
+                            if match == nil {
+                                for _ in 0..<18 {
+                                    try? await Task.sleep(nanoseconds: 200_000_000)
+                                    if let found = transport.discoveredPeers.first(where: { $0.deviceID == decoded.deviceID }) {
+                                        match = found
+                                        break
+                                    }
+                                }
+                            }
+
+                            var confirmedOnPeer = false
+                            if let match {
+                                do {
+                                    try await transport.performPairingConfirmation(with: peer, endpoint: match.endpoint)
+                                    confirmedOnPeer = true
+                                } catch {
+                                    AppDiagnostics.recordError("sync.p2p_pair_confirm_failed", error: error)
+                                }
+                            }
+
+                            showAcceptPairingSheet = false
+                            if confirmedOnPeer {
+                                pairingAlert = "Paired with \(decoded.deviceName) on both devices (code \(decoded.code6))."
+                            } else {
+                                pairingAlert = "Saved \(decoded.deviceName) on this device, but couldn't reach it on Wi-Fi yet. Keep Catalog Sync open on \(decoded.deviceName) on the same Wi-Fi/Hotspot and tap Sync Now to finish pairing both sides."
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            if isCompletingPairing {
+                                ProgressView().controlSize(.small)
+                                Text("Confirming Pairing on Both Devices…")
+                            } else {
+                                Text("Pair Device")
+                            }
+                        }
                     }
-                    .disabled(pastedPairingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(isCompletingPairing || pastedPairingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .navigationTitle("Accept Pairing")
@@ -322,6 +379,7 @@ struct CatalogSyncView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Cancel") { showAcceptPairingSheet = false }
+                        .disabled(isCompletingPairing)
                 }
             }
         }

@@ -24,6 +24,7 @@ enum SyncCryptoError: LocalizedError {
 
 struct SyncHandshakePayload: Codable, Sendable {
     var deviceID: String
+    var deviceName: String? = nil
     var ephemeralPublicKeyBase64: String
     var nonceHex: String
     var hmacBase64: String
@@ -37,6 +38,7 @@ final class SyncCryptoSession {
 
     private let role: Role
     private let localDeviceID: String
+    private let localDeviceName: String?
     private let pairingKey: SymmetricKey
     private let localPrivateKey = Curve25519.KeyAgreement.PrivateKey()
     private let localNonce: Data
@@ -46,12 +48,18 @@ final class SyncCryptoSession {
     private var sendCounter: UInt64 = 0
     private var expectedReceiveCounter: UInt64 = 0
 
-    init(role: Role, pairingKeyBase64: String, localDeviceID: String = DeviceIdentityStore.currentDeviceID) throws {
+    init(
+        role: Role,
+        pairingKeyBase64: String,
+        localDeviceID: String = DeviceIdentityStore.currentDeviceID,
+        localDeviceName: String? = nil
+    ) throws {
         guard let keyData = Data(base64Encoded: pairingKeyBase64), keyData.count >= 16 else {
             throw SyncCryptoError.invalidPairingKey
         }
         self.role = role
         self.localDeviceID = localDeviceID
+        self.localDeviceName = localDeviceName
         self.pairingKey = SymmetricKey(data: SHA256.hash(data: keyData))
         var randomBytes = [UInt8](repeating: 0, count: 16)
         for i in 0..<16 { randomBytes[i] = UInt8.random(in: 0...255) }
@@ -62,6 +70,22 @@ final class SyncCryptoSession {
         var bytes = [UInt8](repeating: 0, count: 32)
         for i in 0..<32 { bytes[i] = UInt8.random(in: 0...255) }
         return Data(bytes).base64EncodedString()
+    }
+
+    static func verifyHandshakeHMAC(_ remote: SyncHandshakePayload, pairingKeyBase64: String) -> Bool {
+        guard let keyData = Data(base64Encoded: pairingKeyBase64), keyData.count >= 16,
+              let remotePubData = Data(base64Encoded: remote.ephemeralPublicKeyBase64),
+              let remoteMACData = Data(base64Encoded: remote.hmacBase64),
+              let remoteNonce = Self.dataFromHex(remote.nonceHex) else {
+            return false
+        }
+        let symmetricKey = SymmetricKey(data: SHA256.hash(data: keyData))
+        let transcript = Self.transcriptForAuth(
+            deviceID: remote.deviceID,
+            publicKeyData: remotePubData,
+            nonce: remoteNonce
+        )
+        return HMAC<SHA256>.isValidAuthenticationCode(remoteMACData, authenticating: transcript, using: symmetricKey)
     }
 
     func makeHandshakeMessage() -> SyncHandshakePayload {
@@ -75,6 +99,7 @@ final class SyncCryptoSession {
         let mac = HMAC<SHA256>.authenticationCode(for: macInput, using: pairingKey)
         return SyncHandshakePayload(
             deviceID: localDeviceID,
+            deviceName: localDeviceName,
             ephemeralPublicKeyBase64: pubData.base64EncodedString(),
             nonceHex: nonceHex,
             hmacBase64: Data(mac).base64EncodedString()

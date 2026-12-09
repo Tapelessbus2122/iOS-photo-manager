@@ -38,6 +38,7 @@ struct PeerSyncCatalogPayload: Codable, @unchecked Sendable {
 }
 
 enum PeerSyncMessage: Codable, @unchecked Sendable {
+    case pairConfirm(deviceID: String, deviceName: String)
     case pushCatalog(PeerSyncCatalogPayload)
     case requestObjects(relativePaths: [String])
     case objectChunk(relativePath: String, sha256: String, data: Data)
@@ -156,6 +157,43 @@ final class PeerSyncTransport: ObservableObject {
         self.browser = nwBrowser
     }
 
+    // MARK: - Outbound Pairing Confirmation
+
+    func performPairingConfirmation(
+        with peer: PairedSyncPeer,
+        endpoint: NWEndpoint
+    ) async throws {
+        let conn = NWConnection(to: endpoint, using: .tcp)
+        defer { conn.cancel() }
+
+        try await connect(conn)
+
+        let session = try SyncCryptoSession(
+            role: .initiator,
+            pairingKeyBase64: peer.pairingKeyBase64,
+            localDeviceID: DeviceIdentityStore.currentDeviceID,
+            localDeviceName: DeviceIdentityStore.currentDeviceName
+        )
+        let myHello = session.makeHandshakeMessage()
+        try await SyncWireFrame.sendRawFrame(JSONEncoder().encode(myHello), on: conn)
+        let peerHelloData = try await SyncWireFrame.receiveRawFrame(on: conn)
+        let peerHello = try JSONDecoder().decode(SyncHandshakePayload.self, from: peerHelloData)
+        try session.completeHandshake(remote: peerHello)
+
+        try await sendEncrypted(
+            PeerSyncMessage.pairConfirm(
+                deviceID: DeviceIdentityStore.currentDeviceID,
+                deviceName: DeviceIdentityStore.currentDeviceName
+            ),
+            session: session,
+            on: conn
+        )
+        let reply = try await receiveEncrypted(PeerSyncMessage.self, session: session, on: conn)
+        guard case .ack = reply else {
+            throw RemoteError.protocolError("Unexpected pairing confirmation response from \(peer.name).")
+        }
+    }
+
     // MARK: - Outbound Initiator Sync
 
     func performSync(
@@ -166,31 +204,14 @@ final class PeerSyncTransport: ObservableObject {
         let conn = NWConnection(to: endpoint, using: .tcp)
         defer { conn.cancel() }
 
-        let queue = self.networkQueue
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            let once = PeerOnceFlag()
-            conn.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    if once.tryFire() {
-                        cont.resume()
-                    }
-                case .failed(let err):
-                    if once.tryFire() {
-                        cont.resume(throwing: err)
-                    }
-                case .cancelled:
-                    if once.tryFire() {
-                        cont.resume(throwing: CancellationError())
-                    }
-                default:
-                    break
-                }
-            }
-            conn.start(queue: queue)
-        }
+        try await connect(conn)
 
-        let session = try SyncCryptoSession(role: .initiator, pairingKeyBase64: peer.pairingKeyBase64)
+        let session = try SyncCryptoSession(
+            role: .initiator,
+            pairingKeyBase64: peer.pairingKeyBase64,
+            localDeviceID: DeviceIdentityStore.currentDeviceID,
+            localDeviceName: DeviceIdentityStore.currentDeviceName
+        )
         let myHello = session.makeHandshakeMessage()
         try await SyncWireFrame.sendRawFrame(JSONEncoder().encode(myHello), on: conn)
         let peerHelloData = try await SyncWireFrame.receiveRawFrame(on: conn)
@@ -259,82 +280,105 @@ final class PeerSyncTransport: ObservableObject {
     private func handleIncomingConnection(_ conn: NWConnection) async {
         defer { conn.cancel() }
         do {
-            let queue = self.networkQueue
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                let once = PeerOnceFlag()
-                conn.stateUpdateHandler = { state in
-                    switch state {
-                    case .ready:
-                        if once.tryFire() {
-                            cont.resume()
-                        }
-                    case .failed(let err):
-                        if once.tryFire() {
-                            cont.resume(throwing: err)
-                        }
-                    case .cancelled:
-                        if once.tryFire() {
-                            cont.resume(throwing: CancellationError())
-                        }
-                    default:
-                        break
-                    }
-                }
-                conn.start(queue: queue)
-            }
+            try await connect(conn)
 
             let peerHelloData = try await SyncWireFrame.receiveRawFrame(on: conn)
             let peerHello = try JSONDecoder().decode(SyncHandshakePayload.self, from: peerHelloData)
 
-            guard let matchedPeer = CatalogSyncEngine.shared.pairedPeers.first(where: { $0.id == peerHello.deviceID }) else {
+            guard let resolved = CatalogSyncEngine.shared.resolveOrCompleteIncomingPairing(for: peerHello) else {
                 throw SyncCryptoError.handshakeAuthenticationFailed
             }
+            let matchedPeer = resolved.peer
 
-            let session = try SyncCryptoSession(role: .responder, pairingKeyBase64: matchedPeer.pairingKeyBase64)
+            let session = try SyncCryptoSession(
+                role: .responder,
+                pairingKeyBase64: matchedPeer.pairingKeyBase64,
+                localDeviceID: DeviceIdentityStore.currentDeviceID,
+                localDeviceName: DeviceIdentityStore.currentDeviceName
+            )
             try session.completeHandshake(remote: peerHello)
             let myHello = session.makeHandshakeMessage()
             try await SyncWireFrame.sendRawFrame(JSONEncoder().encode(myHello), on: conn)
 
-            let remotePushMsg = try await receiveEncrypted(PeerSyncMessage.self, session: session, on: conn)
-            guard case .pushCatalog(let remotePayload) = remotePushMsg else { return }
+            let firstMessage = try await receiveEncrypted(PeerSyncMessage.self, session: session, on: conn)
+            switch firstMessage {
+            case .pairConfirm(let deviceID, let deviceName):
+                CatalogSyncEngine.shared.updatePeerName(peerID: deviceID, name: deviceName)
+                try await sendEncrypted(
+                    PeerSyncMessage.ack(appliedChanges: 0, message: "Paired"),
+                    session: session,
+                    on: conn
+                )
+                return
 
-            let localPayload = try await CatalogSyncEngine.shared.buildPeerPayload(
-                includeSecrets: matchedPeer.syncServerCredentialsOverP2P
-            )
-            try await sendEncrypted(PeerSyncMessage.pushCatalog(localPayload), session: session, on: conn)
+            case .pushCatalog(let remotePayload):
+                let localPayload = try await CatalogSyncEngine.shared.buildPeerPayload(
+                    includeSecrets: matchedPeer.syncServerCredentialsOverP2P
+                )
+                try await sendEncrypted(PeerSyncMessage.pushCatalog(localPayload), session: session, on: conn)
 
-            let mergeOutcome = try await CatalogSyncEngine.shared.applyIncomingPeerPayload(
-                remotePayload,
-                trustSecretsFromPeer: matchedPeer.syncServerCredentialsOverP2P
-            )
+                let mergeOutcome = try await CatalogSyncEngine.shared.applyIncomingPeerPayload(
+                    remotePayload,
+                    trustSecretsFromPeer: matchedPeer.syncServerCredentialsOverP2P
+                )
 
-            // Serve requested photos to initiator (strictly skip videos)
-            let reqMsg = try await receiveEncrypted(PeerSyncMessage.self, session: session, on: conn)
-            if case .requestObjects(let paths) = reqMsg {
-                for relPath in paths where !PhotoFileFormat.isVideo(relPath) {
-                    if let (data, sha) = try? CatalogSyncEngine.shared.loadLocalPhotoObject(relativePath: relPath) {
-                        try await sendEncrypted(PeerSyncMessage.objectChunk(relativePath: relPath, sha256: sha, data: data), session: session, on: conn)
+                // Serve requested photos to initiator (strictly skip videos)
+                let reqMsg = try await receiveEncrypted(PeerSyncMessage.self, session: session, on: conn)
+                if case .requestObjects(let paths) = reqMsg {
+                    for relPath in paths where !PhotoFileFormat.isVideo(relPath) {
+                        if let (data, sha) = try? CatalogSyncEngine.shared.loadLocalPhotoObject(relativePath: relPath) {
+                            try await sendEncrypted(PeerSyncMessage.objectChunk(relativePath: relPath, sha256: sha, data: data), session: session, on: conn)
+                        }
                     }
                 }
-            }
 
-            let missingPhotos = mergeOutcome.missingPhotoPaths.filter { !PhotoFileFormat.isVideo($0) }
-            try await sendEncrypted(PeerSyncMessage.requestObjects(relativePaths: missingPhotos), session: session, on: conn)
-            for _ in missingPhotos {
-                let chunkMsg = try await receiveEncrypted(PeerSyncMessage.self, session: session, on: conn)
-                if case .objectChunk(let relPath, let digest, let data) = chunkMsg, !PhotoFileFormat.isVideo(relPath) {
-                    _ = try CatalogSyncEngine.shared.saveIncomingPhotoObject(
-                        relativePath: relPath,
-                        expectedSHA256: digest,
-                        data: data
-                    )
+                let missingPhotos = mergeOutcome.missingPhotoPaths.filter { !PhotoFileFormat.isVideo($0) }
+                try await sendEncrypted(PeerSyncMessage.requestObjects(relativePaths: missingPhotos), session: session, on: conn)
+                for _ in missingPhotos {
+                    let chunkMsg = try await receiveEncrypted(PeerSyncMessage.self, session: session, on: conn)
+                    if case .objectChunk(let relPath, let digest, let data) = chunkMsg, !PhotoFileFormat.isVideo(relPath) {
+                        _ = try CatalogSyncEngine.shared.saveIncomingPhotoObject(
+                            relativePath: relPath,
+                            expectedSHA256: digest,
+                            data: data
+                        )
+                    }
                 }
-            }
 
-            _ = try? await receiveEncrypted(PeerSyncMessage.self, session: session, on: conn)
-            CatalogSyncEngine.shared.markPeerSynced(peerID: matchedPeer.id)
+                _ = try? await receiveEncrypted(PeerSyncMessage.self, session: session, on: conn)
+                CatalogSyncEngine.shared.markPeerSynced(peerID: matchedPeer.id)
+
+            default:
+                return
+            }
         } catch {
             AppDiagnostics.recordError("sync.p2p_responder_failed", error: error)
+        }
+    }
+
+    private func connect(_ conn: NWConnection) async throws {
+        let queue = self.networkQueue
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let once = PeerOnceFlag()
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if once.tryFire() {
+                        cont.resume()
+                    }
+                case .failed(let err):
+                    if once.tryFire() {
+                        cont.resume(throwing: err)
+                    }
+                case .cancelled:
+                    if once.tryFire() {
+                        cont.resume(throwing: CancellationError())
+                    }
+                default:
+                    break
+                }
+            }
+            conn.start(queue: queue)
         }
     }
 

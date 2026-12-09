@@ -259,4 +259,61 @@ final class CatalogSyncTests: XCTestCase {
         XCTAssertFalse(firstServerKeys.contains("privateKey"))
         XCTAssertFalse(firstServerKeys.contains("sshPrivateKey"))
     }
+
+    @MainActor
+    func testBidirectionalPairingPromotionFromPendingSession() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("photoforge-bidir-pair-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        // 1. iPhone generates QR pairing payload and stores it as a pending session
+        let iphoneEngine = CatalogSyncEngine(storageDirectory: tmp)
+        let payload = iphoneEngine.generatePairingPayload()
+        XCTAssertEqual(iphoneEngine.pendingPairingSessions.count, 1)
+        XCTAssertTrue(iphoneEngine.pairedPeers.isEmpty)
+
+        // 2. Rogue device with wrong key must be rejected
+        let rogueKey = SyncCryptoSession.generatePairingKeyBase64()
+        let rogueSession = try SyncCryptoSession(
+            role: .initiator,
+            pairingKeyBase64: rogueKey,
+            localDeviceID: "Rogue-Device",
+            localDeviceName: "Rogue"
+        )
+        XCTAssertNil(iphoneEngine.resolveOrCompleteIncomingPairing(for: rogueSession.makeHandshakeMessage()))
+        XCTAssertTrue(iphoneEngine.pairedPeers.isEmpty)
+        XCTAssertEqual(iphoneEngine.pendingPairingSessions.count, 1)
+
+        // 3. iPad scans QR, uses payload.pairingKeyBase64, and sends handshake to iPhone
+        let ipadSession = try SyncCryptoSession(
+            role: .initiator,
+            pairingKeyBase64: payload.pairingKeyBase64,
+            localDeviceID: "iPad-Pro-123",
+            localDeviceName: "iPad Pro"
+        )
+        let ipadHello = ipadSession.makeHandshakeMessage()
+        let promoted = try XCTUnwrap(iphoneEngine.resolveOrCompleteIncomingPairing(for: ipadHello))
+        XCTAssertTrue(promoted.wasNewlyPaired)
+        XCTAssertEqual(promoted.peer.id, "iPad-Pro-123")
+        XCTAssertEqual(promoted.peer.name, "iPad Pro")
+        XCTAssertEqual(promoted.peer.pairingKeyBase64, payload.pairingKeyBase64)
+
+        // iPhone now knows it is paired with iPad, and the one-time pending session is consumed
+        XCTAssertEqual(iphoneEngine.pairedPeers.count, 1)
+        XCTAssertEqual(iphoneEngine.pairedPeers.first?.id, "iPad-Pro-123")
+        XCTAssertTrue(iphoneEngine.pendingPairingSessions.isEmpty)
+        XCTAssertNotNil(iphoneEngine.recentPairingNotice)
+
+        // 4. Subsequent sync handshake from same iPad resolves directly from pairedPeers
+        let ipadSession2 = try SyncCryptoSession(
+            role: .initiator,
+            pairingKeyBase64: payload.pairingKeyBase64,
+            localDeviceID: "iPad-Pro-123",
+            localDeviceName: "iPad Pro M4"
+        )
+        let existing = try XCTUnwrap(iphoneEngine.resolveOrCompleteIncomingPairing(for: ipadSession2.makeHandshakeMessage()))
+        XCTAssertFalse(existing.wasNewlyPaired)
+        XCTAssertEqual(existing.peer.name, "iPad Pro M4")
+    }
 }

@@ -25,6 +25,8 @@ final class CatalogSyncEngine: ObservableObject {
     nonisolated static let suppressionGate = SyncSuppressionGate()
 
     @Published private(set) var pairedPeers: [PairedSyncPeer] = []
+    @Published private(set) var pendingPairingSessions: [SyncPairingPayload] = []
+    @Published var recentPairingNotice: String?
     @Published var nasConfig: NASHubSyncConfig {
         didSet { persistNASConfig() }
     }
@@ -39,9 +41,11 @@ final class CatalogSyncEngine: ObservableObject {
 
     let storageDirectory: URL
     private let peersURL: URL
+    private let pendingPairingsURL: URL
     private let nasConfigURL: URL
     private let changelogURL: URL
     private let clockURL: URL
+    private let pendingPairingTTLSeconds: TimeInterval = 15 * 60
 
     init(storageDirectory: URL? = nil) {
         let dir = storageDirectory ?? FileManager.default
@@ -50,6 +54,7 @@ final class CatalogSyncEngine: ObservableObject {
             .appendingPathComponent("CatalogSync", isDirectory: true)
         self.storageDirectory = dir
         self.peersURL = dir.appendingPathComponent("paired-peers.json")
+        self.pendingPairingsURL = dir.appendingPathComponent("pending-pairings.json")
         self.nasConfigURL = dir.appendingPathComponent("nas-hub-config.json")
         self.changelogURL = dir.appendingPathComponent("changelog.json")
         self.clockURL = dir.appendingPathComponent("hlc-clock.json")
@@ -73,6 +78,12 @@ final class CatalogSyncEngine: ObservableObject {
         if let peersData = try? Data(contentsOf: peersURL),
            let loadedPeers = try? JSONDecoder().decode([PairedSyncPeer].self, from: peersData) {
             self.pairedPeers = loadedPeers
+        }
+
+        if let pendingData = try? Data(contentsOf: pendingPairingsURL),
+           let loadedPending = try? JSONDecoder().decode([SyncPairingPayload].self, from: pendingData) {
+            self.pendingPairingSessions = loadedPending
+            pruneExpiredPendingPairings()
         }
 
         if let logData = try? Data(contentsOf: changelogURL) {
@@ -124,29 +135,98 @@ final class CatalogSyncEngine: ObservableObject {
     // MARK: - Pairing
 
     func generatePairingPayload() -> SyncPairingPayload {
+        pruneExpiredPendingPairings()
         let keyBase64 = SyncCryptoSession.generatePairingKeyBase64()
         let code = String(format: "%06d", Int.random(in: 0...999_999))
-        return SyncPairingPayload(
+        let payload = SyncPairingPayload(
             deviceID: DeviceIdentityStore.currentDeviceID,
             deviceName: DeviceIdentityStore.currentDeviceName,
             pairingKeyBase64: keyBase64,
             code6: code
         )
+        pendingPairingSessions.append(payload)
+        if pendingPairingSessions.count > 10 {
+            pendingPairingSessions.removeFirst(pendingPairingSessions.count - 10)
+        }
+        persistPendingPairings()
+        PeerSyncTransport.shared.startAdvertisingAndBrowsing()
+        return payload
     }
 
-    func acceptPairing(payload: SyncPairingPayload) {
-        guard payload.deviceID != DeviceIdentityStore.currentDeviceID else { return }
+    @discardableResult
+    func acceptPairing(payload: SyncPairingPayload) -> PairedSyncPeer? {
+        guard payload.deviceID != DeviceIdentityStore.currentDeviceID else { return nil }
+        let saved: PairedSyncPeer
         if let idx = pairedPeers.firstIndex(where: { $0.id == payload.deviceID }) {
             pairedPeers[idx].name = payload.deviceName
             pairedPeers[idx].pairingKeyBase64 = payload.pairingKeyBase64
+            saved = pairedPeers[idx]
         } else {
-            pairedPeers.append(PairedSyncPeer(
+            let peer = PairedSyncPeer(
                 id: payload.deviceID,
                 name: payload.deviceName,
                 pairingKeyBase64: payload.pairingKeyBase64
-            ))
+            )
+            pairedPeers.append(peer)
+            saved = peer
         }
         persistPeers()
+        return saved
+    }
+
+    /// Resolves an already-paired peer or promotes a newly connecting peer whose handshake HMAC
+    /// proves possession of one of this device's active QR pairing keys.
+    func resolveOrCompleteIncomingPairing(for peerHello: SyncHandshakePayload) -> (peer: PairedSyncPeer, wasNewlyPaired: Bool)? {
+        guard peerHello.deviceID != DeviceIdentityStore.currentDeviceID else { return nil }
+
+        let cleanedName = peerHello.deviceName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let idx = pairedPeers.firstIndex(where: { $0.id == peerHello.deviceID }) {
+            if let cleanedName, !cleanedName.isEmpty, pairedPeers[idx].name != cleanedName {
+                pairedPeers[idx].name = cleanedName
+                persistPeers()
+            }
+            return (pairedPeers[idx], false)
+        }
+
+        pruneExpiredPendingPairings()
+        guard let matchIdx = pendingPairingSessions.firstIndex(where: {
+            SyncCryptoSession.verifyHandshakeHMAC(peerHello, pairingKeyBase64: $0.pairingKeyBase64)
+        }) else {
+            return nil
+        }
+
+        let matchedSession = pendingPairingSessions.remove(at: matchIdx)
+        persistPendingPairings()
+
+        let peerDisplayName = (cleanedName?.isEmpty == false) ? cleanedName! : "Paired Device"
+        let newPeer = PairedSyncPeer(
+            id: peerHello.deviceID,
+            name: peerDisplayName,
+            pairingKeyBase64: matchedSession.pairingKeyBase64
+        )
+        pairedPeers.append(newPeer)
+        persistPeers()
+        recentPairingNotice = "Paired with \(newPeer.name) (code \(matchedSession.code6))."
+        statusText = "Paired with \(newPeer.name)"
+        return (newPeer, true)
+    }
+
+    func updatePeerName(peerID: String, name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let idx = pairedPeers.firstIndex(where: { $0.id == peerID }) else { return }
+        if pairedPeers[idx].name != trimmed {
+            pairedPeers[idx].name = trimmed
+            persistPeers()
+        }
+    }
+
+    func pruneExpiredPendingPairings(now: Date = Date()) {
+        let cutoff = now.addingTimeInterval(-pendingPairingTTLSeconds)
+        let before = pendingPairingSessions.count
+        pendingPairingSessions.removeAll { $0.createdAt < cutoff }
+        if pendingPairingSessions.count != before {
+            persistPendingPairings()
+        }
     }
 
     func updatePeerCredentialSync(peerID: String, enabled: Bool) {
@@ -618,6 +698,12 @@ final class CatalogSyncEngine: ObservableObject {
     private func persistPeers() {
         if let data = try? JSONEncoder().encode(pairedPeers) {
             try? data.write(to: peersURL, options: .atomic)
+        }
+    }
+
+    private func persistPendingPairings() {
+        if let data = try? JSONEncoder().encode(pendingPairingSessions) {
+            try? data.write(to: pendingPairingsURL, options: .atomic)
         }
     }
 
