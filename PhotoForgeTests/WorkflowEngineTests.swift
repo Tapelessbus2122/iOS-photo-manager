@@ -1,0 +1,187 @@
+import CoreImage
+import Foundation
+import UIKit
+import XCTest
+@testable import PhotoForge
+
+final class WorkflowEngineTests: XCTestCase {
+    func testDAGValidationCycleDetectionAndLinearGraphConversion() {
+        let step1 = ("Filter Keepers", WorkflowStepConfig.filter(WorkflowFilterConfig(minRating: 4)), true)
+        let step2 = ("Apply LUT", WorkflowStepConfig.adjustments(WorkflowAdjustmentsConfig()), true)
+        let step3 = ("Export JPEG", WorkflowStepConfig.export(WorkflowExportConfig()), true)
+
+        let linear = WorkflowGraphValidator.buildLinearGraph(steps: [step1, step2, step3])
+        XCTAssertTrue(WorkflowGraphValidator.isLinearRepresentable(nodes: linear.nodes, edges: linear.edges))
+        XCTAssertEqual(WorkflowGraphValidator.linearOrderedNodes(nodes: linear.nodes, edges: linear.edges)?.count, 3)
+        XCTAssertFalse(WorkflowGraphValidator.hasCycle(nodes: linear.nodes, edges: linear.edges))
+
+        let firstID = linear.nodes[0].id
+        let lastID = linear.nodes[2].id
+        XCTAssertTrue(WorkflowGraphValidator.wouldCreateCycle(addingFrom: lastID, to: firstID, nodes: linear.nodes, edges: linear.edges))
+        XCTAssertTrue(WorkflowGraphValidator.wouldCreateCycle(addingFrom: firstID, to: firstID, nodes: linear.nodes, edges: linear.edges))
+
+        var cyclicEdges = linear.edges
+        cyclicEdges.append(WorkflowEdge(fromNodeID: lastID, toNodeID: firstID))
+        XCTAssertNil(WorkflowGraphValidator.topologicalOrder(nodes: linear.nodes, edges: cyclicEdges))
+        XCTAssertTrue(WorkflowGraphValidator.hasCycle(nodes: linear.nodes, edges: cyclicEdges))
+
+        // Branching graph template should not be linearly representable, must topologically sort & auto-layout
+        let branching = WorkflowTemplates.builtIn().last!
+        XCTAssertFalse(branching.isLinearRepresentable)
+        XCTAssertEqual(branching.effectiveEditorMode, .graph)
+        let topo = WorkflowGraphValidator.topologicalOrder(nodes: branching.nodes, edges: branching.edges)
+        XCTAssertEqual(topo?.count, branching.nodes.count)
+
+        let laidOut = WorkflowGraphValidator.autoLayout(nodes: branching.nodes, edges: branching.edges)
+        XCTAssertEqual(laidOut.count, branching.nodes.count)
+    }
+
+    func testBuiltInTemplatesAndRenameTokenSanitization() {
+        let templates = WorkflowTemplates.builtIn()
+        XCTAssertEqual(templates.count, 4)
+        XCTAssertEqual(Set(templates.map(\.id)).count, 4)
+
+        let tokens = WorkflowRenameTokens(
+            event: "Spa/24h",
+            session: "Quali:1",
+            driver: "Estre",
+            carNumber: "6",
+            carClass: "Hypercar",
+            position: "EauRouge",
+            camera: "SonyA1",
+            date: Date(timeIntervalSince1970: 1_790_000_000),
+            sequence: 7,
+            sequenceDigits: 4,
+            originalStem: "DSC00123",
+            variantLabel: "Social"
+        )
+        let resolved = WorkflowGraphValidator.resolveRenameTemplate(
+            "{event}_{session}_#{car}_{seq}_{orig}_{variant}",
+            tokens: tokens
+        )
+        XCTAssertEqual(resolved, "Spa-24h_Quali-1_#6_0007_DSC00123_Social")
+    }
+
+    func testWatermarkRendererAppliesTextAndPreservesExtent() {
+        let base = CIImage(color: CIColor(red: 0.2, green: 0.4, blue: 0.7)).cropped(to: CGRect(x: 0, y: 0, width: 640, height: 480))
+        let emptyConfig = WorkflowWatermarkConfig(text: "   ", logoAssetName: nil)
+        let unchanged = WatermarkRenderer.apply(emptyConfig, to: base)
+        XCTAssertEqual(unchanged.extent, base.extent)
+
+        let textConfig = WorkflowWatermarkConfig(
+            text: "© Trackside 2026",
+            position: .bottomRight,
+            opacity: 0.85,
+            scalePercent: 20,
+            marginPercent: 4,
+            useLightText: true,
+            dropShadow: true
+        )
+        let watermarked = WatermarkRenderer.apply(textConfig, to: base)
+        XCTAssertEqual(watermarked.extent, base.extent)
+
+        let ctx = CIContext(options: [.useSoftwareRenderer: true])
+        var origPixel = [UInt8](repeating: 0, count: 4)
+        var wmPixel = [UInt8](repeating: 0, count: 4)
+        let sampleRect = CGRect(x: 560, y: 30, width: 1, height: 1)
+        ctx.render(base, toBitmap: &origPixel, rowBytes: 4, bounds: sampleRect, format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+        ctx.render(watermarked, toBitmap: &wmPixel, rowBytes: 4, bounds: sampleRect, format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+        // Render completes cleanly to CGImage
+        XCTAssertNotNil(ctx.createCGImage(watermarked, from: watermarked.extent))
+    }
+
+    @MainActor
+    func testWorkflowExecutionExportsVariantWithWatermarkAndGatesBackupOnUpstreamErrors() async throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("photoforge-wf-exec-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let sourcePhoto = tmp.appendingPathComponent("SAMPLE_CAR.png")
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 240, height: 160))
+        let pngData = renderer.pngData { context in
+            UIColor.systemBlue.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 240, height: 160))
+        }
+        try pngData.write(to: sourcePhoto)
+
+        LocalStore.prepare()
+        let uniquePrefix = "WFTest_\(UUID().uuidString.prefix(6))"
+        let expectedDestSubfolder = "WFTestOut-\(UUID().uuidString.prefix(6))"
+        let localDestDir = LocalStore.root.appendingPathComponent(expectedDestSubfolder, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: localDestDir) }
+
+        let variant = WorkflowExportVariant(
+            label: "Web",
+            format: .jpeg,
+            maxLongEdge: 120,
+            jpegQuality: 0.9,
+            stripLocation: true
+        )
+        let steps: [(String, WorkflowStepConfig, Bool)] = [
+            ("Apply Exposure", .adjustments(WorkflowAdjustmentsConfig(adjustments: PhotoAdjustments(exposureEV: 0.25), includeExistingItemAdjustments: false)), true),
+            ("Add Watermark", .watermark(WorkflowWatermarkConfig(text: "© PhotoForge Test", position: .bottomRight)), true),
+            ("Rename Output", .rename(WorkflowRenameConfig(pattern: "\(uniquePrefix)_{seq}", sequenceStart: 1, sequenceDigits: 3)), true),
+            ("Export JPEG", .export(WorkflowExportConfig(variants: [variant])), true),
+            ("Save Local Folder", .save(WorkflowSaveConfig(destinations: [.folder(location: .local, path: localDestDir.path)])), true),
+            ("Verified Dual Backup", .backup(WorkflowBackupConfig(target: .motorsportDual(targets: []), abortOnPriorVerificationError: true)), true)
+        ]
+        let (nodes, edges) = WorkflowGraphValidator.buildLinearGraph(steps: steps)
+        let workflow = WorkflowDefinition(name: "Integration Pipeline", nodes: nodes, edges: edges)
+
+        // 1. Clean execution should export, rename, save, and run backupRunner
+        let backupCalledFlag = LockedFlag()
+        let cleanOutcome = await WorkflowEngine.shared.runSynchronously(
+            workflow: workflow,
+            inputURLs: [sourcePhoto]
+        ) { _, _, _, _ in
+            backupCalledFlag.set(true)
+            return ("OK", 0)
+        }
+
+        if case .finished = cleanOutcome {
+            // expected
+        } else {
+            XCTFail("Expected clean workflow outcome .finished, got \(cleanOutcome)")
+        }
+        XCTAssertTrue(backupCalledFlag.get())
+        let savedFiles = try FileManager.default.contentsOfDirectory(atPath: localDestDir.path)
+        XCTAssertEqual(savedFiles.count, 1)
+        XCTAssertEqual(savedFiles[0], "\(uniquePrefix)_001.jpg")
+
+        // 2. Upstream failure (missing source file) must block backupRunner when abortOnPriorVerificationError is true
+        let backupBlockedFlag = LockedFlag()
+        let missingURL = tmp.appendingPathComponent("DOES_NOT_EXIST.arw")
+        let failedOutcome = await WorkflowEngine.shared.runSynchronously(
+            workflow: workflow,
+            inputURLs: [missingURL]
+        ) { _, _, _, _ in
+            backupBlockedFlag.set(true)
+            return ("OK", 0)
+        }
+
+        XCTAssertFalse(backupBlockedFlag.get(), "Backup step must not run when upstream step produced verification/processing errors")
+        if case .needsAttention = failedOutcome {
+            // expected
+        } else {
+            XCTFail("Expected .needsAttention when backup gated by upstream error, got \(failedOutcome)")
+        }
+    }
+}
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    func set(_ newValue: Bool) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+
+    func get() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}

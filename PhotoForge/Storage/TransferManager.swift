@@ -298,16 +298,64 @@ final class TransferManager: ObservableObject {
                             status: .queued))
         }
         let snapshot = Array(zip(items, jobs.suffix(items.count).map(\.id)))
-        Task { await run(snapshot, source: source, destination: destination,
-                         destinationPath: destinationPath, move: move) }
+        let usesNetwork = !source.isLocalFilesystem || !destination.isLocalFilesystem
+        let verb = move ? "Move" : "Copy"
+        let payload = BackgroundJobPayload.filesOperation(
+            itemNames: items.map(\.name),
+            move: move,
+            destinationTitle: destination.title
+        )
+        _ = JobManager.shared.enqueue(
+            kind: .filesOperation,
+            title: "\(verb) \(items.count) item\(items.count == 1 ? "" : "s")",
+            subtitle: "\(source.title) → \(destination.title)",
+            totalItems: items.count,
+            payload: payload,
+            requiresNetwork: usesNetwork
+        ) { [weak self] context in
+            guard let self else { return .cancelled }
+            return await self.run(
+                snapshot,
+                source: source,
+                destination: destination,
+                destinationPath: destinationPath,
+                move: move,
+                jobContext: context
+            )
+        }
     }
 
     private func run(_ entries: [(RemoteItem, UUID)], source: StorageLocation,
-                     destination: StorageLocation, destinationPath: String, move: Bool) async {
+                     destination: StorageLocation, destinationPath: String, move: Bool,
+                     jobContext: JobExecutionContext) async -> BackgroundJobOutcome {
         isBusy = true
         defer { isBusy = false }
 
-        for (item, id) in entries {
+        var failures = 0
+        var lastError: String?
+        let total = max(1, entries.count)
+
+        for (index, pair) in entries.enumerated() {
+            let (item, id) = pair
+            if Task.isCancelled || jobContext.taskHandle.isCancelled {
+                update(id) { $0.status = .cancelled }
+                return jobContext.taskHandle.isExpired ? .interrupted : .cancelled
+            }
+            do {
+                try await jobContext.waitIfPaused(nil)
+            } catch {
+                update(id) { $0.status = .cancelled }
+                return jobContext.taskHandle.isExpired ? .interrupted : .cancelled
+            }
+
+            await jobContext.updateProgress(
+                Double(index) / Double(total),
+                index,
+                entries.count,
+                "\(item.name) (\(index + 1)/\(entries.count))",
+                nil,
+                nil
+            )
             update(id) { $0.status = .running }
             do {
                 try await copy(item: item, source: source, destination: destination,
@@ -315,9 +363,20 @@ final class TransferManager: ObservableObject {
                 update(id) { $0.status = .finished; $0.progress = 1 }
             } catch {
                 update(id) { $0.status = .failed; $0.message = error.localizedDescription }
+                failures += 1
+                lastError = error.localizedDescription
             }
             completionRevision += 1
         }
+
+        if jobContext.taskHandle.isExpired {
+            return .interrupted
+        }
+        if failures > 0 {
+            return .needsAttention("\(failures) file\(failures == 1 ? "" : "s") failed: \(lastError ?? "Unknown error")")
+        }
+        let verb = move ? "Moved" : "Copied"
+        return .finished(subtitle: "\(verb) \(entries.count) item\(entries.count == 1 ? "" : "s")")
     }
 
     private func copy(item: RemoteItem, source: StorageLocation, destination: StorageLocation,

@@ -1,0 +1,262 @@
+import Foundation
+import XCTest
+@testable import PhotoForge
+
+final class CatalogSyncTests: XCTestCase {
+    func testHybridLogicalClockOrderingAndReceive() {
+        var a = HybridLogicalClock(physicalMillis: 1_000, logicalCounter: 0, deviceID: "DeviceA")
+        let b = HybridLogicalClock(physicalMillis: 1_000, logicalCounter: 0, deviceID: "DeviceB")
+        XCTAssertTrue(a < b)
+
+        _ = a.tick(nowMillis: 900)
+        XCTAssertEqual(a.physicalMillis, 1_000)
+        XCTAssertEqual(a.logicalCounter, 1)
+        XCTAssertTrue(b < a)
+
+        var c = HybridLogicalClock(physicalMillis: 500, logicalCounter: 0, deviceID: "DeviceC")
+        _ = c.receive(remote: HybridLogicalClock(physicalMillis: 2_000, logicalCounter: 3, deviceID: "DeviceB"), nowMillis: 1_500)
+        XCTAssertEqual(c.physicalMillis, 2_000)
+        XCTAssertEqual(c.logicalCounter, 4)
+    }
+
+    func testPerFieldHLCConflictMergerForAnnotationsAndMotorsportMetadata() {
+        let older = HybridLogicalClock(physicalMillis: 1_000, logicalCounter: 0, deviceID: "iPad")
+        let newer = HybridLogicalClock(physicalMillis: 2_000, logicalCounter: 0, deviceID: "iPhone")
+        let latest = HybridLogicalClock(physicalMillis: 3_000, logicalCounter: 0, deviceID: "iPad")
+
+        let base = PhotoAnnotation()
+        var local = SyncConflictMerger.stampModifiedAnnotation(
+            previous: base,
+            current: PhotoAnnotation(rating: 5, driver: "Norris"),
+            clock: newer
+        )
+        local = SyncConflictMerger.stampModifiedAnnotation(
+            previous: local,
+            current: {
+                var copy = local
+                copy.rating = 5
+                return copy
+            }(),
+            clock: newer
+        )
+
+        var remote = SyncConflictMerger.stampModifiedAnnotation(
+            previous: base,
+            current: PhotoAnnotation(rating: 3, driver: "Piastri"),
+            clock: older
+        )
+        remote = SyncConflictMerger.stampModifiedAnnotation(
+            previous: remote,
+            current: {
+                var copy = remote
+                copy.corner = "130R"
+                return copy
+            }(),
+            clock: latest
+        )
+
+        let merged = SyncConflictMerger.merge(local: local, remote: remote)
+        XCTAssertEqual(merged.rating, 5)
+        XCTAssertEqual(merged.driver, "Norris")
+        XCTAssertEqual(merged.corner, "130R")
+
+        let msBase = MotorsportPhotoMetadata()
+        let msLocal = SyncConflictMerger.stampModifiedMetadata(
+            previous: msBase,
+            current: MotorsportPhotoMetadata(rating: 4, colorLabel: .green, carNumber: "4"),
+            clock: newer
+        )
+        let msRemote = SyncConflictMerger.stampModifiedMetadata(
+            previous: msBase,
+            current: MotorsportPhotoMetadata(rating: 2, colorLabel: .red, position: "Degner"),
+            clock: older
+        )
+        var msRemoteNewCorner = SyncConflictMerger.stampModifiedMetadata(
+            previous: msRemote,
+            current: {
+                var copy = msRemote
+                copy.position = "Spoon"
+                return copy
+            }(),
+            clock: latest
+        )
+        msRemoteNewCorner.carNumber = ""
+
+        let msMerged = SyncConflictMerger.merge(local: msLocal, remote: msRemoteNewCorner)
+        XCTAssertEqual(msMerged.rating, 4)
+        XCTAssertEqual(msMerged.colorLabel, .green)
+        XCTAssertEqual(msMerged.carNumber, "4")
+        XCTAssertEqual(msMerged.position, "Spoon")
+    }
+
+    func testEncryptedP2PHandshakeSealingAndTamperReplayRejection() throws {
+        let pairingKey = SyncCryptoSession.generatePairingKeyBase64()
+        let wrongKey = SyncCryptoSession.generatePairingKeyBase64()
+
+        let initiator = try SyncCryptoSession(role: .initiator, pairingKeyBase64: pairingKey, localDeviceID: "iPhone-1")
+        let responder = try SyncCryptoSession(role: .responder, pairingKeyBase64: pairingKey, localDeviceID: "iPad-1")
+
+        let initHello = initiator.makeHandshakeMessage()
+        let respHello = responder.makeHandshakeMessage()
+
+        try initiator.completeHandshake(remote: respHello)
+        try responder.completeHandshake(remote: initHello)
+
+        let secretPayload = Data("Hello encrypted catalog sync!".utf8)
+        let sealed = try initiator.seal(secretPayload)
+        let opened = try responder.open(sealed)
+        XCTAssertEqual(opened, secretPayload)
+
+        // Reply direction
+        let replyData = Data("Ack from iPad".utf8)
+        let sealedReply = try responder.seal(replyData)
+        XCTAssertEqual(try initiator.open(sealedReply), replyData)
+
+        // Replay must fail
+        XCTAssertThrowsError(try responder.open(sealed)) { error in
+            guard case SyncCryptoError.replayDetected = error else {
+                XCTFail("Expected replayDetected, got \(error)")
+                return
+            }
+        }
+
+        // Tampered ciphertext must fail
+        var tampered = try initiator.seal(Data("second message".utf8))
+        let lastByteIndex = tampered.count - 1
+        tampered[lastByteIndex] ^= 0xFF
+        XCTAssertThrowsError(try responder.open(tampered)) { error in
+            guard case SyncCryptoError.corruptedPayload = error else {
+                XCTFail("Expected corruptedPayload, got \(error)")
+                return
+            }
+        }
+
+        // Mismatched pairing key must reject handshake
+        let rogue = try SyncCryptoSession(role: .responder, pairingKeyBase64: wrongKey, localDeviceID: "Rogue")
+        XCTAssertThrowsError(try rogue.completeHandshake(remote: initHello)) { error in
+            guard case SyncCryptoError.handshakeAuthenticationFailed = error else {
+                XCTFail("Expected handshakeAuthenticationFailed, got \(error)")
+                return
+            }
+        }
+    }
+
+    @MainActor
+    func testRecentlyDeletedMoveRestoreAnd30DayPurge() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("photoforge-trash-\(UUID().uuidString)", isDirectory: true)
+        let storeDir = tmp.appendingPathComponent("RecentlyDeleted", isDirectory: true)
+        let sourceDir = tmp.appendingPathComponent("Source", isDirectory: true)
+        let restoreDir = tmp.appendingPathComponent("Restore", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let store = RecentlyDeletedStore(storageDirectory: storeDir)
+        let photoURL = sourceDir.appendingPathComponent("IMG_0001.JPG")
+        let photoBytes = Data("jpeg-bytes-here".utf8)
+        try photoBytes.write(to: photoURL)
+
+        let entry = try store.moveToRecentlyDeleted(
+            fileURL: photoURL,
+            originalRelativePath: "IMG_0001.JPG",
+            sourceDeviceID: "iPhone"
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: photoURL.path))
+        XCTAssertEqual(store.entries.count, 1)
+
+        // Restore to explicit folder
+        let restoredURL = try store.restore(entryID: entry.id, to: restoreDir)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: restoredURL.path))
+        XCTAssertEqual(try Data(contentsOf: restoredURL), photoBytes)
+        XCTAssertTrue(store.entries.isEmpty)
+
+        // Test 30-day automatic purge
+        let photo2 = sourceDir.appendingPathComponent("IMG_0002.JPG")
+        try photoBytes.write(to: photo2)
+        _ = try store.moveToRecentlyDeleted(fileURL: photo2, originalRelativePath: "IMG_0002.JPG")
+        XCTAssertEqual(store.purgeExpired(now: Date().addingTimeInterval(15 * 86400)), 0)
+        XCTAssertEqual(store.entries.count, 1)
+        XCTAssertEqual(store.purgeExpired(now: Date().addingTimeInterval(31 * 86400)), 1)
+        XCTAssertTrue(store.entries.isEmpty)
+    }
+
+    @MainActor
+    func testVideosExcludedFromSyncAndNASHubExcludesKeychainSecrets() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("photoforge-sync-excl-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let engine = CatalogSyncEngine(storageDirectory: tmp)
+
+        XCTAssertThrowsError(try engine.loadLocalPhotoObject(relativePath: "event/session/clip.MP4"))
+        let savedVideo = try engine.saveIncomingPhotoObject(
+            relativePath: "event/session/clip.MOV",
+            expectedSHA256: FileDigest.sha256(Data("v".utf8)),
+            data: Data("v".utf8)
+        )
+        XCTAssertFalse(savedVideo)
+
+        // Verify valid photo object round-trips inside MotorsportLibrary.libraryRoot with SHA-256 verification
+        let testEventID = UUID()
+        let testSessionID = UUID()
+        let relPhoto = "\(testEventID.uuidString)/\(testSessionID.uuidString)/SYNC_TEST.JPG"
+        let photoData = Data("synced-photo-payload".utf8)
+        let photoSHA = FileDigest.sha256(photoData)
+        defer {
+            let folder = MotorsportLibrary.libraryRoot.appendingPathComponent(testEventID.uuidString, isDirectory: true)
+            try? FileManager.default.removeItem(at: folder)
+        }
+
+        // Wrong SHA must fail
+        XCTAssertThrowsError(try engine.saveIncomingPhotoObject(
+            relativePath: relPhoto,
+            expectedSHA256: String(repeating: "0", count: 64),
+            data: photoData
+        ))
+
+        let savedPhoto = try engine.saveIncomingPhotoObject(
+            relativePath: relPhoto,
+            expectedSHA256: photoSHA,
+            data: photoData
+        )
+        XCTAssertTrue(savedPhoto)
+        let loaded = try engine.loadLocalPhotoObject(relativePath: relPhoto)
+        XCTAssertEqual(loaded.0, photoData)
+        XCTAssertEqual(loaded.1.lowercased(), photoSHA.lowercased())
+
+        // Verify NASHubCatalogDocument contains zero password/SSH/pairing secret fields
+        let doc = NASHubCatalogDocument(
+            deviceID: "iPhone-1",
+            deviceName: "iPhone",
+            updatedAt: Date(),
+            changes: [],
+            annotations: [:],
+            motorsportProfile: nil,
+            motorsportPresets: [],
+            workflows: WorkflowTemplates.builtIn(),
+            cubeSnapshot: nil,
+            backupPresets: [],
+            gearSnapshot: nil,
+            serverProfiles: [
+                ServerProfile(name: "Synology", kind: .smb, host: "nas.local", port: 445, username: "user", basePath: "/photos")
+            ],
+            availablePhotoHashes: [relPhoto: photoSHA]
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(doc)
+        let jsonText = try XCTUnwrap(String(data: data, encoding: .utf8))
+        XCTAssertFalse(jsonText.contains("keychainSecrets"))
+        XCTAssertFalse(jsonText.contains("sshPrivateKey"))
+        XCTAssertFalse(jsonText.contains("pairingKeyBase64"))
+
+        let rootDict = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertFalse(rootDict.keys.contains("keychainSecrets"))
+        let serversArray = try XCTUnwrap(rootDict["serverProfiles"] as? [[String: Any]])
+        let firstServerKeys = Set(try XCTUnwrap(serversArray.first).keys)
+        XCTAssertFalse(firstServerKeys.contains("password"))
+        XCTAssertFalse(firstServerKeys.contains("privateKey"))
+        XCTAssertFalse(firstServerKeys.contains("sshPrivateKey"))
+    }
+}

@@ -6,6 +6,8 @@ struct FilesView: View {
     @EnvironmentObject private var drives: ExternalDriveStore
     @EnvironmentObject private var appearance: AppearanceSettings
     @ObservedObject private var lutLibrary = CubeLUTLibrary.shared
+    @ObservedObject private var workflowStore = WorkflowStore.shared
+    @ObservedObject private var featureFlags = FeatureFlags.shared
     @State private var showDiagnosticsShare = false
     @State private var diagnosticsExportURL: URL?
     @State private var errorAlertTitle = "Something went wrong"
@@ -37,6 +39,44 @@ struct FilesView: View {
                                 subtitle: "\(lutLibrary.builtInPresets.count) built-in · \(lutLibrary.importedPresets.count) imported",
                                 symbol: "camera.filters",
                                 tint: Theme.accent)
+                }
+                if featureFlags.workflowsEnabled {
+                    NavigationLink {
+                        WorkflowLibraryView()
+                    } label: {
+                        LocationRow(title: "Workflows",
+                                    subtitle: "\(workflowStore.workflows.count) automation pipeline\(workflowStore.workflows.count == 1 ? "" : "s")",
+                                    symbol: "flowchart",
+                                    tint: Theme.accent)
+                    }
+                }
+                if featureFlags.ftpLiveIngestEnabled {
+                    NavigationLink {
+                        FTPLiveIngestView()
+                    } label: {
+                        LocationRow(title: "Camera FTP Live Ingest",
+                                    subtitle: "Sony Wi-Fi / Personal Hotspot receiver",
+                                    symbol: "antenna.radiowaves.left.and.right",
+                                    tint: Theme.accent)
+                    }
+                }
+                if featureFlags.catalogSyncEnabled {
+                    NavigationLink {
+                        CatalogSyncView()
+                    } label: {
+                        LocationRow(title: "iPhone & iPad Catalog Sync",
+                                    subtitle: "Encrypted P2P & NAS Hub catalog/photo sync",
+                                    symbol: "arrow.triangle.2.circlepath.circle",
+                                    tint: Theme.accent)
+                    }
+                    NavigationLink {
+                        RecentlyDeletedView()
+                    } label: {
+                        LocationRow(title: "Recently Deleted (30 Days)",
+                                    subtitle: "Recover synced photo deletions",
+                                    symbol: "trash",
+                                    tint: .red)
+                    }
                 }
             } header: {
                 SectionLabel(text: "This device")

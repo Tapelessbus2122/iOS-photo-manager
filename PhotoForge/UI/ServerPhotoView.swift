@@ -26,10 +26,12 @@ struct ServerPhotoView: View {
 
     private let columns = [GridItem(.adaptive(minimum: 112), spacing: 3)]
 
-    private static let supportedExtensions: Set<String> = [
-        "DNG", "CR2", "CR3", "NEF", "ARW", "RAF", "ORF", "RW2",
-        "TIF", "TIFF", "JPG", "JPEG", "HEIC", "HEIF", "HIF", "PNG"
-    ]
+    private nonisolated static var supportedExtensions: Set<String> {
+        if FeatureFlags.isVideoSupportEnabled {
+            return PhotoFileFormat.allMediaExtensionsUpper
+        }
+        return PhotoFileFormat.allPhotoExtensionsUpper
+    }
 
     private var filteredPhotos: [RemoteItem] {
         guard !searchText.isEmpty else { return photos }
@@ -39,6 +41,10 @@ struct ServerPhotoView: View {
         }
     }
 
+    private var filteredStillPhotos: [RemoteItem] {
+        filteredPhotos.filter { !PhotoFileFormat.isVideo($0.name) }
+    }
+
     var body: some View {
         ScrollView {
             if filteredPhotos.isEmpty && !isLoading && errorText == nil {
@@ -46,7 +52,7 @@ struct ServerPhotoView: View {
                     searchText.isEmpty ? "No photos found" : "No matching photos",
                     systemImage: searchText.isEmpty ? "photo.on.rectangle.angled" : "magnifyingglass",
                     description: Text(searchText.isEmpty
-                                      ? "Photos in this server folder will appear here."
+                                      ? "Photos and videos in this server folder will appear here."
                                       : "Try searching by file name or folder.")
                 )
                 .padding(.top, 48)
@@ -54,9 +60,13 @@ struct ServerPhotoView: View {
                 LazyVGrid(columns: columns, spacing: 3) {
                     ForEach(filteredPhotos) { photo in
                         NavigationLink {
-                            PhotoReviewPager(items: filteredPhotos,
-                                             selectedItemID: photo.id,
-                                             location: .server(profile))
+                            if PhotoFileFormat.isVideo(photo.name) {
+                                VideoReviewView(item: photo, location: .server(profile))
+                            } else {
+                                PhotoReviewPager(items: filteredStillPhotos,
+                                                 selectedItemID: photo.id,
+                                                 location: .server(profile))
+                            }
                         } label: {
                             ServerPhotoThumbnail(item: photo, profile: profile)
                         }
@@ -176,7 +186,7 @@ private struct ServerPhotoThumbnail: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 VStack(spacing: 4) {
-                    Image(systemName: isRaw ? "camera.aperture" : "photo")
+                    Image(systemName: PhotoFileFormat.isVideo(item.name) ? "video.fill" : (isRaw ? "camera.aperture" : "photo"))
                         .font(.system(size: 22))
                         .foregroundStyle(Theme.textSecondary)
                     if didAttempt && item.size > 120 * 1024 * 1024 {
@@ -186,6 +196,21 @@ private struct ServerPhotoThumbnail: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+
+            if PhotoFileFormat.isVideo(item.name) {
+                VStack {
+                    HStack {
+                        Spacer()
+                        Image(systemName: "video.fill")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(5)
+                            .background(Capsule().fill(Color.black.opacity(0.65)))
+                            .padding(5)
+                    }
+                    Spacer()
+                }
             }
 
             LinearGradient(colors: [.clear, .black.opacity(0.7)], startPoint: .center, endPoint: .bottom)

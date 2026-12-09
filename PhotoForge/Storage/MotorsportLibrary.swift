@@ -218,6 +218,58 @@ struct MotorsportPhotoMetadata: Codable, Equatable {
     var carNumber = ""
     var carClass = ""
     var position = ""
+    var mediaType: MediaKind = .photo
+    var fieldTimestamps: MotorsportFieldTimestamps? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case rating, colorLabel, rejected, driver, carNumber, carClass, position, mediaType, fieldTimestamps
+    }
+
+    init(
+        rating: Int = 0,
+        colorLabel: MotorsportColorLabel? = nil,
+        rejected: Bool = false,
+        driver: String = "",
+        carNumber: String = "",
+        carClass: String = "",
+        position: String = "",
+        mediaType: MediaKind = .photo,
+        fieldTimestamps: MotorsportFieldTimestamps? = nil
+    ) {
+        self.rating = rating
+        self.colorLabel = colorLabel
+        self.rejected = rejected
+        self.driver = driver
+        self.carNumber = carNumber
+        self.carClass = carClass
+        self.position = position
+        self.mediaType = mediaType
+        self.fieldTimestamps = fieldTimestamps
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        rating = try c.decodeIfPresent(Int.self, forKey: .rating) ?? 0
+        colorLabel = try c.decodeIfPresent(MotorsportColorLabel.self, forKey: .colorLabel)
+        rejected = try c.decodeIfPresent(Bool.self, forKey: .rejected) ?? false
+        driver = try c.decodeIfPresent(String.self, forKey: .driver) ?? ""
+        carNumber = try c.decodeIfPresent(String.self, forKey: .carNumber) ?? ""
+        carClass = try c.decodeIfPresent(String.self, forKey: .carClass) ?? ""
+        position = try c.decodeIfPresent(String.self, forKey: .position) ?? ""
+        mediaType = try c.decodeIfPresent(MediaKind.self, forKey: .mediaType) ?? .photo
+        fieldTimestamps = try c.decodeIfPresent(MotorsportFieldTimestamps.self, forKey: .fieldTimestamps)
+    }
+
+    static func == (lhs: MotorsportPhotoMetadata, rhs: MotorsportPhotoMetadata) -> Bool {
+        lhs.rating == rhs.rating &&
+        lhs.colorLabel == rhs.colorLabel &&
+        lhs.rejected == rhs.rejected &&
+        lhs.driver == rhs.driver &&
+        lhs.carNumber == rhs.carNumber &&
+        lhs.carClass == rhs.carClass &&
+        lhs.position == rhs.position &&
+        lhs.mediaType == rhs.mediaType
+    }
 }
 
 struct MotorsportMetadataPreset: Codable, Identifiable {
@@ -235,8 +287,11 @@ struct MotorsportPhoto: Identifiable {
     let camera: MotorsportCameraIdentity
     let captureSettings: MotorsportCaptureSettings
     let clockOffset: Int
+    var mediaKind: MediaKind = .photo
+    var videoMetadata: VideoClipMetadata? = nil
 
     var id: String { url.path }
+    var isVideo: Bool { mediaKind == .video }
     var correctedCaptureDate: Date { captureDate.addingTimeInterval(TimeInterval(clockOffset)) }
 }
 
@@ -376,7 +431,7 @@ struct MotorsportBackupTarget: Hashable {
     let path: String
 }
 
-struct MotorsportBackupSummary {
+struct MotorsportBackupSummary: Sendable {
     var verifiedCopies = 0
     var alreadyVerified = 0
     var failures: [String] = []
@@ -537,6 +592,12 @@ final class MotorsportLibrary: ObservableObject {
         "nef", "orf", "png", "raf", "rw2", "tif", "tiff"
     ]
 
+    private var supportedMediaExtensions: Set<String> {
+        FeatureFlags.shared.videoSupportEnabled
+            ? PhotoFileFormat.allMediaExtensionsLower
+            : supportedPhotoExtensions
+    }
+
     init() {
         do {
             try fileManager.createDirectory(at: Self.libraryRoot, withIntermediateDirectories: true)
@@ -567,6 +628,7 @@ final class MotorsportLibrary: ObservableObject {
         } catch {
             errorMessage = error.localizedDescription
         }
+        registerJobResumers()
     }
 
     static var libraryRoot: URL {
@@ -1325,12 +1387,25 @@ final class MotorsportLibrary: ObservableObject {
         }
         try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
         let keys: [URLResourceKey] = [.contentModificationDateKey, .creationDateKey]
-        photos = try fileManager.contentsOfDirectory(at: folder,
-                                                     includingPropertiesForKeys: keys,
-                                                     options: [.skipsHiddenFiles])
-            .filter { supportedPhotoExtensions.contains($0.pathExtension.lowercased()) }
+        let allEntries = try fileManager.contentsOfDirectory(at: folder,
+                                                             includingPropertiesForKeys: keys,
+                                                             options: [.skipsHiddenFiles])
+        let allowed = supportedMediaExtensions
+        let presentStems = Set(allEntries.map { $0.deletingPathExtension().lastPathComponent.uppercased() })
+
+        photos = allEntries
+            .filter { url in
+                guard !url.hasDirectoryPath, allowed.contains(url.pathExtension.lowercased()) else { return false }
+                let stemUpper = url.deletingPathExtension().lastPathComponent.uppercased()
+                if PhotoFileFormat.isVideo(url.lastPathComponent), stemUpper.hasSuffix("S03") {
+                    let parentStem = String(stemUpper.dropLast(3))
+                    if presentStems.contains(parentStem) { return false }
+                }
+                return true
+            }
             .map { url in
                 let values = try? url.resourceValues(forKeys: Set(keys))
+                let kind = PhotoFileFormat.mediaKind(for: url.lastPathComponent)
                 let captureDetails = Self.captureDetails(at: url)
                 let camera = captureDetails.camera
                 let date = captureDetails.date
@@ -1342,8 +1417,8 @@ final class MotorsportLibrary: ObservableObject {
                                       isDirectory: false,
                                       size: 0,
                                       modified: values?.contentModificationDate)
-                let savedMetadata = session.annotations[url.lastPathComponent] ?? MotorsportPhotoMetadata()
-                let metadata: MotorsportPhotoMetadata
+                let savedMetadata = session.annotations[url.lastPathComponent] ?? MotorsportPhotoMetadata(mediaType: kind)
+                var metadata: MotorsportPhotoMetadata
                 if let annotation = PhotoAnnotationStore.storedAnnotation(for: item, in: .local) {
                     metadata = MotorsportPhotoMetadata(rating: annotation.rating,
                                                        colorLabel: savedMetadata.colorLabel,
@@ -1351,9 +1426,12 @@ final class MotorsportLibrary: ObservableObject {
                                                        driver: annotation.driver,
                                                        carNumber: annotation.carNumber,
                                                        carClass: savedMetadata.carClass,
-                                                       position: annotation.corner)
+                                                       position: annotation.corner,
+                                                       mediaType: kind,
+                                                       fieldTimestamps: savedMetadata.fieldTimestamps)
                 } else {
                     metadata = savedMetadata
+                    metadata.mediaType = kind
                 }
                 return MotorsportPhoto(url: url,
                                        metadata: metadata,
@@ -1364,7 +1442,8 @@ final class MotorsportLibrary: ObservableObject {
                                        captureSettings: captureDetails.settings,
                                        clockOffset: captureDetails.date == nil
                                         ? 0
-                                        : (cameraClockOffsets[camera.id] ?? 0))
+                                        : (cameraClockOffsets[camera.id] ?? 0),
+                                       mediaKind: kind)
             }
             .sorted { $0.correctedCaptureDate > $1.correctedCaptureDate }
     }
@@ -1390,14 +1469,15 @@ final class MotorsportLibrary: ObservableObject {
             knownDigests.insert(digest)
         }
 
+        let allowed = supportedMediaExtensions
         var candidates: [MotorsportImportCandidate] = []
         var unsupportedNames: [String] = []
         for (index, url) in urls.enumerated() {
-            guard supportedPhotoExtensions.contains(url.pathExtension.lowercased()) else {
+            guard allowed.contains(url.pathExtension.lowercased()) else {
                 unsupportedNames.append(url.lastPathComponent)
                 continue
             }
-            importStatus = "Checking selected photos \(index + 1) of \(urls.count)"
+            importStatus = "Checking selected media \(index + 1) of \(urls.count)"
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             let digest = try await Task.detached(priority: .utility) {
@@ -1415,6 +1495,13 @@ final class MotorsportLibrary: ObservableObject {
     }
 
     func importFiles(_ plan: MotorsportImportPlan, includingDuplicates: Bool) async throws {
+        _ = try await importFilesDetailed(plan, includingDuplicates: includingDuplicates, jobContext: nil)
+    }
+
+    @discardableResult
+    func importFilesDetailed(_ plan: MotorsportImportPlan,
+                             includingDuplicates: Bool,
+                             jobContext: JobExecutionContext? = nil) async throws -> (importedURLs: [URL], failures: [String]) {
         guard selectedSession?.id == plan.sessionID, let folder = sessionFolder else {
             throw RemoteError.protocolError("The selected session changed. Select the destination session and start the import again.")
         }
@@ -1430,9 +1517,26 @@ final class MotorsportLibrary: ObservableObject {
 
         let candidates = plan.candidates.filter { includingDuplicates || !$0.isDuplicate }
         let duplicateCount = plan.duplicateCandidates.count
-        var imported = 0
+        var importedURLs: [URL] = []
         var failures: [String] = []
+        let total = max(1, candidates.count)
+
         for (index, candidate) in candidates.enumerated() {
+            if Task.isCancelled || jobContext?.taskHandle.isCancelled == true {
+                throw CancellationError()
+            }
+            if let jobContext {
+                try await jobContext.waitIfPaused(false)
+            }
+            await jobContext?.updateProgress(
+                0.2 + 0.8 * (Double(index) / Double(total)),
+                index,
+                candidates.count,
+                "\(candidate.url.lastPathComponent) (\(index + 1)/\(candidates.count))",
+                nil,
+                nil
+            )
+
             importStatus = "Copying and verifying \(index + 1) of \(candidates.count): \(candidate.url.lastPathComponent)"
             let accessed = candidate.url.startAccessingSecurityScopedResource()
             defer { if accessed { candidate.url.stopAccessingSecurityScopedResource() } }
@@ -1455,7 +1559,29 @@ final class MotorsportLibrary: ObservableObject {
                 }
                 let target = LocalStore.unique(folder.appendingPathComponent(candidate.url.lastPathComponent))
                 try fileManager.moveItem(at: partial, to: target)
-                imported += 1
+
+                if PhotoFileFormat.isVideo(candidate.url.lastPathComponent) {
+                    let targetStem = target.deletingPathExtension().lastPathComponent
+                    for companion in VideoCompanionMatcher.companionFiles(for: candidate.url) {
+                        let compName = VideoCompanionMatcher.companionTargetFilename(
+                            for: companion,
+                            renamedVideoStem: targetStem,
+                            originalVideoURL: candidate.url
+                        )
+                        let compDest = folder.appendingPathComponent(compName)
+                        if !fileManager.fileExists(atPath: compDest.path) {
+                            let compPartial = folder.appendingPathComponent(".photoforge-comp-\(UUID().uuidString).partial")
+                            if (try? FileDigest.sha256(companion)) != nil {
+                                try? await Task.detached(priority: .utility) {
+                                    try FileDigest.copyResuming(from: companion, to: compPartial)
+                                }.value
+                                try? fileManager.moveItem(at: compPartial, to: compDest)
+                            }
+                        }
+                    }
+                }
+
+                importedURLs.append(target)
             } catch {
                 failures.append("\(candidate.url.lastPathComponent): \(error.localizedDescription)")
                 if fileManager.fileExists(atPath: partial.path) {
@@ -1472,14 +1598,214 @@ final class MotorsportLibrary: ObservableObject {
         let duplicateResult = includingDuplicates
             ? "included \(duplicateCount) duplicate\(duplicateCount == 1 ? "" : "s")"
             : "skipped \(duplicateCount) duplicate\(duplicateCount == 1 ? "" : "s")"
-        statusMessage = "Imported and verified \(imported) photo\(imported == 1 ? "" : "s"); \(duplicateResult); ignored \(plan.unsupportedNames.count) unsupported file\(plan.unsupportedNames.count == 1 ? "" : "s")."
+        statusMessage = "Imported and verified \(importedURLs.count) photo\(importedURLs.count == 1 ? "" : "s"); \(duplicateResult); ignored \(plan.unsupportedNames.count) unsupported file\(plan.unsupportedNames.count == 1 ? "" : "s")."
         if !failures.isEmpty {
             errorMessage = failures.prefix(5).joined(separator: "\n")
         }
+        return (importedURLs, failures)
+    }
+
+    @discardableResult
+    func enqueueCardIngest(
+        drive: ExternalDrive,
+        urls: [URL],
+        skipDuplicates: Bool
+    ) throws -> UUID {
+        guard let event = selectedEvent, let session = selectedSession else {
+            throw MotorsportFileError.noEventOrSession
+        }
+        guard !urls.isEmpty else {
+            throw MotorsportFileError.invalidTemplate("Select at least one file to ingest.")
+        }
+        let payload = BackgroundJobPayload.cardIngest(
+            eventID: event.id,
+            sessionID: session.id,
+            driveID: drive.id,
+            folderPath: drive.name,
+            skipDuplicates: skipDuplicates,
+            filePaths: urls.map(\.path)
+        )
+        return JobManager.shared.enqueue(
+            kind: .cardIngest,
+            title: "Card Ingest → \(session.name)",
+            subtitle: "\(urls.count) item\(urls.count == 1 ? "" : "s") from \(drive.name)",
+            totalItems: urls.count,
+            payload: payload,
+            requiresNetwork: false
+        ) { [weak self] context in
+            guard let self else { return .cancelled }
+            return await self.executeCardIngest(
+                drive: drive,
+                urls: urls,
+                skipDuplicates: skipDuplicates,
+                eventID: event.id,
+                sessionID: session.id,
+                jobContext: context
+            )
+        }
+    }
+
+    func executeCardIngest(
+        drive: ExternalDrive,
+        urls: [URL],
+        skipDuplicates: Bool,
+        eventID: UUID,
+        sessionID: UUID,
+        jobContext: JobExecutionContext?
+    ) async -> BackgroundJobOutcome {
+        do {
+            try await jobContext?.waitIfPaused(false)
+            guard !Task.isCancelled, jobContext?.taskHandle.isCancelled != true else {
+                return jobContext?.taskHandle.isExpired == true ? .interrupted : .cancelled
+            }
+            _ = try ExternalDriveStore.shared.beginAccess(drive)
+            defer { ExternalDriveStore.shared.endAccess(drive) }
+
+            await jobContext?.updateProgress(0.05, 0, urls.count, "Scanning \(drive.name)…", nil, nil)
+
+            guard let event = events.first(where: { $0.id == eventID }),
+                  let session = event.sessions.first(where: { $0.id == sessionID }) else {
+                return .needsAttention("The destination Motorsport event or session is no longer available.")
+            }
+            if selectedEventID != eventID {
+                selectEvent(eventID)
+            }
+            if selectedSessionID != sessionID {
+                selectSession(sessionID)
+            }
+
+            try await jobContext?.waitIfPaused(false)
+            let plan = try await prepareImport(urls, areTemporaryCopies: false)
+            if Task.isCancelled || jobContext?.taskHandle.isCancelled == true {
+                return jobContext?.taskHandle.isExpired == true ? .interrupted : .cancelled
+            }
+
+            let candidates = plan.candidates.filter { !skipDuplicates || !$0.isDuplicate }
+            await jobContext?.updateProgress(0.2, 0, max(1, candidates.count), "Importing \(candidates.count) items…", nil, nil)
+            let result = try await importFilesDetailed(plan, includingDuplicates: !skipDuplicates, jobContext: jobContext)
+
+            if jobContext?.taskHandle.isExpired == true {
+                return .interrupted
+            }
+            if Task.isCancelled || jobContext?.taskHandle.isCancelled == true {
+                return .cancelled
+            }
+            if !result.failures.isEmpty {
+                return .needsAttention("\(result.failures.count) item\(result.failures.count == 1 ? "" : "s") failed: \(result.failures.first ?? "")")
+            }
+            if !result.importedURLs.isEmpty {
+                WorkflowEngine.shared.triggerOnIngest(
+                    source: .onCardIngest,
+                    fileURLs: result.importedURLs,
+                    eventID: eventID,
+                    sessionID: sessionID
+                )
+            }
+            return .finished(subtitle: "Imported \(result.importedURLs.count) item\(result.importedURLs.count == 1 ? "" : "s") to \(session.name)")
+        } catch is CancellationError {
+            return jobContext?.taskHandle.isExpired == true ? .interrupted : .cancelled
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    private func registerJobResumers() {
+        JobManager.shared.registerPayloadResumer(for: .motorsportBackup) { [weak self] record, context in
+            guard let self else {
+                return .failed("Motorsport library is not active.")
+            }
+            guard case .motorsportBackup(let eventID, let sessionID, let targetRefs) = record.payload else {
+                return .failed("Missing Motorsport dual backup parameters.")
+            }
+            return await self.resumeMotorsportBackup(
+                eventID: eventID,
+                sessionID: sessionID,
+                targetRefs: targetRefs,
+                jobContext: context
+            )
+        }
+
+        JobManager.shared.registerPayloadResumer(for: .cardIngest) { [weak self] record, context in
+            guard let self else {
+                return .failed("Motorsport library is not active.")
+            }
+            guard case .cardIngest(let eventID, let sessionID, let driveID, _, let skipDuplicates, let filePaths) = record.payload else {
+                return .failed("Missing card ingest job parameters.")
+            }
+            return await self.resumeCardIngest(
+                eventID: eventID,
+                sessionID: sessionID,
+                driveID: driveID,
+                skipDuplicates: skipDuplicates,
+                filePaths: filePaths,
+                jobContext: context
+            )
+        }
+    }
+
+    @MainActor
+    private func resumeMotorsportBackup(
+        eventID: UUID,
+        sessionID: UUID,
+        targetRefs: [MotorsportBackupTargetRef],
+        jobContext: JobExecutionContext
+    ) async -> BackgroundJobOutcome {
+        let targets = targetRefs.compactMap {
+            $0.resolve(drives: ExternalDriveStore.shared.drives, servers: ServerStore.shared.profiles)
+        }
+        guard targets.count == 2 else {
+            return .needsAttention("Reconnect both backup destinations to resume dual backup.")
+        }
+        do {
+            let summary = try await executeBackupSession(
+                eventID: eventID,
+                sessionID: sessionID,
+                targets: targets,
+                jobContext: jobContext
+            )
+            if jobContext.taskHandle.isExpired {
+                return .interrupted
+            }
+            if Task.isCancelled || jobContext.taskHandle.isCancelled {
+                return .cancelled
+            }
+            if !summary.failures.isEmpty {
+                return .needsAttention("\(summary.failures.count) copy failure\(summary.failures.count == 1 ? "" : "s"): \(summary.failures.first ?? "")")
+            }
+            return .finished(subtitle: "Verified \(summary.verifiedCopies) new · \(summary.alreadyVerified) existing")
+        } catch is CancellationError {
+            return jobContext.taskHandle.isExpired ? .interrupted : .cancelled
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    @MainActor
+    private func resumeCardIngest(
+        eventID: UUID,
+        sessionID: UUID,
+        driveID: UUID,
+        skipDuplicates: Bool,
+        filePaths: [String],
+        jobContext: JobExecutionContext
+    ) async -> BackgroundJobOutcome {
+        guard let drive = ExternalDriveStore.shared.drives.first(where: { $0.id == driveID }) else {
+            return .needsAttention("Reconnect the memory card / external drive to resume ingest.")
+        }
+        let urls = filePaths.map { URL(fileURLWithPath: $0) }
+        return await executeCardIngest(
+            drive: drive,
+            urls: urls,
+            skipDuplicates: skipDuplicates,
+            eventID: eventID,
+            sessionID: sessionID,
+            jobContext: jobContext
+        )
     }
 
     private func libraryPhotoURLs() throws -> [URL] {
         var urls: [URL] = []
+        let allowed = supportedMediaExtensions
         for event in events {
             for session in event.sessions {
                 let folder = Self.libraryRoot
@@ -1490,7 +1816,7 @@ final class MotorsportLibrary: ObservableObject {
                                                                    includingPropertiesForKeys: nil,
                                                                    options: [.skipsHiddenFiles])
                 urls.append(contentsOf: contents.filter {
-                    supportedPhotoExtensions.contains($0.pathExtension.lowercased())
+                    allowed.contains($0.pathExtension.lowercased())
                 })
             }
         }
@@ -1656,7 +1982,7 @@ final class MotorsportLibrary: ObservableObject {
                         at: folder,
                         includingPropertiesForKeys: nil,
                         options: [.skipsHiddenFiles]
-                    ))?.filter { supportedPhotoExtensions.contains($0.pathExtension.lowercased()) } ?? []
+                    ))?.filter { supportedMediaExtensions.contains($0.pathExtension.lowercased()) } ?? []
 
                     if fileURLs.isEmpty {
                         collected.append(contentsOf: session.annotations.values)
@@ -1833,8 +2159,8 @@ final class MotorsportLibrary: ObservableObject {
         return Set(expanded.map(\.id))
     }
 
-    private func updateMetadata(for photoIDs: Set<String>,
-                                _ update: (inout MotorsportPhotoMetadata) -> Void) throws {
+    func updateMetadata(for photoIDs: Set<String>,
+                        _ update: (inout MotorsportPhotoMetadata) -> Void) throws {
         guard let eventIndex = events.firstIndex(where: { $0.id == selectedEventID }),
               let sessionIndex = events[eventIndex].sessions.firstIndex(where: { $0.id == selectedSessionID }) else {
             throw MotorsportFileError.noEventOrSession
@@ -1843,9 +2169,12 @@ final class MotorsportLibrary: ObservableObject {
         let event = events[eventIndex]
         let session = event.sessions[sessionIndex]
         var reviewUpdates: [(item: RemoteItem, annotation: PhotoAnnotation)] = []
+        let nowHLC = CatalogSyncEngine.currentHLCNow()
+
         for photoID in targetIDs {
             let name = URL(fileURLWithPath: photoID).lastPathComponent
-            var metadata = events[eventIndex].sessions[sessionIndex].annotations[name] ?? MotorsportPhotoMetadata()
+            let previousMetadata = events[eventIndex].sessions[sessionIndex].annotations[name]
+            var metadata = previousMetadata ?? MotorsportPhotoMetadata()
             let item = RemoteItem(name: name,
                                   path: photoID,
                                   isDirectory: false,
@@ -1861,6 +2190,11 @@ final class MotorsportLibrary: ObservableObject {
                 annotation = stored
             }
             update(&metadata)
+            metadata = SyncConflictMerger.stampModifiedMetadata(
+                previous: previousMetadata,
+                current: metadata,
+                clock: nowHLC
+            )
             events[eventIndex].sessions[sessionIndex].annotations[name] = metadata
             annotation.rating = metadata.rating
             annotation.rejected = metadata.rejected
@@ -1875,6 +2209,20 @@ final class MotorsportLibrary: ObservableObject {
         try PhotoAnnotationStore.save(reviewUpdates, in: .local)
         try persist()
         try refreshPhotos()
+    }
+
+    func applySyncedSessionMetadata(
+        eventID: UUID,
+        sessionID: UUID,
+        filename: String,
+        metadata: MotorsportPhotoMetadata
+    ) {
+        guard let eventIndex = events.firstIndex(where: { $0.id == eventID }),
+              let sessionIndex = events[eventIndex].sessions.firstIndex(where: { $0.id == sessionID }) else {
+            return
+        }
+        events[eventIndex].sessions[sessionIndex].annotations[filename] = metadata
+        try? persist()
     }
 
     func renamePreview(template: String, photoIDs: Set<String>) throws -> [MotorsportRenamePreview] {
@@ -1963,6 +2311,20 @@ final class MotorsportLibrary: ObservableObject {
                seenSidecarSources.insert(sidecar.path).inserted {
                 result.append((source: sidecar, target: target.deletingPathExtension().appendingPathExtension("xmp")))
             }
+            if PhotoFileFormat.isVideo(preview.sourceURL.lastPathComponent) {
+                let targetStem = target.deletingPathExtension().lastPathComponent
+                for companion in VideoCompanionMatcher.companionFiles(for: preview.sourceURL) {
+                    if seenSidecarSources.insert(companion.path).inserted {
+                        let newName = VideoCompanionMatcher.companionTargetFilename(
+                            for: companion,
+                            renamedVideoStem: targetStem,
+                            originalVideoURL: preview.sourceURL
+                        )
+                        let compTarget = companion.deletingLastPathComponent().appendingPathComponent(newName)
+                        result.append((source: companion, target: compTarget))
+                    }
+                }
+            }
             return result
         }
         let staged = moves.map { move in
@@ -2050,11 +2412,25 @@ final class MotorsportLibrary: ObservableObject {
             let stdPath = url.standardizedFileURL.path
             guard seenPaths.insert(stdPath).inserted else { continue }
             guard fileManager.fileExists(atPath: url.path) else { continue }
+            let videoCompanions = PhotoFileFormat.isVideo(url.lastPathComponent)
+                ? VideoCompanionMatcher.companionFiles(for: url)
+                : []
             try fileManager.removeItem(at: url)
             deletedCount += 1
 
             let filename = url.lastPathComponent
-            if PhotoFileFormat.isPhoto(filename) {
+            if PhotoFileFormat.isPhoto(filename) && !PhotoFileFormat.isVideo(filename) {
+                CatalogSyncEngine.shared.recordPhotoTombstone(
+                    eventID: events[eventIndex].id,
+                    sessionID: events[eventIndex].sessions[sessionIndex].id,
+                    filename: filename
+                )
+            }
+
+            for comp in videoCompanions {
+                try? fileManager.removeItem(at: comp)
+            }
+            if PhotoFileFormat.isMedia(filename) {
                 events[eventIndex].sessions[sessionIndex].annotations.removeValue(forKey: filename)
                 removedAnnotationItems.append(RemoteItem(
                     name: filename,
@@ -2170,42 +2546,172 @@ final class MotorsportLibrary: ObservableObject {
         guard !isBackingUp, !isImporting else {
             throw RemoteError.protocolError("Wait for the current Motorsport operation to finish before starting a backup.")
         }
-        guard let event = selectedEvent, let session = selectedSession, let sourceFolder = sessionFolder else {
+        guard let event = selectedEvent, let session = selectedSession, sessionFolder != nil else {
             throw MotorsportFileError.noEventOrSession
         }
         guard targets.count == 2, targetIdentity(targets[0]) != targetIdentity(targets[1]) else {
             throw MotorsportFileError.invalidBackupTargets
         }
+
+        let targetRefs = targets.map { MotorsportBackupTargetRef($0) }
+        let anyUsesNetwork = targets.contains { !$0.location.isLocalFilesystem }
+        let payload = BackgroundJobPayload.motorsportBackup(
+            eventID: event.id,
+            sessionID: session.id,
+            targets: targetRefs
+        )
+
+        let box = LockedContinuationBox<MotorsportBackupSummary>()
+        let jobID = JobManager.shared.enqueue(
+            kind: .motorsportBackup,
+            title: "Dual Backup · \(session.name)",
+            subtitle: "\(targets[0].location.title) + \(targets[1].location.title)",
+            totalItems: 0,
+            payload: payload,
+            requiresNetwork: anyUsesNetwork
+        ) { [weak self] context in
+            guard let self else {
+                box.resume(throwing: CancellationError())
+                return .cancelled
+            }
+            do {
+                let summary = try await self.executeBackupSession(
+                    eventID: event.id,
+                    sessionID: session.id,
+                    targets: targets,
+                    jobContext: context
+                )
+                if context.taskHandle.isExpired {
+                    box.resume(throwing: CancellationError())
+                    return .interrupted
+                }
+                box.resume(returning: summary)
+                if !summary.failures.isEmpty {
+                    return .needsAttention("\(summary.failures.count) copy failure\(summary.failures.count == 1 ? "" : "s"): \(summary.failures.first ?? "")")
+                }
+                return .finished(subtitle: "Verified \(summary.verifiedCopies) new · \(summary.alreadyVerified) existing")
+            } catch is CancellationError {
+                box.resume(throwing: CancellationError())
+                return context.taskHandle.isExpired ? .interrupted : .cancelled
+            } catch {
+                box.resume(throwing: error)
+                return .failed(error.localizedDescription)
+            }
+        }
+
+        let cancelWatcher = Task { @MainActor in
+            while !box.isSettled && !Task.isCancelled {
+                if let record = JobManager.shared.record(for: jobID), record.state == .cancelled {
+                    box.resume(throwing: CancellationError())
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+        }
+        defer { cancelWatcher.cancel() }
+
+        return try await withCheckedThrowingContinuation { continuation in
+            box.attach(continuation)
+        }
+    }
+
+    func backupSessionSynchronously(
+        eventID: UUID,
+        sessionID: UUID,
+        targets: [MotorsportBackupTarget],
+        jobContext: JobExecutionContext?
+    ) async throws -> MotorsportBackupSummary {
+        try await executeBackupSession(
+            eventID: eventID,
+            sessionID: sessionID,
+            targets: targets,
+            jobContext: jobContext
+        )
+    }
+
+    private func executeBackupSession(
+        eventID: UUID,
+        sessionID: UUID,
+        targets: [MotorsportBackupTarget],
+        jobContext: JobExecutionContext?
+    ) async throws -> MotorsportBackupSummary {
+        guard !isBackingUp, !isImporting else {
+            throw RemoteError.protocolError("Wait for the current Motorsport operation to finish before starting a backup.")
+        }
+        guard let event = events.first(where: { $0.id == eventID }),
+              let session = event.sessions.first(where: { $0.id == sessionID }) else {
+            throw MotorsportFileError.noEventOrSession
+        }
+        let sourceFolder = Self.libraryRoot
+            .appendingPathComponent(event.id.uuidString, isDirectory: true)
+            .appendingPathComponent(session.id.uuidString, isDirectory: true)
+        guard fileManager.fileExists(atPath: sourceFolder.path) else {
+            throw MotorsportFileError.noEventOrSession
+        }
+        guard targets.count == 2, targetIdentity(targets[0]) != targetIdentity(targets[1]) else {
+            throw MotorsportFileError.invalidBackupTargets
+        }
+
         isBackingUp = true
         backupStatus = "Preparing verified copies…"
-        beginBackgroundWork()
+        if jobContext == nil {
+            beginBackgroundWork()
+        }
         let startedAt = Date()
         defer {
             isBackingUp = false
             backupStatus = ""
-            endBackgroundWork()
+            if jobContext == nil {
+                endBackgroundWork()
+            }
         }
 
-        try writeXMP(photoIDs: Set(photos.map(\.id)))
+        if selectedEventID == eventID && selectedSessionID == sessionID {
+            try writeXMP(photoIDs: Set(photos.map(\.id)))
+        }
         let files = try fileManager.contentsOfDirectory(at: sourceFolder,
                                                         includingPropertiesForKeys: [.fileSizeKey],
                                                         options: [.skipsHiddenFiles])
             .filter { !$0.hasDirectoryPath }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
+
+        let totalOperations = max(1, files.count * targets.count)
         var digests: [URL: String] = [:]
         var fileSizes: [URL: Int64] = [:]
         for (index, sourceURL) in files.enumerated() {
+            if Task.isCancelled || jobContext?.taskHandle.isCancelled == true {
+                throw CancellationError()
+            }
             backupStatus = "Hashing \(index + 1) of \(files.count): \(sourceURL.lastPathComponent)"
+            await jobContext?.updateProgress(
+                0.15 * (Double(index) / Double(max(1, files.count))),
+                0,
+                totalOperations,
+                "Hashing \(sourceURL.lastPathComponent)…",
+                nil,
+                nil
+            )
             fileSizes[sourceURL] = Int64((try? sourceURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
             digests[sourceURL] = try await Task.detached(priority: .utility) {
                 try FileDigest.sha256(sourceURL)
             }.value
         }
+
         var summary = MotorsportBackupSummary()
         var bytesTransferred: Int64 = 0
+        var cancelled = false
 
-        for (targetIndex, target) in targets.enumerated() {
+        outer: for (targetIndex, target) in targets.enumerated() {
             let targetName = "\(target.location.title) · Copy \(targetIndex + 1)"
+            let targetUsesNetwork = !target.location.isLocalFilesystem
+            if let jobContext {
+                try await jobContext.waitIfPaused(targetUsesNetwork)
+            }
+            if Task.isCancelled || jobContext?.taskHandle.isCancelled == true {
+                cancelled = true
+                break outer
+            }
+
             var acquiredDrive: ExternalDrive?
             if case .external(let drive) = target.location {
                 _ = try ExternalDriveStore.shared.beginAccess(drive)
@@ -2223,6 +2729,24 @@ final class MotorsportLibrary: ObservableObject {
                                                                      basePath: target.path,
                                                                      location: target.location)
             for (index, sourceURL) in files.enumerated() {
+                if Task.isCancelled || jobContext?.taskHandle.isCancelled == true {
+                    cancelled = true
+                    break outer
+                }
+                if let jobContext {
+                    try await jobContext.waitIfPaused(targetUsesNetwork)
+                }
+
+                let completedOps = targetIndex * files.count + index
+                await jobContext?.updateProgress(
+                    0.15 + 0.85 * (Double(completedOps) / Double(totalOperations)),
+                    completedOps,
+                    totalOperations,
+                    "\(target.location.title): \(sourceURL.lastPathComponent) (\(index + 1)/\(files.count))",
+                    nil,
+                    nil
+                )
+
                 backupStatus = "\(targetName) · \(index + 1) of \(files.count): \(sourceURL.lastPathComponent)"
                 do {
                     guard let digest = digests[sourceURL] else {
@@ -2243,6 +2767,7 @@ final class MotorsportLibrary: ObservableObject {
                 }
             }
         }
+
         let errorSummary: String? = summary.failures.isEmpty
             ? nil
             : summary.failures.prefix(3).joined(separator: "; ")
@@ -2259,12 +2784,66 @@ final class MotorsportLibrary: ObservableObject {
                 bytesTransferred: bytesTransferred,
                 verifiedFiles: summary.verifiedCopies + summary.alreadyVerified,
                 sha256Verified: true,
-                cancelled: false,
+                cancelled: cancelled,
                 errorSummary: errorSummary
             )
         )
+        if cancelled {
+            throw CancellationError()
+        }
         statusMessage = "Verified \(summary.verifiedCopies) new copies; \(summary.alreadyVerified) were already verified."
         return summary
+    }
+
+    private final class LockedContinuationBox<T>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<T, Error>?
+        private var pendingResult: Result<T, Error>?
+        private var settled = false
+
+        var isSettled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return settled
+        }
+
+        func attach(_ continuation: CheckedContinuation<T, Error>) {
+            lock.lock()
+            if let result = pendingResult {
+                pendingResult = nil
+                settled = true
+                lock.unlock()
+                continuation.resume(with: result)
+            } else {
+                self.continuation = continuation
+                lock.unlock()
+            }
+        }
+
+        func resume(returning value: T) {
+            settle(.success(value))
+        }
+
+        func resume(throwing error: Error) {
+            settle(.failure(error))
+        }
+
+        private func settle(_ result: Result<T, Error>) {
+            lock.lock()
+            guard !settled else {
+                lock.unlock()
+                return
+            }
+            settled = true
+            if let continuation {
+                self.continuation = nil
+                lock.unlock()
+                continuation.resume(with: result)
+            } else {
+                pendingResult = result
+                lock.unlock()
+            }
+        }
     }
 
     private func ensureDestinationFolder(_ components: [String],
@@ -2407,10 +2986,11 @@ final class MotorsportLibrary: ObservableObject {
 
     private func localPhotoItems(in folder: URL) throws -> [RemoteItem] {
         guard fileManager.fileExists(atPath: folder.path) else { return [] }
+        let allowed = supportedMediaExtensions
         return try fileManager.contentsOfDirectory(at: folder,
                                                    includingPropertiesForKeys: nil,
                                                    options: [.skipsHiddenFiles])
-            .filter { !$0.hasDirectoryPath && supportedPhotoExtensions.contains($0.pathExtension.lowercased()) }
+            .filter { !$0.hasDirectoryPath && allowed.contains($0.pathExtension.lowercased()) }
             .map { url in
                 RemoteItem(name: url.lastPathComponent,
                            path: url.path,
@@ -2533,6 +3113,7 @@ final class MotorsportLibrary: ObservableObject {
         try fileManager.createDirectory(at: Self.libraryRoot, withIntermediateDirectories: true)
         let data = try JSONEncoder().encode(events)
         try data.write(to: Self.catalogURL, options: .atomic)
+        CatalogSyncEngine.shared.recordLocalChange(entityKind: .motorsportCatalog, entityKey: "catalog")
     }
 
     private func temporaryURL() -> URL {
@@ -2707,75 +3288,3 @@ final class MotorsportLibrary: ObservableObject {
     }
 }
 
-private enum FileDigest {
-    static func sha256(_ url: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while true {
-            let data = try handle.read(upToCount: 1_048_576) ?? Data()
-            if data.isEmpty { break }
-            hasher.update(data: data)
-        }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
-    }
-
-    static func copyResuming(from source: URL, to partial: URL) throws {
-        let sourceSize = try fileSize(source)
-        var offset: UInt64 = 0
-        if FileManager.default.fileExists(atPath: partial.path) {
-            let partialSize = try fileSize(partial)
-            if partialSize <= sourceSize, try prefixMatches(source, partial, length: partialSize) {
-                offset = partialSize
-            } else {
-                try FileManager.default.removeItem(at: partial)
-            }
-        }
-        if !FileManager.default.fileExists(atPath: partial.path) {
-            guard FileManager.default.createFile(atPath: partial.path, contents: nil) else {
-                throw RemoteError.connection("Could not create a temporary backup file.")
-            }
-        }
-
-        let input = try FileHandle(forReadingFrom: source)
-        let output = try FileHandle(forWritingTo: partial)
-        defer {
-            try? input.close()
-            try? output.close()
-        }
-        try input.seek(toOffset: offset)
-        try output.seekToEnd()
-        while true {
-            let data = try input.read(upToCount: 1_048_576) ?? Data()
-            if data.isEmpty { break }
-            try output.write(contentsOf: data)
-        }
-        try output.synchronize()
-    }
-
-    private static func fileSize(_ url: URL) throws -> UInt64 {
-        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-        guard let size = attributes[.size] as? NSNumber else {
-            throw RemoteError.protocolError("Could not read the file size for \(url.lastPathComponent).")
-        }
-        return size.uint64Value
-    }
-
-    private static func prefixMatches(_ source: URL, _ partial: URL, length: UInt64) throws -> Bool {
-        let input = try FileHandle(forReadingFrom: source)
-        let existing = try FileHandle(forReadingFrom: partial)
-        defer {
-            try? input.close()
-            try? existing.close()
-        }
-        var remaining = length
-        while remaining > 0 {
-            let count = Int(min(remaining, 1_048_576))
-            let sourceData = try input.read(upToCount: count) ?? Data()
-            let partialData = try existing.read(upToCount: count) ?? Data()
-            guard sourceData.count == count, partialData == sourceData else { return false }
-            remaining -= UInt64(count)
-        }
-        return true
-    }
-}

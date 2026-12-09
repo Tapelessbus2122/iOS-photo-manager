@@ -1,0 +1,1055 @@
+import CoreML
+import Foundation
+import ImageIO
+import UserNotifications
+
+@MainActor
+final class WorkflowStore: ObservableObject {
+    static let shared = WorkflowStore()
+
+    @Published private(set) var workflows: [WorkflowDefinition] = []
+
+    let storageURL: URL
+
+    init(storageURL: URL? = nil, seedTemplatesIfMissing: Bool = true) {
+        if let storageURL {
+            self.storageURL = storageURL
+        } else {
+            self.storageURL = FileManager.default
+                .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("PhotoForge", isDirectory: true)
+                .appendingPathComponent("workflows.json")
+        }
+
+        if FileManager.default.fileExists(atPath: self.storageURL.path) {
+            load()
+        } else if seedTemplatesIfMissing {
+            workflows = WorkflowTemplates.builtIn()
+            saveAll()
+        }
+    }
+
+    func workflow(id: UUID) -> WorkflowDefinition? {
+        workflows.first { $0.id == id }
+    }
+
+    func save(_ workflow: WorkflowDefinition) {
+        var updated = workflow
+        updated.updatedAt = Date()
+        if let index = workflows.firstIndex(where: { $0.id == updated.id }) {
+            workflows[index] = updated
+        } else {
+            workflows.insert(updated, at: 0)
+        }
+        saveAll()
+        CatalogSyncEngine.shared.recordLocalChange(entityKind: .workflow, entityKey: updated.id.uuidString)
+    }
+
+    func delete(id: UUID) {
+        workflows.removeAll { $0.id == id }
+        saveAll()
+        CatalogSyncEngine.shared.recordLocalChange(entityKind: .workflow, entityKey: id.uuidString, isDelete: true)
+    }
+
+    @discardableResult
+    func duplicate(id: UUID) -> WorkflowDefinition? {
+        guard let original = workflow(id: id) else { return nil }
+        var idMap: [UUID: UUID] = [:]
+        for node in original.nodes {
+            idMap[node.id] = UUID()
+        }
+        let clonedNodes = original.nodes.map { node in
+            WorkflowNode(
+                id: idMap[node.id] ?? UUID(),
+                label: node.label,
+                step: node.step,
+                positionX: node.positionX,
+                positionY: node.positionY,
+                isEnabled: node.isEnabled
+            )
+        }
+        let clonedEdges = original.edges.map { edge in
+            WorkflowEdge(
+                id: UUID(),
+                fromNodeID: idMap[edge.fromNodeID] ?? edge.fromNodeID,
+                toNodeID: idMap[edge.toNodeID] ?? edge.toNodeID,
+                variantFilterID: edge.variantFilterID
+            )
+        }
+        let copy = WorkflowDefinition(
+            id: UUID(),
+            name: "\(original.name) Copy",
+            notes: original.notes,
+            preferredEditor: original.preferredEditor,
+            trigger: original.trigger,
+            nodes: clonedNodes,
+            edges: clonedEdges,
+            createdAt: Date(),
+            updatedAt: Date()
+        )
+        workflows.insert(copy, at: 0)
+        saveAll()
+        CatalogSyncEngine.shared.recordLocalChange(entityKind: .workflow, entityKey: copy.id.uuidString)
+        return copy
+    }
+
+    func matchingOnIngest(
+        source: WorkflowTriggerMode,
+        eventID: UUID?,
+        sessionID: UUID?
+    ) -> [WorkflowDefinition] {
+        workflows.filter {
+            $0.trigger.matchesIngest(source: source, eventID: eventID, sessionID: sessionID)
+        }
+    }
+
+    @discardableResult
+    func mergeImported(_ imported: [WorkflowDefinition]) -> Int {
+        var addedOrUpdated = 0
+        for item in imported {
+            if let index = workflows.firstIndex(where: { $0.id == item.id }) {
+                if item.updatedAt > workflows[index].updatedAt {
+                    workflows[index] = item
+                    addedOrUpdated += 1
+                }
+            } else {
+                workflows.append(item)
+                addedOrUpdated += 1
+            }
+        }
+        if addedOrUpdated > 0 {
+            saveAll()
+        }
+        return addedOrUpdated
+    }
+
+    func replaceAll(_ updated: [WorkflowDefinition]) {
+        workflows = updated
+        saveAll()
+    }
+
+    private func load() {
+        guard let data = try? Data(contentsOf: storageURL) else { return }
+        let iso = JSONDecoder()
+        iso.dateDecodingStrategy = .iso8601
+        if let decoded = try? iso.decode([WorkflowDefinition].self, from: data) {
+            workflows = decoded
+            return
+        }
+        if let decoded = try? JSONDecoder().decode([WorkflowDefinition].self, from: data) {
+            workflows = decoded
+        }
+    }
+
+    private func saveAll() {
+        do {
+            try FileManager.default.createDirectory(
+                at: storageURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let data = try encoder.encode(workflows)
+            try data.write(to: storageURL, options: .atomic)
+        } catch {
+            AppDiagnostics.recordError("workflow.store_save_failed", error: error)
+        }
+    }
+}
+
+struct WorkflowRunCheckpoint: Codable, Equatable, Sendable {
+    var completedInputPaths: [String] = []
+    var processedCount: Int = 0
+    var exportedCount: Int = 0
+    var errors: [String] = []
+}
+
+struct WorkflowExportedArtifact: Sendable {
+    var variantID: UUID?
+    var variantLabel: String
+    var url: URL
+    var filename: String
+    var format: WorkflowExportFormat
+    var isTemporary: Bool
+}
+
+struct WorkflowBranchPacket: Sendable {
+    var sourceURL: URL
+    var workingURL: URL
+    var workingIsTemporary: Bool
+    var adjustments: PhotoAdjustments
+    var watermark: WorkflowWatermarkConfig?
+    var renamedStem: String?
+    var artifacts: [WorkflowExportedArtifact]
+    var renameTokens: WorkflowRenameTokens
+    var rating: Int
+    var rejected: Bool
+    var colorLabel: MotorsportColorLabel?
+    var iso: Double
+    var cameraName: String
+    var eventName: String
+    var sessionName: String
+}
+
+@MainActor
+final class WorkflowEngine: ObservableObject {
+    static let shared = WorkflowEngine()
+
+    typealias BackupStepRunner = @MainActor (
+        WorkflowBackupConfig,
+        UUID?,
+        UUID?,
+        JobExecutionContext?
+    ) async throws -> (summary: String, failures: Int)
+
+    private static let videoExtensions: Set<String> = ["MP4", "MOV", "M4V", "MTS", "M2TS"]
+
+    private init() {
+        registerJobResumer()
+    }
+
+    func registerJobResumer() {
+        JobManager.shared.registerPayloadResumer(for: .workflowRun) { [weak self] record, context in
+            guard let self else { return .cancelled }
+            guard case .workflowRun(let workflowID, let workflowName, let inputPaths, let eventID, let sessionID) = record.payload else {
+                return .failed("Missing workflow run parameters.")
+            }
+            return await self.resumeWorkflowRun(
+                workflowID: workflowID,
+                workflowName: workflowName,
+                inputPaths: inputPaths,
+                eventID: eventID,
+                sessionID: sessionID,
+                jobContext: context
+            )
+        }
+    }
+
+    @MainActor
+    private func resumeWorkflowRun(
+        workflowID: UUID,
+        workflowName: String,
+        inputPaths: [String],
+        eventID: UUID?,
+        sessionID: UUID?,
+        jobContext: JobExecutionContext
+    ) async -> BackgroundJobOutcome {
+        guard let workflow = WorkflowStore.shared.workflow(id: workflowID) else {
+            return .needsAttention("Workflow “\(workflowName)” was deleted before resumption.")
+        }
+        let urls = inputPaths.map { URL(fileURLWithPath: $0) }
+        return await runSynchronously(
+            workflow: workflow,
+            inputURLs: urls,
+            eventID: eventID,
+            sessionID: sessionID,
+            jobContext: jobContext
+        )
+    }
+
+    @discardableResult
+    func enqueue(
+        workflow: WorkflowDefinition,
+        inputURLs: [URL],
+        eventID: UUID? = nil,
+        sessionID: UUID? = nil
+    ) -> UUID {
+        let payload = BackgroundJobPayload.workflowRun(
+            workflowID: workflow.id,
+            workflowName: workflow.name,
+            inputPaths: inputURLs.map(\.path),
+            eventID: eventID,
+            sessionID: sessionID
+        )
+        return JobManager.shared.enqueue(
+            kind: .workflowRun,
+            title: "Workflow: \(workflow.name)",
+            subtitle: inputURLs.isEmpty ? "Session / Backup workflow" : "\(inputURLs.count) item\(inputURLs.count == 1 ? "" : "s")",
+            totalItems: max(1, inputURLs.count),
+            payload: payload,
+            requiresNetwork: Self.workflowRequiresNetwork(workflow)
+        ) { [weak self] context in
+            guard let self else { return .cancelled }
+            return await self.runSynchronously(
+                workflow: workflow,
+                inputURLs: inputURLs,
+                eventID: eventID,
+                sessionID: sessionID,
+                jobContext: context
+            )
+        }
+    }
+
+    func triggerOnIngest(
+        source: WorkflowTriggerMode,
+        fileURLs: [URL],
+        eventID: UUID?,
+        sessionID: UUID?
+    ) {
+        guard FeatureFlags.shared.workflowsEnabled, !fileURLs.isEmpty else { return }
+        let matching = WorkflowStore.shared.matchingOnIngest(
+            source: source,
+            eventID: eventID,
+            sessionID: sessionID
+        )
+        for workflow in matching {
+            _ = enqueue(
+                workflow: workflow,
+                inputURLs: fileURLs,
+                eventID: eventID,
+                sessionID: sessionID
+            )
+        }
+    }
+
+    func runSynchronously(
+        workflow: WorkflowDefinition,
+        inputURLs: [URL],
+        eventID: UUID? = nil,
+        sessionID: UUID? = nil,
+        jobContext: JobExecutionContext? = nil,
+        backupRunner: BackupStepRunner? = nil
+    ) async -> BackgroundJobOutcome {
+        guard let orderedNodes = WorkflowGraphValidator.topologicalOrder(nodes: workflow.nodes, edges: workflow.edges) else {
+            return .failed("Workflow “\(workflow.name)” contains a cycle and cannot run.")
+        }
+
+        let enabledNodes = orderedNodes.filter(\.isEnabled)
+        guard !enabledNodes.isEmpty else {
+            return .finished(subtitle: "No enabled steps in workflow.")
+        }
+
+        var checkpoint = WorkflowRunCheckpoint()
+        if let jobContext,
+           let savedData = await jobContext.loadCheckpointData(),
+           let decoded = try? JSONDecoder().decode(WorkflowRunCheckpoint.self, from: savedData) {
+            checkpoint = decoded
+        }
+
+        let completedSet = Set(checkpoint.completedInputPaths)
+        let effectiveInputs = inputURLs.filter { !completedSet.contains($0.path) }
+        var outgoing: [UUID: [WorkflowEdge]] = [:]
+        var inDegree: [UUID: Int] = Dictionary(uniqueKeysWithValues: orderedNodes.map { ($0.id, 0) })
+        let nodeIDs = Set(orderedNodes.map(\.id))
+        for edge in workflow.edges where nodeIDs.contains(edge.fromNodeID) && nodeIDs.contains(edge.toNodeID) {
+            outgoing[edge.fromNodeID, default: []].append(edge)
+            inDegree[edge.toNodeID, default: 0] += 1
+        }
+        let rootNodeIDs = Set(orderedNodes.filter { (inDegree[$0.id] ?? 0) == 0 }.map(\.id))
+
+        let hasPerItemNodes = enabledNodes.contains {
+            switch $0.step {
+            case .filter, .denoise, .adjustments, .watermark, .export, .rename, .save, .writeMetadata:
+                return true
+            case .backup, .notify:
+                return false
+            }
+        }
+
+        let backupExecutor: BackupStepRunner = backupRunner ?? { config, evID, sessID, ctx in
+            try await Self.defaultBackupRunner(
+                config: config,
+                eventID: evID,
+                sessionID: sessID,
+                jobContext: ctx
+            )
+        }
+
+        let totalInputs = max(1, inputURLs.count)
+
+        if hasPerItemNodes && !inputURLs.isEmpty {
+            for (offset, sourceURL) in effectiveInputs.enumerated() {
+                if Task.isCancelled || jobContext?.taskHandle.isCancelled == true {
+                    return jobContext?.taskHandle.isExpired == true ? .interrupted : .cancelled
+                }
+                if let jobContext {
+                    do {
+                        try await jobContext.waitIfPaused(nil)
+                    } catch {
+                        return jobContext.taskHandle.isExpired ? .interrupted : .cancelled
+                    }
+                }
+
+                let overallIndex = checkpoint.completedInputPaths.count + offset
+                await jobContext?.updateProgress(
+                    Double(overallIndex) / Double(totalInputs),
+                    overallIndex,
+                    inputURLs.count,
+                    "\(sourceURL.lastPathComponent) (\(overallIndex + 1)/\(inputURLs.count))",
+                    AppRuntimeState.shared.isBackgrounded,
+                    nil
+                )
+
+                var packetsByNode: [UUID: [WorkflowBranchPacket]] = [:]
+                let initialPacket = makeInitialPacket(
+                    for: sourceURL,
+                    sequence: overallIndex + 1,
+                    eventID: eventID,
+                    sessionID: sessionID
+                )
+                for rootID in rootNodeIDs {
+                    packetsByNode[rootID] = [initialPacket]
+                }
+
+                var tempURLsToCleanup: [URL] = []
+
+                for node in orderedNodes {
+                    let incomingPackets = packetsByNode[node.id] ?? []
+                    guard !incomingPackets.isEmpty else { continue }
+
+                    var outgoingPackets: [WorkflowBranchPacket] = []
+
+                    if !node.isEnabled {
+                        outgoingPackets = incomingPackets
+                    } else {
+                        for packet in incomingPackets {
+                            switch node.step {
+                            case .backup, .notify:
+                                outgoingPackets.append(packet)
+
+                            default:
+                                let (nextPacket, stepTemps, stepErrors, stepExports) = await executeItemStep(
+                                    node: node,
+                                    packet: packet,
+                                    sequenceNumber: overallIndex + 1,
+                                    jobContext: jobContext
+                                )
+                                tempURLsToCleanup.append(contentsOf: stepTemps)
+                                checkpoint.errors.append(contentsOf: stepErrors)
+                                checkpoint.exportedCount += stepExports
+                                if let nextPacket {
+                                    outgoingPackets.append(nextPacket)
+                                }
+                            }
+                        }
+                    }
+
+                    guard !outgoingPackets.isEmpty else { continue }
+                    for edge in outgoing[node.id] ?? [] {
+                        for packet in outgoingPackets {
+                            if let filterID = edge.variantFilterID {
+                                let matched = packet.artifacts.filter { $0.variantID == filterID }
+                                guard !matched.isEmpty else { continue }
+                                var filteredPacket = packet
+                                filteredPacket.artifacts = matched
+                                packetsByNode[edge.toNodeID, default: []].append(filteredPacket)
+                            } else {
+                                packetsByNode[edge.toNodeID, default: []].append(packet)
+                            }
+                        }
+                    }
+                }
+
+                for tempURL in tempURLsToCleanup {
+                    try? FileManager.default.removeItem(at: tempURL)
+                }
+
+                checkpoint.completedInputPaths.append(sourceURL.path)
+                checkpoint.processedCount += 1
+                let encodedCheckpoint = try? JSONEncoder().encode(checkpoint)
+                await jobContext?.updateProgress(
+                    Double(overallIndex + 1) / Double(totalInputs),
+                    overallIndex + 1,
+                    inputURLs.count,
+                    "Completed \(sourceURL.lastPathComponent)",
+                    AppRuntimeState.shared.isBackgrounded,
+                    encodedCheckpoint
+                )
+            }
+        }
+
+        // Run graph-level global steps (`.backup`, `.notify`) after item branches finish
+        var attentionMessage: String?
+        for node in enabledNodes {
+            if Task.isCancelled || jobContext?.taskHandle.isCancelled == true {
+                return jobContext?.taskHandle.isExpired == true ? .interrupted : .cancelled
+            }
+            switch node.step {
+            case .backup(let cfg):
+                if cfg.abortOnPriorVerificationError && !checkpoint.errors.isEmpty {
+                    let preview = checkpoint.errors.first ?? "Verification error"
+                    attentionMessage = "Backup step “\(node.label)” blocked because \(checkpoint.errors.count) upstream error(s) occurred (\(preview))."
+                    break
+                }
+                do {
+                    let (_, backupFailures) = try await backupExecutor(cfg, eventID, sessionID, jobContext)
+                    if backupFailures > 0 {
+                        checkpoint.errors.append("\(node.label): \(backupFailures) verification/copy failure(s)")
+                    }
+                } catch is CancellationError {
+                    return jobContext?.taskHandle.isExpired == true ? .interrupted : .cancelled
+                } catch {
+                    checkpoint.errors.append("\(node.label): \(error.localizedDescription)")
+                }
+
+            case .notify(let cfg):
+                postWorkflowNotification(
+                    cfg,
+                    workflowName: workflow.name,
+                    processedCount: max(checkpoint.processedCount, checkpoint.exportedCount),
+                    errorCount: checkpoint.errors.count
+                )
+
+            default:
+                break
+            }
+        }
+
+        if let attentionMessage {
+            return .needsAttention(attentionMessage)
+        }
+        if !checkpoint.errors.isEmpty {
+            return .needsAttention("\(checkpoint.errors.count) step issue(s): \(checkpoint.errors.first ?? "")")
+        }
+        let itemWord = checkpoint.processedCount == 1 ? "item" : "items"
+        return .finished(subtitle: "\(checkpoint.processedCount) \(itemWord) · \(checkpoint.exportedCount) saved")
+    }
+
+    // MARK: - Per-Item Step Execution
+
+    private func executeItemStep(
+        node: WorkflowNode,
+        packet: WorkflowBranchPacket,
+        sequenceNumber: Int,
+        jobContext: JobExecutionContext?
+    ) async -> (next: WorkflowBranchPacket?, temps: [URL], errors: [String], savedCount: Int) {
+        var next = packet
+        var temps: [URL] = []
+        var errors: [String] = []
+        var savedCount = 0
+
+        let ext = packet.workingURL.pathExtension.uppercased()
+        let isVideo = Self.videoExtensions.contains(ext)
+
+        switch node.step {
+        case .filter(let cfg):
+            guard passesFilter(cfg, packet: packet) else {
+                return (nil, [], [], 0)
+            }
+
+        case .denoise(let cfg):
+            if isVideo || !ImportedFileStore.denoisableExtensions.contains(ext) {
+                if cfg.skipNonRAW || isVideo {
+                    return (next, [], [], 0)
+                }
+                errors.append("\(packet.sourceURL.lastPathComponent): not a supported RAW file for denoise")
+                return (next, [], errors, 0)
+            }
+            do {
+                try await jobContext?.waitIfPaused(false)
+                let denoisedURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("PhotoForge-WFDenoise-\(UUID().uuidString)")
+                    .appendingPathExtension("dng")
+                temps.append(denoisedURL)
+
+                let settings = DenoiseSettings(strength: cfg.strength, isoOverride: cfg.isoOverride)
+                let preferANE = !AppRuntimeState.shared.isBackgrounded
+                let initialUnits: MLComputeUnits = preferANE ? .cpuAndNeuralEngine : .cpuOnly
+                let srcURL = packet.workingURL
+
+                try await Task.detached(priority: .userInitiated) {
+                    try DenoisePipeline.process(
+                        url: srcURL,
+                        model: cfg.model,
+                        destination: denoisedURL,
+                        computeUnits: initialUnits,
+                        settings: settings,
+                        xmpData: nil,
+                        progress: { _ in },
+                        isCancelled: { Task.isCancelled },
+                        computeUnitsProvider: {
+                            (!AppRuntimeState.shared.isBackgrounded) ? .cpuAndNeuralEngine : .cpuOnly
+                        },
+                        softwareRendererProvider: {
+                            AppRuntimeState.shared.isBackgrounded
+                        }
+                    )
+                }.value
+
+                next.workingURL = denoisedURL
+                next.workingIsTemporary = true
+            } catch is CancellationError {
+                return (nil, temps, errors, savedCount)
+            } catch {
+                errors.append("\(packet.sourceURL.lastPathComponent) denoise: \(error.localizedDescription)")
+            }
+
+        case .adjustments(let cfg):
+            guard !isVideo else { return (next, [], [], 0) }
+            var merged = cfg.adjustments
+            if cfg.includeExistingItemAdjustments {
+                let remoteItem = RemoteItem(
+                    name: packet.sourceURL.lastPathComponent,
+                    path: packet.sourceURL.path,
+                    isDirectory: false,
+                    size: 0,
+                    modified: nil
+                )
+                if let saved = PhotoAnnotationStore.annotation(for: remoteItem, in: .local).adjustments {
+                    merged = saved
+                    if let explicitLut = cfg.lutID {
+                        merged.lutID = explicitLut
+                        merged.lutIntensity = cfg.lutIntensity
+                    }
+                } else if let explicitLut = cfg.lutID {
+                    merged.lutID = explicitLut
+                    merged.lutIntensity = cfg.lutIntensity
+                }
+            } else if let explicitLut = cfg.lutID {
+                merged.lutID = explicitLut
+                merged.lutIntensity = cfg.lutIntensity
+            }
+            next.adjustments = merged
+
+        case .watermark(let cfg):
+            guard !isVideo else { return (next, [], [], 0) }
+            next.watermark = cfg
+
+        case .rename(let cfg):
+            var tokens = packet.renameTokens
+            tokens.sequence = max(1, cfg.sequenceStart + sequenceNumber - 1)
+            tokens.sequenceDigits = cfg.sequenceDigits
+            let stem = WorkflowGraphValidator.resolveRenameTemplate(cfg.pattern, tokens: tokens)
+            next.renamedStem = stem
+            next.artifacts = packet.artifacts.map { art in
+                var copy = art
+                let variantSuffix = packet.artifacts.count > 1
+                    ? "_\(Self.sanitizedSlug(art.variantLabel))"
+                    : ""
+                copy.filename = "\(stem)\(variantSuffix).\(art.format.fileExtension)"
+                return copy
+            }
+
+        case .export(let cfg):
+            guard !isVideo else { return (next, [], [], 0) }
+            var generated: [WorkflowExportedArtifact] = []
+            let lutCube = packet.adjustments.lutID.flatMap { CubeLUTRuntimeResolver.shared.preparedCube(for: $0) }
+            let useCPU = AppRuntimeState.shared.isBackgrounded
+
+            for variant in cfg.variants {
+                var tokens = packet.renameTokens
+                tokens.variantLabel = Self.sanitizedSlug(variant.label)
+                let baseStem = packet.renamedStem ?? tokens.originalStem
+                let suffix = cfg.variants.count > 1 ? "_\(Self.sanitizedSlug(variant.label))" : ""
+                let outName = "\(baseStem)\(suffix).\(variant.format.fileExtension)"
+                let outURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("PhotoForge-WFExport-\(UUID().uuidString)")
+                    .appendingPathExtension(variant.format.fileExtension)
+                temps.append(outURL)
+
+                do {
+                    try await jobContext?.waitIfPaused(false)
+                    if variant.format == .dng {
+                        if packet.workingURL.pathExtension.lowercased() == "dng" {
+                            let srcDigest = try FileDigest.sha256(packet.workingURL)
+                            try FileManager.default.copyItem(at: packet.workingURL, to: outURL)
+                            let copyDigest = try FileDigest.sha256(outURL)
+                            guard srcDigest == copyDigest else {
+                                throw RemoteError.protocolError("SHA-256 verification failed copying Linear DNG.")
+                            }
+                        } else {
+                            throw RemoteError.protocolError("DNG export variant requires a .dng file or a Denoise step before Export.")
+                        }
+                    } else if let photoFormat = variant.format.photoExportFormat {
+                        let options = PhotoExportOptions(
+                            format: photoFormat,
+                            quality: variant.jpegQuality,
+                            resize: .original,
+                            preserveMetadata: variant.preserveMetadata
+                        )
+                        let activeWM = variant.watermarkOverride ?? packet.watermark
+                        let srcURL = packet.workingURL
+                        let adj = packet.adjustments
+                        try await Task.detached(priority: .userInitiated) {
+                            try PhotoAdjustmentRenderer.exportAdjustedImage(
+                                from: srcURL,
+                                adjustments: adj,
+                                options: options,
+                                lutCube: lutCube,
+                                overrideMaxLongEdge: variant.maxLongEdge,
+                                useCPU: useCPU,
+                                stripLocation: variant.stripLocation,
+                                imageTransform: activeWM.map { wm in { ci in WatermarkRenderer.apply(wm, to: ci) } },
+                                to: outURL
+                            )
+                        }.value
+                    }
+
+                    generated.append(WorkflowExportedArtifact(
+                        variantID: variant.id,
+                        variantLabel: variant.label,
+                        url: outURL,
+                        filename: outName,
+                        format: variant.format,
+                        isTemporary: true
+                    ))
+                } catch is CancellationError {
+                    break
+                } catch {
+                    errors.append("\(packet.sourceURL.lastPathComponent) [\(variant.label)]: \(error.localizedDescription)")
+                }
+            }
+            next.artifacts = generated
+
+        case .save(let cfg):
+            let candidates: [WorkflowExportedArtifact]
+            if packet.artifacts.isEmpty {
+                candidates = [
+                    WorkflowExportedArtifact(
+                        variantID: nil,
+                        variantLabel: "Original",
+                        url: packet.workingURL,
+                        filename: Self.resolvedSaveFilename(for: packet),
+                        format: .dng,
+                        isTemporary: false
+                    )
+                ]
+            } else if cfg.selectedVariantIDs.isEmpty {
+                candidates = packet.artifacts
+            } else {
+                let wanted = Set(cfg.selectedVariantIDs)
+                candidates = packet.artifacts.filter { art in
+                    guard let vid = art.variantID else { return false }
+                    return wanted.contains(vid)
+                }
+            }
+
+            for artifact in candidates {
+                for dest in cfg.destinations {
+                    do {
+                        switch dest {
+                        case .localExports:
+                            let delivery = try await PhotoExportDelivery.deliverFile(
+                                at: artifact.url,
+                                preferredFilename: artifact.filename,
+                                to: .filesExports
+                            )
+                            if delivery.deliveredURL != nil { savedCount += 1 }
+
+                        case .folder(let locationRef, let folderPath):
+                            guard let location = locationRef.resolve(
+                                drives: ExternalDriveStore.shared.drives,
+                                servers: ServerStore.shared.profiles
+                            ) else {
+                                errors.append("\(artifact.filename): destination “\(dest.title)” is unavailable.")
+                                continue
+                            }
+                            try await jobContext?.waitIfPaused(!location.isLocalFilesystem)
+                            var acquiredDrive: ExternalDrive?
+                            if case .external(let drive) = location {
+                                _ = try ExternalDriveStore.shared.beginAccess(drive)
+                                acquiredDrive = drive
+                            }
+                            defer {
+                                if let acquiredDrive { ExternalDriveStore.shared.endAccess(acquiredDrive) }
+                            }
+                            _ = try await PhotoExportDelivery.deliverFile(
+                                at: artifact.url,
+                                preferredFilename: artifact.filename,
+                                to: .folder(location: location, path: folderPath)
+                            )
+                            savedCount += 1
+
+                        case .photosLibrary(let albumName):
+                            if Self.videoExtensions.contains(artifact.url.pathExtension.uppercased()) {
+                                errors.append("\(artifact.filename): saving videos via workflow Photos step is unsupported.")
+                            } else {
+                                try await PhotoExportDelivery.saveToPhotoLibrary(url: artifact.url, albumName: albumName)
+                                savedCount += 1
+                            }
+                        }
+                    } catch is CancellationError {
+                        break
+                    } catch {
+                        errors.append("\(artifact.filename) → \(dest.title): \(error.localizedDescription)")
+                    }
+                }
+            }
+
+        case .writeMetadata(let cfg):
+            do {
+                let item = RemoteItem(
+                    name: packet.sourceURL.lastPathComponent,
+                    path: packet.sourceURL.path,
+                    isDirectory: false,
+                    size: 0,
+                    modified: nil
+                )
+                var annotation = PhotoAnnotationStore.annotation(for: item, in: .local)
+                if let rating = cfg.setRating {
+                    annotation.rating = rating
+                }
+                if !cfg.driverOverride.isEmpty {
+                    annotation.driver = cfg.driverOverride
+                }
+                if !cfg.carNumberOverride.isEmpty {
+                    annotation.carNumber = cfg.carNumberOverride
+                }
+                try? PhotoAnnotationStore.save(annotation, for: item, in: .local)
+
+                if cfg.writeXMPSidecar, FileManager.default.isWritableFile(atPath: packet.sourceURL.deletingLastPathComponent().path) {
+                    let xmpURL = packet.sourceURL.deletingPathExtension().appendingPathExtension("xmp")
+                    let data = Self.buildXMPSidecarData(
+                        rating: cfg.setRating ?? packet.rating,
+                        colorLabel: cfg.setColorLabel ?? packet.colorLabel,
+                        keywords: cfg.appendKeywords + [packet.eventName, packet.sessionName, packet.renameTokens.driver, packet.renameTokens.carNumber].filter { !$0.isEmpty }
+                    )
+                    try data.write(to: xmpURL, options: .atomic)
+                }
+            } catch {
+                errors.append("\(packet.sourceURL.lastPathComponent) XMP: \(error.localizedDescription)")
+            }
+
+        case .backup, .notify:
+            break
+        }
+
+        return (next, temps, errors, savedCount)
+    }
+
+    private func passesFilter(_ cfg: WorkflowFilterConfig, packet: WorkflowBranchPacket) -> Bool {
+        if cfg.excludeRejected && packet.rejected { return false }
+        if packet.rating < cfg.minRating { return false }
+        if cfg.rawOnly {
+            let ext = packet.workingURL.pathExtension.uppercased()
+            guard ImportedFileStore.denoisableExtensions.contains(ext) else { return false }
+        }
+        if let requiredColor = cfg.requiredColorLabel, packet.colorLabel != requiredColor {
+            return false
+        }
+        if cfg.minISO > 0 && packet.iso < cfg.minISO {
+            return false
+        }
+        if !cfg.cameraContains.isEmpty && !packet.cameraName.localizedCaseInsensitiveContains(cfg.cameraContains) {
+            return false
+        }
+        if !cfg.eventContains.isEmpty && !packet.eventName.localizedCaseInsensitiveContains(cfg.eventContains) {
+            return false
+        }
+        if !cfg.sessionContains.isEmpty && !packet.sessionName.localizedCaseInsensitiveContains(cfg.sessionContains) {
+            return false
+        }
+        return true
+    }
+
+    private func makeInitialPacket(
+        for url: URL,
+        sequence: Int,
+        eventID: UUID?,
+        sessionID: UUID?
+    ) -> WorkflowBranchPacket {
+        let stem = url.deletingPathExtension().lastPathComponent
+        let item = RemoteItem(
+            name: url.lastPathComponent,
+            path: url.path,
+            isDirectory: false,
+            size: 0,
+            modified: nil
+        )
+        let annotation = PhotoAnnotationStore.annotation(for: item, in: .local)
+        let exif = Self.readEXIFInfo(url: url)
+
+        let motorsportPhoto = MotorsportLibrary.shared.photos.first { $0.url.standardizedFileURL.path == url.standardizedFileURL.path }
+        let event = eventID.flatMap { id in MotorsportLibrary.shared.events.first(where: { $0.id == id }) } ?? MotorsportLibrary.shared.selectedEvent
+        let session = sessionID.flatMap { id in event?.sessions.first(where: { $0.id == id }) } ?? MotorsportLibrary.shared.selectedSession
+
+        let rating = max(motorsportPhoto?.metadata.rating ?? 0, annotation.rating)
+        let rejected = motorsportPhoto?.metadata.rejected ?? annotation.rejected
+        let driver = motorsportPhoto?.metadata.driver.isEmpty == false ? motorsportPhoto!.metadata.driver : annotation.driver
+        let carNumber = motorsportPhoto?.metadata.carNumber.isEmpty == false ? motorsportPhoto!.metadata.carNumber : annotation.carNumber
+        let carClass = motorsportPhoto?.metadata.carClass ?? ""
+        let position = motorsportPhoto?.metadata.position ?? ""
+        let colorLabel = motorsportPhoto?.metadata.colorLabel
+        let eventName = event?.name ?? annotation.event
+        let sessionName = session?.name ?? annotation.session
+        let cameraName = exif.camera.isEmpty ? (motorsportPhoto?.camera.displayName ?? "") : exif.camera
+        let iso = exif.iso > 0 ? exif.iso : Double(motorsportPhoto?.captureSettings.iso ?? 0)
+
+        let tokens = WorkflowRenameTokens(
+            event: eventName,
+            session: sessionName,
+            driver: driver,
+            carNumber: carNumber,
+            carClass: carClass,
+            position: position,
+            camera: cameraName,
+            date: exif.date ?? motorsportPhoto?.captureDate ?? Date(),
+            sequence: sequence,
+            sequenceDigits: 4,
+            originalStem: stem,
+            variantLabel: ""
+        )
+
+        return WorkflowBranchPacket(
+            sourceURL: url,
+            workingURL: url,
+            workingIsTemporary: false,
+            adjustments: annotation.adjustments ?? PhotoAdjustments(),
+            watermark: nil,
+            renamedStem: nil,
+            artifacts: [],
+            renameTokens: tokens,
+            rating: rating,
+            rejected: rejected,
+            colorLabel: colorLabel,
+            iso: iso,
+            cameraName: cameraName,
+            eventName: eventName,
+            sessionName: sessionName
+        )
+    }
+
+    private static func resolvedSaveFilename(for packet: WorkflowBranchPacket) -> String {
+        let ext = packet.workingURL.pathExtension
+        if let renamed = packet.renamedStem, !renamed.isEmpty {
+            return ext.isEmpty ? renamed : "\(renamed).\(ext)"
+        }
+        return packet.workingURL.lastPathComponent
+    }
+
+    private static func sanitizedSlug(_ label: String) -> String {
+        let cleaned = label
+            .lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: "-")
+        return cleaned.isEmpty ? "export" : cleaned
+    }
+
+    private static func readEXIFInfo(url: URL) -> (iso: Double, camera: String, date: Date?) {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return (0, "", nil)
+        }
+        let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
+        let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
+        let iso = (exif[kCGImagePropertyExifISOSpeedRatings] as? [NSNumber])?.first?.doubleValue ?? 0
+        let camera = (tiff[kCGImagePropertyTIFFModel] as? String) ?? ""
+        return (iso, camera, nil)
+    }
+
+    private static func defaultBackupRunner(
+        config: WorkflowBackupConfig,
+        eventID: UUID?,
+        sessionID: UUID?,
+        jobContext: JobExecutionContext?
+    ) async throws -> (summary: String, failures: Int) {
+        switch config.target {
+        case .preset(let presetID, let presetName):
+            guard let preset = BackupPresetStore.shared.presets.first(where: { $0.id == presetID }) else {
+                throw RemoteError.protocolError("Backup preset “\(presetName)” was not found.")
+            }
+            let backupModel = BackupModel()
+            let result = try await backupModel.executePresetSynchronously(preset, jobContext: jobContext)
+            if result.cancelled {
+                throw CancellationError()
+            }
+            return ("Copied \(result.copied)", result.failures.count)
+
+        case .motorsportDual(let targetRefs):
+            let evID = eventID ?? MotorsportLibrary.shared.selectedEventID
+            let sessID = sessionID ?? MotorsportLibrary.shared.selectedSessionID
+            guard let evID, let sessID else {
+                throw RemoteError.protocolError("Select a Motorsport event and session before running dual backup.")
+            }
+            let resolvedTargets = targetRefs.compactMap {
+                $0.resolve(drives: ExternalDriveStore.shared.drives, servers: ServerStore.shared.profiles)
+            }
+            guard resolvedTargets.count == 2 else {
+                throw RemoteError.protocolError("Dual backup targets could not be resolved.")
+            }
+            let summary = try await MotorsportLibrary.shared.backupSessionSynchronously(
+                eventID: evID,
+                sessionID: sessID,
+                targets: resolvedTargets,
+                jobContext: jobContext
+            )
+            return ("Verified \(summary.verifiedCopies)", summary.failures.count)
+        }
+    }
+
+    private static func workflowRequiresNetwork(_ workflow: WorkflowDefinition) -> Bool {
+        workflow.nodes.filter(\.isEnabled).contains { node in
+            switch node.step {
+            case .save(let cfg):
+                return cfg.destinations.contains { dest in
+                    if case .folder(let ref, _) = dest, case .server = ref { return true }
+                    return false
+                }
+            case .backup(let cfg):
+                switch cfg.target {
+                case .preset:
+                    return true
+                case .motorsportDual(let refs):
+                    return refs.contains {
+                        if case .server = $0.location { return true }
+                        return false
+                    }
+                }
+            default:
+                return false
+            }
+        }
+    }
+
+    private static func buildXMPSidecarData(
+        rating: Int,
+        colorLabel: MotorsportColorLabel?,
+        keywords: [String]
+    ) -> Data {
+        let escapedKeywords = Set(keywords.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+            .sorted()
+            .map { "      <rdf:li>\(xmlEscape($0))</rdf:li>" }
+            .joined(separator: "\n")
+        let labelElement = colorLabel.map { "   <xmp:Label>\($0.title)</xmp:Label>\n" } ?? ""
+        let xmp = """
+        <?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+        <x:xmpmeta xmlns:x="adobe:ns:meta/">
+         <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+          <rdf:Description rdf:about=""
+            xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+            xmlns:dc="http://purl.org/dc/elements/1.1/">
+           <xmp:Rating>\(max(0, min(5, rating)))</xmp:Rating>
+        \(labelElement)   <dc:subject>
+            <rdf:Bag>
+        \(escapedKeywords)
+            </rdf:Bag>
+           </dc:subject>
+          </rdf:Description>
+         </rdf:RDF>
+        </x:xmpmeta>
+        <?xpacket end="w"?>
+        """
+        return Data(xmp.utf8)
+    }
+
+    private static func xmlEscape(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    private func postWorkflowNotification(
+        _ cfg: WorkflowNotifyConfig,
+        workflowName: String,
+        processedCount: Int,
+        errorCount: Int
+    ) {
+        guard JobManager.shared.guardRails.notificationsEnabled else { return }
+        JobNotificationManager.shared.requestAuthorizationIfNeeded()
+        let content = UNMutableNotificationContent()
+        content.title = cfg.title
+        content.body = cfg.messageTemplate
+            .replacingOccurrences(of: "{workflow}", with: workflowName)
+            .replacingOccurrences(of: "{count}", with: "\(processedCount)")
+            .replacingOccurrences(of: "{errors}", with: "\(errorCount)")
+        content.sound = .default
+        let request = UNNotificationRequest(
+            identifier: "photoforge-wf-\(UUID().uuidString)",
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(request)
+    }
+}

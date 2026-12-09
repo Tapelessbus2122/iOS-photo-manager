@@ -232,6 +232,7 @@ final class ExternalDriveIndex {
 
     private nonisolated static let photoExtensions: Set<String> = [
         "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2",
-        "tif", "tiff", "jpg", "jpeg", "heic", "heif", "hif", "png"
+        "tif", "tiff", "jpg", "jpeg", "heic", "heif", "hif", "png",
+        "mp4", "mov", "m4v", "mts", "m2ts"
     ]
 }

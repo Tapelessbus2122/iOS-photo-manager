@@ -1,0 +1,643 @@
+import CryptoKit
+import Foundation
+import Network
+
+final class SyncSuppressionGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var suppressed = false
+
+    var isSuppressed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return suppressed
+    }
+
+    func set(_ value: Bool) {
+        lock.lock()
+        suppressed = value
+        lock.unlock()
+    }
+}
+
+@MainActor
+final class CatalogSyncEngine: ObservableObject {
+    static let shared = CatalogSyncEngine()
+    nonisolated static let suppressionGate = SyncSuppressionGate()
+
+    @Published private(set) var pairedPeers: [PairedSyncPeer] = []
+    @Published var nasConfig: NASHubSyncConfig {
+        didSet { persistNASConfig() }
+    }
+    @Published private(set) var isSyncing = false
+    @Published private(set) var statusText = "Idle"
+    @Published private(set) var lastSyncAt: Date?
+    @Published private(set) var changelog: [SyncChangeRecord] = []
+    @Published private(set) var lastError: String?
+
+    private(set) var isApplyingRemoteChanges = false
+    private(set) var clock: HybridLogicalClock
+
+    let storageDirectory: URL
+    private let peersURL: URL
+    private let nasConfigURL: URL
+    private let changelogURL: URL
+    private let clockURL: URL
+
+    init(storageDirectory: URL? = nil) {
+        let dir = storageDirectory ?? FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("PhotoForge", isDirectory: true)
+            .appendingPathComponent("CatalogSync", isDirectory: true)
+        self.storageDirectory = dir
+        self.peersURL = dir.appendingPathComponent("paired-peers.json")
+        self.nasConfigURL = dir.appendingPathComponent("nas-hub-config.json")
+        self.changelogURL = dir.appendingPathComponent("changelog.json")
+        self.clockURL = dir.appendingPathComponent("hlc-clock.json")
+
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        if let clockData = try? Data(contentsOf: clockURL),
+           let loadedClock = try? JSONDecoder().decode(HybridLogicalClock.self, from: clockData) {
+            self.clock = loadedClock
+        } else {
+            self.clock = HybridLogicalClock(deviceID: DeviceIdentityStore.currentDeviceID)
+        }
+
+        if let nasData = try? Data(contentsOf: nasConfigURL),
+           let loadedNAS = try? JSONDecoder().decode(NASHubSyncConfig.self, from: nasData) {
+            self.nasConfig = loadedNAS
+        } else {
+            self.nasConfig = NASHubSyncConfig()
+        }
+
+        if let peersData = try? Data(contentsOf: peersURL),
+           let loadedPeers = try? JSONDecoder().decode([PairedSyncPeer].self, from: peersData) {
+            self.pairedPeers = loadedPeers
+        }
+
+        if let logData = try? Data(contentsOf: changelogURL) {
+            let iso = JSONDecoder()
+            iso.dateDecodingStrategy = .iso8601
+            self.changelog = (try? iso.decode([SyncChangeRecord].self, from: logData)) ?? []
+        }
+
+        registerJobResumer()
+    }
+
+    nonisolated static func currentHLCNow() -> HybridLogicalClock {
+        HybridLogicalClock(deviceID: DeviceIdentityStore.currentDeviceID)
+    }
+
+    func registerJobResumer() {
+        JobManager.shared.registerPayloadResumer(for: .catalogSync) { [weak self] record, context in
+            guard let self else { return .cancelled }
+            guard case .catalogSync(let modeDescription, let peerDeviceID) = record.payload else {
+                return .failed("Missing catalog sync parameters.")
+            }
+            return await self.resumeCatalogSync(
+                modeDescription: modeDescription,
+                peerDeviceID: peerDeviceID,
+                jobContext: context
+            )
+        }
+    }
+
+    @MainActor
+    private func resumeCatalogSync(
+        modeDescription: String,
+        peerDeviceID: String?,
+        jobContext: JobExecutionContext
+    ) async -> BackgroundJobOutcome {
+        if let peerID = peerDeviceID,
+           let peer = pairedPeers.first(where: { $0.id == peerID }) {
+            guard let discovered = PeerSyncTransport.shared.discoveredPeers.first(where: { $0.deviceID == peerID }) else {
+                return .needsAttention("Peer “\(peer.name)” is not currently visible on the local network.")
+            }
+            return await executePeerSync(peer: peer, endpoint: discovered.endpoint, jobContext: jobContext)
+        }
+        if modeDescription.contains("NAS") {
+            return await executeNASHubSync(jobContext: jobContext)
+        }
+        return .needsAttention("Start sync from the Catalog Sync screen.")
+    }
+
+    // MARK: - Pairing
+
+    func generatePairingPayload() -> SyncPairingPayload {
+        let keyBase64 = SyncCryptoSession.generatePairingKeyBase64()
+        let code = String(format: "%06d", Int.random(in: 0...999_999))
+        return SyncPairingPayload(
+            deviceID: DeviceIdentityStore.currentDeviceID,
+            deviceName: DeviceIdentityStore.currentDeviceName,
+            pairingKeyBase64: keyBase64,
+            code6: code
+        )
+    }
+
+    func acceptPairing(payload: SyncPairingPayload) {
+        guard payload.deviceID != DeviceIdentityStore.currentDeviceID else { return }
+        if let idx = pairedPeers.firstIndex(where: { $0.id == payload.deviceID }) {
+            pairedPeers[idx].name = payload.deviceName
+            pairedPeers[idx].pairingKeyBase64 = payload.pairingKeyBase64
+        } else {
+            pairedPeers.append(PairedSyncPeer(
+                id: payload.deviceID,
+                name: payload.deviceName,
+                pairingKeyBase64: payload.pairingKeyBase64
+            ))
+        }
+        persistPeers()
+    }
+
+    func updatePeerCredentialSync(peerID: String, enabled: Bool) {
+        guard let idx = pairedPeers.firstIndex(where: { $0.id == peerID }) else { return }
+        pairedPeers[idx].syncServerCredentialsOverP2P = enabled
+        persistPeers()
+    }
+
+    func removePeer(peerID: String) {
+        pairedPeers.removeAll { $0.id == peerID }
+        persistPeers()
+    }
+
+    func markPeerSynced(peerID: String) {
+        guard let idx = pairedPeers.firstIndex(where: { $0.id == peerID }) else { return }
+        pairedPeers[idx].lastSyncAt = Date()
+        lastSyncAt = Date()
+        persistPeers()
+    }
+
+    // MARK: - Changelog Recording
+
+    func recordLocalChange(
+        entityKind: SyncEntityKind,
+        entityKey: String,
+        isDelete: Bool = false,
+        relativeFilePath: String? = nil,
+        sha256: String? = nil
+    ) {
+        guard !isApplyingRemoteChanges, !Self.suppressionGate.isSuppressed else { return }
+        let ticked = clock.tick()
+        persistClock()
+
+        let record = SyncChangeRecord(
+            clock: ticked,
+            entityKind: entityKind,
+            entityKey: entityKey,
+            isDelete: isDelete,
+            payloadJSON: nil,
+            relativeFilePath: relativeFilePath,
+            sha256: sha256
+        )
+        changelog.append(record)
+        if changelog.count > 2000 {
+            changelog.removeFirst(changelog.count - 2000)
+        }
+        persistChangelog()
+    }
+
+    func recordPhotoTombstone(eventID: UUID, sessionID: UUID, filename: String, sha256: String? = nil) {
+        guard !PhotoFileFormat.isVideo(filename) else { return }
+        let relPath = "\(eventID.uuidString)/\(sessionID.uuidString)/\(filename)"
+        recordLocalChange(
+            entityKind: .photoTombstone,
+            entityKey: relPath,
+            isDelete: true,
+            relativeFilePath: relPath,
+            sha256: sha256
+        )
+    }
+
+    // MARK: - Enqueue Sync Jobs
+
+    @discardableResult
+    func syncWithPeer(_ peer: PairedSyncPeer, endpoint: NWEndpoint) -> UUID {
+        lastError = nil
+        return JobManager.shared.enqueue(
+            kind: .catalogSync,
+            title: "Catalog Sync · \(peer.name)",
+            subtitle: "Direct encrypted Wi-Fi P2P",
+            totalItems: 1,
+            payload: .catalogSync(modeDescription: "P2P with \(peer.name)", peerDeviceID: peer.id),
+            requiresNetwork: true
+        ) { [weak self] context in
+            guard let self else { return .cancelled }
+            return await self.executePeerSync(peer: peer, endpoint: endpoint, jobContext: context)
+        }
+    }
+
+    @discardableResult
+    func syncWithNASHub() -> UUID {
+        lastError = nil
+        return JobManager.shared.enqueue(
+            kind: .catalogSync,
+            title: "Catalog Sync · NAS Hub",
+            subtitle: nasConfig.remoteFolderPath,
+            totalItems: 1,
+            payload: .catalogSync(modeDescription: "NAS Hub", peerDeviceID: nil),
+            requiresNetwork: true
+        ) { [weak self] context in
+            guard let self else { return .cancelled }
+            return await self.executeNASHubSync(jobContext: context)
+        }
+    }
+
+    private func executePeerSync(
+        peer: PairedSyncPeer,
+        endpoint: NWEndpoint,
+        jobContext: JobExecutionContext
+    ) async -> BackgroundJobOutcome {
+        isSyncing = true
+        statusText = "Connecting securely to \(peer.name)…"
+        defer { isSyncing = false }
+
+        do {
+            try await jobContext.waitIfPaused(true)
+            let result = try await PeerSyncTransport.shared.performSync(
+                with: peer,
+                endpoint: endpoint,
+                jobContext: jobContext
+            )
+            markPeerSynced(peerID: peer.id)
+            let summary = "Applied \(result.appliedChanges) update(s), fetched \(result.transferredPhotos) photo(s)"
+            statusText = summary
+            return .finished(subtitle: summary)
+        } catch is CancellationError {
+            statusText = "Cancelled"
+            return jobContext.taskHandle.isExpired ? .interrupted : .cancelled
+        } catch {
+            lastError = error.localizedDescription
+            statusText = "Sync failed: \(error.localizedDescription)"
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    private func executeNASHubSync(jobContext: JobExecutionContext) async -> BackgroundJobOutcome {
+        guard let serverID = nasConfig.serverID,
+              let server = ServerStore.shared.profiles.first(where: { $0.id == serverID }) else {
+            return .needsAttention("Select a configured NAS / Server in Catalog Sync before syncing via NAS Hub.")
+        }
+
+        isSyncing = true
+        statusText = "Syncing via \(server.displayName)…"
+        defer { isSyncing = false }
+
+        do {
+            try await jobContext.waitIfPaused(true)
+            let result = try await NASHubSyncTransport.sync(
+                config: nasConfig,
+                server: server,
+                jobContext: jobContext
+            )
+            nasConfig.lastSyncedAt = Date()
+            let summary = "Applied \(result.appliedChanges) update(s), fetched \(result.transferredPhotos) photo(s)"
+            nasConfig.lastStatus = summary
+            lastSyncAt = nasConfig.lastSyncedAt
+            statusText = summary
+            return .finished(subtitle: summary)
+        } catch is CancellationError {
+            statusText = "Cancelled"
+            return jobContext.taskHandle.isExpired ? .interrupted : .cancelled
+        } catch {
+            lastError = error.localizedDescription
+            nasConfig.lastStatus = "Failed: \(error.localizedDescription)"
+            statusText = "Sync failed: \(error.localizedDescription)"
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    // MARK: - Snapshot & Merge Adapters
+
+    func buildPeerPayload(includeSecrets: Bool) async throws -> PeerSyncCatalogPayload {
+        let motorsport = MotorsportLibrary.shared
+        let profile = try? motorsport.makeProfileSnapshot()
+        let annotations = portableAnnotationsDictionary(from: PhotoAnnotationStore.annotationsSnapshot())
+        let photoHashes = await computeAvailablePhotoHashes()
+
+        let secrets: SyncKeychainSecretBundle?
+        if includeSecrets {
+            let entries = ServerStore.shared.profiles.map { server in
+                SyncKeychainSecretBundle.Entry(
+                    serverID: server.id,
+                    password: ServerStore.shared.password(for: server),
+                    sshPrivateKey: ServerStore.shared.sshPrivateKey(for: server)
+                )
+            }
+            secrets = SyncKeychainSecretBundle(entries: entries)
+        } else {
+            secrets = nil
+        }
+
+        return PeerSyncCatalogPayload(
+            deviceID: DeviceIdentityStore.currentDeviceID,
+            deviceName: DeviceIdentityStore.currentDeviceName,
+            changes: changelog,
+            annotations: annotations,
+            motorsportProfile: profile,
+            motorsportPresets: motorsport.metadataPresets,
+            workflows: WorkflowStore.shared.workflows,
+            cubeSnapshot: CubeLUTLibrary.shared.makeSnapshot(includeEmbeddedFiles: true),
+            backupPresets: BackupPresetStore.shared.presets,
+            gearSnapshot: GearPlannerStore.shared.currentSnapshot(),
+            serverProfiles: ServerStore.shared.profiles,
+            keychainSecrets: secrets,
+            availablePhotoHashes: photoHashes
+        )
+    }
+
+    func buildNASDocument() async throws -> NASHubCatalogDocument {
+        let peerEquivalent = try await buildPeerPayload(includeSecrets: false)
+        return NASHubCatalogDocument(
+            deviceID: peerEquivalent.deviceID,
+            deviceName: peerEquivalent.deviceName,
+            updatedAt: Date(),
+            changes: peerEquivalent.changes,
+            annotations: peerEquivalent.annotations,
+            motorsportProfile: peerEquivalent.motorsportProfile,
+            motorsportPresets: peerEquivalent.motorsportPresets,
+            workflows: peerEquivalent.workflows,
+            cubeSnapshot: peerEquivalent.cubeSnapshot,
+            backupPresets: peerEquivalent.backupPresets,
+            gearSnapshot: peerEquivalent.gearSnapshot,
+            serverProfiles: peerEquivalent.serverProfiles,
+            availablePhotoHashes: peerEquivalent.availablePhotoHashes.filter { !PhotoFileFormat.isVideo($0.key) }
+        )
+    }
+
+    func applyIncomingPeerPayload(
+        _ payload: PeerSyncCatalogPayload,
+        trustSecretsFromPeer: Bool
+    ) async throws -> (appliedCount: Int, missingPhotoPaths: [String]) {
+        isApplyingRemoteChanges = true
+        Self.suppressionGate.set(true)
+        defer {
+            Self.suppressionGate.set(false)
+            isApplyingRemoteChanges = false
+        }
+
+        var applied = 0
+        for rec in payload.changes {
+            _ = clock.receive(remote: rec.clock)
+        }
+        persistClock()
+
+        // 1. Motorsport events, pins, GPX, clock offsets, presets (skip if remote profile has 0 events)
+        if let profile = payload.motorsportProfile, !profile.events.isEmpty {
+            let previousEvents = MotorsportLibrary.shared.events
+            if let summary = try? MotorsportLibrary.shared.importProfile(profile) {
+                applied += summary.addedEvents + summary.mergedEvents
+            }
+            // Also merge per-field Motorsport metadata HLC LWW across matching sessions/filenames
+            mergeIncomingSessionMetadata(incomingEvents: profile.events, existingEvents: previousEvents)
+        }
+        if !payload.motorsportPresets.isEmpty {
+            applied += (try? MotorsportLibrary.shared.mergeImportedMetadataPresets(payload.motorsportPresets)) ?? 0
+        }
+
+        // 2. PhotoAnnotationStore per-field HLC LWW
+        let expandedAnnotations = expandPortableAnnotations(payload.annotations)
+        if !expandedAnnotations.isEmpty {
+            applied += (try? PhotoAnnotationStore.mergeSyncedAnnotations(expandedAnnotations)) ?? 0
+        }
+
+        // 3. Workflows
+        if !payload.workflows.isEmpty {
+            applied += WorkflowStore.shared.mergeImported(payload.workflows)
+        }
+
+        // 4. .cube LUT library & embedded files
+        if let cube = payload.cubeSnapshot {
+            if let res = try? CubeLUTLibrary.shared.importSnapshot(cube) {
+                applied += res.addedPresets + res.updatedFavorites + res.restoredFiles
+            }
+        }
+
+        // 5. Backup Presets
+        if !payload.backupPresets.isEmpty {
+            applied += BackupPresetStore.shared.mergeImported(payload.backupPresets)
+        }
+
+        // 6. Gear Locker, Packing Lists & Battery Charge States
+        if let gear = payload.gearSnapshot {
+            let gearSummary = GearPlannerStore.shared.importSnapshot(gear)
+            applied += gearSummary.addedInventory + gearSummary.addedLists
+        }
+
+        // 7. Server profiles (always non-secret first)
+        if !payload.serverProfiles.isEmpty {
+            applied += ServerStore.shared.mergeImportedProfiles(payload.serverProfiles)
+        }
+
+        // 8. Keychain secrets STRICTLY OVER ENCRYPTED P2P WHEN ALLOWED BY USER
+        if trustSecretsFromPeer, let secrets = payload.keychainSecrets {
+            for entry in secrets.entries {
+                if let profile = ServerStore.shared.profiles.first(where: { $0.id == entry.serverID }) {
+                    ServerStore.shared.upsert(
+                        profile,
+                        password: entry.password,
+                        sshPrivateKey: entry.sshPrivateKey.isEmpty ? nil : entry.sshPrivateKey
+                    )
+                    applied += 1
+                }
+            }
+        }
+
+        // 9. Process Photo Tombstones -> move local photos to 30-day Recently Deleted
+        var deletedRelativePaths = Set<String>()
+        for rec in payload.changes where rec.entityKind == .photoTombstone && rec.isDelete {
+            guard let relPath = rec.relativeFilePath, !PhotoFileFormat.isVideo(relPath) else { continue }
+            deletedRelativePaths.insert(relPath)
+            let targetURL = MotorsportLibrary.libraryRoot.appendingPathComponent(relPath)
+            if FileManager.default.fileExists(atPath: targetURL.path) {
+                let parts = relPath.split(separator: "/").map(String.init)
+                let evID = parts.count >= 2 ? UUID(uuidString: parts[0]) : nil
+                let sessID = parts.count >= 3 ? UUID(uuidString: parts[1]) : nil
+                if (try? RecentlyDeletedStore.shared.moveToRecentlyDeleted(
+                    fileURL: targetURL,
+                    originalRelativePath: "MotorsportLibrary/\(relPath)",
+                    eventID: evID,
+                    sessionID: sessID,
+                    sourceDeviceID: payload.deviceID
+                )) != nil {
+                    applied += 1
+                }
+            }
+        }
+        try? MotorsportLibrary.shared.refreshPhotos()
+
+        // 10. Determine missing photo originals (never request deleted photos, never request videos)
+        let localHashes = await computeAvailablePhotoHashes()
+        var missingPaths: [String] = []
+        for (relPath, remoteSHA) in payload.availablePhotoHashes {
+            guard !PhotoFileFormat.isVideo(relPath) else { continue }
+            guard !deletedRelativePaths.contains(relPath) else { continue }
+            if localHashes[relPath] == nil && !localHashes.values.contains(remoteSHA) {
+                missingPaths.append(relPath)
+            }
+        }
+
+        return (applied, missingPaths.sorted())
+    }
+
+    private func mergeIncomingSessionMetadata(incomingEvents: [MotorsportEvent], existingEvents: [MotorsportEvent]) {
+        for incomingEvent in incomingEvents {
+            for incomingSession in incomingEvent.sessions {
+                for (filename, incomingMeta) in incomingSession.annotations {
+                    guard !PhotoFileFormat.isVideo(filename) else { continue }
+                    let localMeta = existingEvents
+                        .first(where: { $0.id == incomingEvent.id })?
+                        .sessions.first(where: { $0.id == incomingSession.id })?
+                        .annotations[filename]
+                    let merged: MotorsportPhotoMetadata
+                    if let localMeta {
+                        merged = SyncConflictMerger.merge(local: localMeta, remote: incomingMeta)
+                    } else {
+                        merged = incomingMeta
+                    }
+                    MotorsportLibrary.shared.applySyncedSessionMetadata(
+                        eventID: incomingEvent.id,
+                        sessionID: incomingSession.id,
+                        filename: filename,
+                        metadata: merged
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: - Object Transfer Helpers (Photos Only)
+
+    func loadLocalPhotoObject(relativePath: String) throws -> (Data, String) {
+        guard !PhotoFileFormat.isVideo(relativePath) else {
+            throw RemoteError.protocolError("Video files are excluded from catalog sync.")
+        }
+        let url = try safeLibraryURL(forRelativePath: relativePath)
+        let data = try Data(contentsOf: url)
+        let sha = FileDigest.sha256(data)
+        return (data, sha)
+    }
+
+    @discardableResult
+    func saveIncomingPhotoObject(relativePath: String, expectedSHA256: String, data: Data) throws -> Bool {
+        guard !PhotoFileFormat.isVideo(relativePath) else { return false }
+        let actualSHA = FileDigest.sha256(data)
+        guard actualSHA.lowercased() == expectedSHA256.lowercased() else {
+            throw RemoteError.protocolError("SHA-256 verification failed receiving \(relativePath).")
+        }
+        let destURL = try safeLibraryURL(forRelativePath: relativePath)
+        if FileManager.default.fileExists(atPath: destURL.path) {
+            return false
+        }
+        try FileManager.default.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let partial = destURL.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).partial")
+        try data.write(to: partial, options: .atomic)
+        try FileManager.default.moveItem(at: partial, to: destURL)
+        try? MotorsportLibrary.shared.refreshPhotos()
+        return true
+    }
+
+    private func safeLibraryURL(forRelativePath relPath: String) throws -> URL {
+        let rootStd = MotorsportLibrary.libraryRoot.standardizedFileURL
+        let cleaned = relPath.split(separator: "/").filter { !$0.isEmpty && $0 != "." && $0 != ".." }
+        let resolved = cleaned.reduce(rootStd) { $0.appendingPathComponent(String($1)) }.standardizedFileURL
+        guard resolved.path.hasPrefix(rootStd.path + "/") else {
+            throw RemoteError.protocolError("Invalid sync object path.")
+        }
+        return resolved
+    }
+
+    private func computeAvailablePhotoHashes() async -> [String: String] {
+        let root = MotorsportLibrary.libraryRoot
+        guard FileManager.default.fileExists(atPath: root.path) else { return [:] }
+        let events = MotorsportLibrary.shared.events
+
+        return await Task.detached(priority: .utility) {
+            var hashes: [String: String] = [:]
+            let fm = FileManager.default
+            for event in events {
+                for session in event.sessions {
+                    let folder = root
+                        .appendingPathComponent(event.id.uuidString, isDirectory: true)
+                        .appendingPathComponent(session.id.uuidString, isDirectory: true)
+                    guard let files = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+                        continue
+                    }
+                    for url in files where !url.hasDirectoryPath {
+                        guard PhotoFileFormat.isPhoto(url.lastPathComponent), !PhotoFileFormat.isVideo(url.lastPathComponent) else {
+                            continue
+                        }
+                        if let sha = try? FileDigest.sha256(url) {
+                            let rel = "\(event.id.uuidString)/\(session.id.uuidString)/\(url.lastPathComponent)"
+                            hashes[rel] = sha
+                        }
+                    }
+                }
+            }
+            return hashes
+        }.value
+    }
+
+    // MARK: - Cross-Device Key Normalization
+
+    private func portableAnnotationsDictionary(from raw: [String: PhotoAnnotation]) -> [String: PhotoAnnotation] {
+        var result: [String: PhotoAnnotation] = [:]
+        let docsRoot = LocalStore.root.standardizedFileURL.path
+        for (key, value) in raw {
+            if key.hasPrefix("local|") {
+                let rawPath = String(key.dropFirst("local|".count))
+                if rawPath.hasPrefix(docsRoot + "/") {
+                    let rel = String(rawPath.dropFirst(docsRoot.count + 1))
+                    result["local-docs|\(rel)"] = value
+                } else if let docsRange = rawPath.range(of: "/Documents/") {
+                    let rel = String(rawPath[docsRange.upperBound...])
+                    result["local-docs|\(rel)"] = value
+                }
+            } else {
+                result[key] = value
+            }
+        }
+        return result
+    }
+
+    private func expandPortableAnnotations(_ portable: [String: PhotoAnnotation]) -> [String: PhotoAnnotation] {
+        var result: [String: PhotoAnnotation] = [:]
+        for (key, value) in portable {
+            if key.hasPrefix("local-docs|") {
+                let rel = String(key.dropFirst("local-docs|".count))
+                let localPath = LocalStore.root.appendingPathComponent(rel).path
+                result["local|\(localPath)"] = value
+            } else {
+                result[key] = value
+            }
+        }
+        return result
+    }
+
+    // MARK: - Persistence
+
+    private func persistPeers() {
+        if let data = try? JSONEncoder().encode(pairedPeers) {
+            try? data.write(to: peersURL, options: .atomic)
+        }
+    }
+
+    private func persistNASConfig() {
+        if let data = try? JSONEncoder().encode(nasConfig) {
+            try? data.write(to: nasConfigURL, options: .atomic)
+        }
+    }
+
+    private func persistClock() {
+        if let data = try? JSONEncoder().encode(clock) {
+            try? data.write(to: clockURL, options: .atomic)
+        }
+    }
+
+    private func persistChangelog() {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        if let data = try? encoder.encode(changelog) {
+            try? data.write(to: changelogURL, options: .atomic)
+        }
+    }
+}

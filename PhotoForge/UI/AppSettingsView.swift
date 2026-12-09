@@ -12,6 +12,9 @@ struct AppSettingsView: View {
     @ObservedObject private var presetStore = BackupPresetStore.shared
     @ObservedObject private var transferHistory = TransferHistoryStore.shared
     @ObservedObject private var lutLibrary = CubeLUTLibrary.shared
+    @ObservedObject private var jobManager = JobManager.shared
+    @ObservedObject private var featureFlags = FeatureFlags.shared
+    @State private var showFeatureFlags = false
 
     @State private var selectedBackground: PhotosPickerItem?
     @State private var showingClearConfirmation = false
@@ -154,6 +157,101 @@ struct AppSettingsView: View {
                     .foregroundStyle(Theme.textSecondary)
             } header: {
                 Text("App Backup Snapshot")
+            }
+
+            if featureFlags.workflowsEnabled || featureFlags.catalogSyncEnabled {
+                Section {
+                    if featureFlags.workflowsEnabled {
+                        NavigationLink {
+                            WorkflowLibraryView()
+                        } label: {
+                            Label("Workflows & Automations", systemImage: "flowchart")
+                        }
+                    }
+                    if featureFlags.catalogSyncEnabled {
+                        NavigationLink {
+                            CatalogSyncView()
+                        } label: {
+                            Label("iPhone & iPad Catalog Sync", systemImage: "arrow.triangle.2.circlepath.circle")
+                        }
+                        NavigationLink {
+                            RecentlyDeletedView()
+                        } label: {
+                            Label("Recently Deleted (30 Days)", systemImage: "trash")
+                        }
+                    }
+                } header: {
+                    Text("Automation & Sync")
+                } footer: {
+                    Text("Build linear or branching pipelines combining Denoise, LUTs, watermarks, multi-variant export, Files/Photos delivery, and verified backups, or sync catalogs and non-video photos between your iPhone and iPad.")
+                }
+            }
+
+            Section {
+                Button {
+                    AppNavigationState.shared.showJobsCenter = true
+                } label: {
+                    HStack {
+                        Label("Open Jobs Center", systemImage: "tray.full")
+                        Spacer()
+                        if jobManager.activeBadgeCount > 0 {
+                            Pill(text: "\(jobManager.activeBadgeCount)", tone: Theme.accent)
+                        }
+                    }
+                }
+
+                Picker("Concurrency Mode", selection: $jobManager.concurrencyMode) {
+                    ForEach(JobConcurrencyMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+
+                Text(jobManager.concurrencyMode.summary)
+                    .font(.system(size: 12, design: .rounded))
+                    .foregroundStyle(Theme.textSecondary)
+
+                Toggle("Pause CPU Jobs on Serious Heat", isOn: $jobManager.guardRails.pauseCPUOnSeriousThermal)
+                Toggle("Pause CPU Jobs on Low Battery", isOn: $jobManager.guardRails.pauseCPUOnLowBattery)
+
+                if jobManager.guardRails.pauseCPUOnLowBattery {
+                    Stepper(
+                        "Battery Threshold: \(jobManager.guardRails.lowBatteryThresholdPercent)%",
+                        value: $jobManager.guardRails.lowBatteryThresholdPercent,
+                        in: 5...50,
+                        step: 5
+                    )
+                }
+
+                Toggle("Pause CPU Jobs in Low Power Mode", isOn: $jobManager.guardRails.pauseCPUOnLowPowerMode)
+                Toggle("Allow Network Transfers on Cellular", isOn: $jobManager.guardRails.allowNetworkTransfersOnCellular)
+                Toggle("Completion Notifications", isOn: $jobManager.guardRails.notificationsEnabled)
+                Toggle("Foreground Sound & Haptics", isOn: $jobManager.guardRails.hapticAndSoundInForeground)
+                Toggle("Live Activity Progress", isOn: $jobManager.guardRails.liveActivityEnabled)
+
+                Text(JobLiveActivityController.hasWidgetExtension
+                     ? "Live Activities and Widgets extension detected. Background denoise automatically uses CPU fallback while locked or backgrounded."
+                     : "Optional widget extension not embedded — progress continues via iOS Jobs notifications and the in-app Jobs Center. Background denoise automatically uses CPU fallback while locked.")
+                    .font(.system(size: 11, design: .rounded))
+                    .foregroundStyle(Theme.textSecondary)
+            } header: {
+                Text("Background Jobs & Guard Rails")
+            }
+
+            Section {
+                DisclosureGroup("Feature Flags (v1.15.0)", isExpanded: $showFeatureFlags) {
+                    Toggle("Background Job Continuation", isOn: $featureFlags.backgroundJobsEnabled)
+                    Toggle("User Workflows", isOn: $featureFlags.workflowsEnabled)
+                    Toggle("Branching Graph Workflow Editor", isOn: $featureFlags.graphWorkflowEditorEnabled)
+                    Toggle("Camera Wi-Fi / FTP Live Ingest", isOn: $featureFlags.ftpLiveIngestEnabled)
+                    Toggle("iPhone <-> iPad Catalog Sync", isOn: $featureFlags.catalogSyncEnabled)
+                    Toggle("Video Clip Browsing & Frame Grab", isOn: $featureFlags.videoSupportEnabled)
+                    Button("Reset All Feature Flags to Defaults") {
+                        featureFlags.resetAllToDefaults()
+                    }
+                    .foregroundStyle(Theme.accent)
+                }
+            } header: {
+                Text("Feature Flags")
             }
         }
         .listStyle(.insetGrouped)
@@ -358,8 +456,29 @@ struct AppSettingsView: View {
 }
 
 struct AppSettingsToolbar: ToolbarContent {
+    @ObservedObject private var jobManager = JobManager.shared
+    @ObservedObject private var navigation = AppNavigationState.shared
+
     var body: some ToolbarContent {
-        ToolbarItem(placement: .topBarTrailing) {
+        ToolbarItemGroup(placement: .topBarTrailing) {
+            Button {
+                navigation.showJobsCenter = true
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: jobManager.activeBadgeCount > 0 ? "gearshape.2.fill" : "gearshape.2")
+                    if jobManager.activeBadgeCount > 0 {
+                        Text("\(min(jobManager.activeBadgeCount, 99))")
+                            .font(.system(size: 9, weight: .bold, design: .rounded))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Theme.accent))
+                            .offset(x: 6, y: -5)
+                    }
+                }
+            }
+            .accessibilityLabel("Jobs Center")
+
             NavigationLink {
                 AppSettingsView()
             } label: {

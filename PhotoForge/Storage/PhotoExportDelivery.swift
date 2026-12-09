@@ -135,15 +135,20 @@ enum PhotoExportDelivery {
         }
     }
 
-    static func saveToPhotoLibrary(url: URL) async throws {
-        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+    static func saveToPhotoLibrary(url: URL, albumName: String? = nil) async throws {
+        let trimmedAlbum = albumName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wantsAlbum = (trimmedAlbum?.isEmpty == false)
+        let status = await PHPhotoLibrary.requestAuthorization(for: wantsAlbum ? .readWrite : .addOnly)
         guard status == .authorized || status == .limited else {
-            throw RemoteError.protocolError("Photo Library add permission is required to save processed images to Photos.")
+            throw RemoteError.protocolError("Photo Library permission is required to save processed images to Photos.")
         }
+
+        var placeholderID: String?
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             PHPhotoLibrary.shared().performChanges({
                 let request = PHAssetCreationRequest.forAsset()
                 request.addResource(with: .photo, fileURL: url, options: nil)
+                placeholderID = request.placeholderForCreatedAsset?.localIdentifier
             }) { success, error in
                 if let error {
                     continuation.resume(throwing: error)
@@ -151,6 +156,31 @@ enum PhotoExportDelivery {
                     continuation.resume(throwing: RemoteError.protocolError("Could not save processed photo to library."))
                 } else {
                     continuation.resume()
+                }
+            }
+        }
+
+        if let albumTitle = trimmedAlbum, !albumTitle.isEmpty, let assetID = placeholderID {
+            let fetchOptions = PHFetchOptions()
+            fetchOptions.predicate = NSPredicate(format: "title = %@", albumTitle)
+            let existingAlbum = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: fetchOptions).firstObject
+            let assets = PHAsset.fetchAssets(withLocalIdentifiers: [assetID], options: nil)
+            if assets.count > 0 {
+                try? await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    PHPhotoLibrary.shared().performChanges({
+                        if let existingAlbum {
+                            PHAssetCollectionChangeRequest(for: existingAlbum)?.addAssets(assets)
+                        } else {
+                            let createAlbum = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: albumTitle)
+                            createAlbum.addAssets(assets)
+                        }
+                    }) { _, error in
+                        if let error {
+                            continuation.resume(throwing: error)
+                        } else {
+                            continuation.resume()
+                        }
+                    }
                 }
             }
         }

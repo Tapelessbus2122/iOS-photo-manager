@@ -9,6 +9,9 @@ final class AppNavigationState: ObservableObject {
     @Published var selectedGearListID: UUID?
     @Published var incomingFileURL: URL?
     @Published var incomingBannerMessage: String?
+    @Published var showJobsCenter = false
+    @Published var showWorkflows = false
+    @Published var showCatalogSync = false
 
     private static let supportedImageExtensions: Set<String> = [
         "DNG", "CR2", "CR3", "NEF", "ARW", "RAF", "ORF", "RW2",
@@ -16,6 +19,21 @@ final class AppNavigationState: ObservableObject {
     ]
 
     func handleIncomingURL(_ url: URL) {
+        if url.scheme?.lowercased() == "photoforge" {
+            let route = (url.host ?? url.pathComponents.dropFirst().first ?? "").lowercased()
+            switch route {
+            case "jobs":
+                showJobsCenter = true
+            case "workflows":
+                showWorkflows = true
+            case "sync":
+                showCatalogSync = true
+            default:
+                showJobsCenter = true
+            }
+            return
+        }
+
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
 
@@ -112,7 +130,7 @@ struct ImportToMotorsportIntent: AppIntent {
     static var description = IntentDescription("Imports photos into the active Motorsport event and session in PhotoForge.")
     static var openAppWhenRun: Bool = true
 
-    @Parameter(title: "Photos", supportedTypeIdentifiers: ["public.image", "public.camera-raw-image"])
+    @Parameter(title: "Photos & Videos", supportedTypeIdentifiers: ["public.image", "public.camera-raw-image", "public.movie", "public.mpeg-4", "com.apple.quicktime-movie"])
     var photos: [IntentFile]
 
     @Parameter(title: "Skip Duplicates", default: true)
@@ -209,5 +227,87 @@ struct PhotoForgeShortcuts: AppShortcutsProvider {
             shortTitle: "Gear Checklist",
             systemImageName: "checklist"
         )
+        AppShortcut(
+            intent: RunWorkflowIntent(),
+            phrases: [
+                "Run PhotoForge workflow in \(.applicationName)",
+                "Run workflow in \(.applicationName)",
+            ],
+            shortTitle: "Run Workflow",
+            systemImageName: "flowchart"
+        )
     }
 }
+
+struct WorkflowAppEntity: AppEntity {
+    static var typeDisplayRepresentation: TypeDisplayRepresentation = "PhotoForge Workflow"
+    static var defaultQuery = WorkflowEntityQuery()
+
+    var id: UUID
+    var name: String
+
+    var displayRepresentation: DisplayRepresentation {
+        DisplayRepresentation(title: "\(name)")
+    }
+}
+
+struct WorkflowEntityQuery: EntityQuery {
+    func entities(for identifiers: [UUID]) async throws -> [WorkflowAppEntity] {
+        await MainActor.run {
+            let store = WorkflowStore.shared
+            return identifiers.compactMap { id in
+                store.workflow(id: id).map { WorkflowAppEntity(id: $0.id, name: $0.name) }
+            }
+        }
+    }
+
+    func suggestedEntities() async throws -> [WorkflowAppEntity] {
+        await MainActor.run {
+            WorkflowStore.shared.workflows
+                .filter(\.trigger.allowShortcuts)
+                .map { WorkflowAppEntity(id: $0.id, name: $0.name) }
+        }
+    }
+}
+
+struct RunWorkflowIntent: AppIntent {
+    static var title: LocalizedStringResource = "Run PhotoForge Workflow"
+    static var description = IntentDescription("Queues a saved PhotoForge automation workflow on one or more files in the background.")
+    static var openAppWhenRun: Bool = false
+
+    @Parameter(title: "Workflow")
+    var workflow: WorkflowAppEntity?
+
+    @Parameter(title: "Files", supportedTypeIdentifiers: ["public.item"])
+    var files: [IntentFile]?
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        var imported: [URL] = []
+        for file in (files ?? []) {
+            let filename = file.filename.isEmpty ? "workflow-input-\(UUID().uuidString).jpg" : file.filename
+            let tempCopy = LocalStore.unique(ImportedFileStore.inbox.appendingPathComponent(filename))
+            do {
+                try file.data.write(to: tempCopy, options: .atomic)
+                imported.append(tempCopy)
+            } catch {
+                continue
+            }
+        }
+
+        let startedName: String = try await MainActor.run {
+            let definition: WorkflowDefinition
+            if let entity = workflow, let found = WorkflowStore.shared.workflow(id: entity.id) {
+                definition = found
+            } else if let first = WorkflowStore.shared.workflows.first {
+                definition = first
+            } else {
+                throw RemoteError.protocolError("Create a workflow in PhotoForge before running this shortcut.")
+            }
+            _ = WorkflowEngine.shared.enqueue(workflow: definition, inputURLs: imported)
+            return definition.name
+        }
+
+        return .result(dialog: "Queued workflow “\(startedName)” on \(imported.count) file(s).")
+    }
+}
+

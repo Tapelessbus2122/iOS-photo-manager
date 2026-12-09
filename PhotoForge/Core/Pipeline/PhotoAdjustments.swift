@@ -218,6 +218,12 @@ enum PhotoAdjustmentRenderer {
         .outputColorSpace: srgbColorSpace
     ])
 
+    static let cpuContext: CIContext = CIContext(options: [
+        .useSoftwareRenderer: true,
+        .cacheIntermediates: false,
+        .outputColorSpace: srgbColorSpace
+    ])
+
     static func apply(_ adjustments: PhotoAdjustments,
                       to input: CIImage,
                       lutCube: PreparedColorCube? = nil) -> CIImage {
@@ -432,6 +438,9 @@ enum PhotoAdjustmentRenderer {
                                     options: PhotoExportOptions = PhotoExportOptions(),
                                     lutCube: PreparedColorCube? = nil,
                                     overrideMaxLongEdge: Int? = nil,
+                                    useCPU: Bool = false,
+                                    stripLocation: Bool = false,
+                                    imageTransform: ((CIImage) -> CIImage)? = nil,
                                     to destinationURL: URL) throws {
         let imageSource = CGImageSourceCreateWithURL(sourceURL as CFURL, nil)
         let sourceProps = imageSource.flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any] } ?? [:]
@@ -476,16 +485,21 @@ enum PhotoAdjustmentRenderer {
             }
         }
 
+        if let imageTransform {
+            output = imageTransform(output)
+        }
+
+        let activeContext = useCPU ? cpuContext : context
         let extent = output.extent
         let renderedCG: CGImage
         if options.format == .tiff16 {
-            guard let tiffCG = render16BitCGImage(output, extent: extent) else {
+            guard let tiffCG = render16BitCGImage(output, extent: extent, useCPU: useCPU) else {
                 throw CocoaError(.fileWriteUnknown)
             }
             renderedCG = tiffCG
         } else {
             guard extent.width > 0, extent.height > 0,
-                  let eightBitCG = context.createCGImage(output, from: extent, format: .RGBA8, colorSpace: srgbColorSpace) else {
+                  let eightBitCG = activeContext.createCGImage(output, from: extent, format: .RGBA8, colorSpace: srgbColorSpace) else {
                 throw CocoaError(.fileWriteUnknown)
             }
             renderedCG = eightBitCG
@@ -494,6 +508,9 @@ enum PhotoAdjustmentRenderer {
         var metadata: [CFString: Any] = options.preserveMetadata ? sourceProps : [:]
         metadata.removeValue(forKey: kCGImagePropertyJFIFDictionary)
         metadata.removeValue(forKey: kCGImagePropertyPNGDictionary)
+        if stripLocation {
+            metadata.removeValue(forKey: kCGImagePropertyGPSDictionary)
+        }
         metadata[kCGImagePropertyDepth] = options.format == .tiff16 ? 16 : 8
         metadata[kCGImagePropertyOrientation] = 1
         metadata[kCGImagePropertyPixelWidth] = renderedCG.width
@@ -521,15 +538,16 @@ enum PhotoAdjustmentRenderer {
         }
     }
 
-    private static func render16BitCGImage(_ image: CIImage, extent: CGRect) -> CGImage? {
+    private static func render16BitCGImage(_ image: CIImage, extent: CGRect, useCPU: Bool = false) -> CGImage? {
         let width = Int(extent.width.rounded())
         let height = Int(extent.height.rounded())
         guard width > 0, height > 0 else { return nil }
         let bytesPerRow = width * 8
         var buffer = Data(count: bytesPerRow * height)
+        let activeContext = useCPU ? cpuContext : context
         buffer.withUnsafeMutableBytes { rawBuffer in
             guard let ptr = rawBuffer.baseAddress else { return }
-            context.render(
+            activeContext.render(
                 image,
                 toBitmap: ptr,
                 rowBytes: bytesPerRow,

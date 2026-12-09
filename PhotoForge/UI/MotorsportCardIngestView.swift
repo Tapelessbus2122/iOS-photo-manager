@@ -21,8 +21,12 @@ private struct CardScanSnapshot: Sendable {
         candidates.filter(\.isRAW).count
     }
 
+    var videoCount: Int {
+        candidates.filter { PhotoFileFormat.isVideo($0.name) }.count
+    }
+
     var jpegCount: Int {
-        candidates.count - rawCount
+        max(0, candidates.count - rawCount - videoCount)
     }
 }
 
@@ -44,10 +48,15 @@ struct MotorsportCardIngestView: View {
         "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2"
     ]
 
-    private static let supportedExtensions: Set<String> = [
-        "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2",
-        "tif", "tiff", "jpg", "jpeg", "heic", "heif", "hif", "png"
-    ]
+    private nonisolated static var supportedExtensions: Set<String> {
+        if FeatureFlags.isVideoSupportEnabled {
+            return PhotoFileFormat.allMediaExtensionsLower
+        }
+        return [
+            "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2",
+            "tif", "tiff", "jpg", "jpeg", "heic", "heif", "hif", "png"
+        ]
+    }
 
     private var selectedDrive: ExternalDrive? {
         if let selectedDriveID,
@@ -195,11 +204,12 @@ struct MotorsportCardIngestView: View {
     private var summarySection: some View {
         Section {
             VStack(alignment: .leading, spacing: 6) {
-                Text("\(snapshot.candidates.count) photo\(snapshot.candidates.count == 1 ? "" : "s") found")
+                Text("\(snapshot.candidates.count) item\(snapshot.candidates.count == 1 ? "" : "s") found")
                     .font(.system(size: 15, weight: .semibold, design: .rounded))
                     .foregroundStyle(Theme.textPrimary)
                 if !snapshot.candidates.isEmpty {
-                    Text("\(snapshot.rawCount) RAW · \(snapshot.jpegCount) JPEG/HEIF · \(snapshot.totalBytes.byteString)")
+                    let videoPart = snapshot.videoCount > 0 ? " · \(snapshot.videoCount) Video" : ""
+                    Text("\(snapshot.rawCount) RAW · \(snapshot.jpegCount) JPEG/HEIF\(videoPart) · \(snapshot.totalBytes.byteString)")
                         .font(.system(size: 12, design: .rounded).monospacedDigit())
                         .foregroundStyle(Theme.textSecondary)
                 }
@@ -316,11 +326,12 @@ struct MotorsportCardIngestView: View {
         defer { isIngesting = false }
 
         do {
-            _ = try ExternalDriveStore.shared.beginAccess(drive)
-            defer { ExternalDriveStore.shared.endAccess(drive) }
             let urls = snapshot.candidates.map(\.url)
-            let plan = try await library.prepareImport(urls, areTemporaryCopies: false)
-            try await library.importFiles(plan, includingDuplicates: !skipDuplicates)
+            _ = try library.enqueueCardIngest(
+                drive: drive,
+                urls: urls,
+                skipDuplicates: skipDuplicates
+            )
             dismiss()
         } catch {
             errorMessage = error.localizedDescription

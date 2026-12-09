@@ -142,13 +142,14 @@ enum RawDecoder {
 
     /// Linear Rec.2020 working space, half float, no intermediate caching so
     /// large tiles do not pile up in memory.
-    static func makeContext() -> CIContext {
+    static func makeContext(softwareRenderer: Bool = false) -> CIContext {
         let space = linearSpace
         let options: [CIContextOption: Any] = [
             .workingColorSpace: space,
             .outputColorSpace: space,
             .workingFormat: NSNumber(value: CIFormat.RGBAh.rawValue),
             .cacheIntermediates: false,
+            .useSoftwareRenderer: softwareRenderer,
         ]
         return CIContext(options: options)
     }
