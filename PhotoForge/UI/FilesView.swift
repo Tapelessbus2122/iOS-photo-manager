@@ -55,7 +55,7 @@ struct FilesView: View {
                         FTPLiveIngestView()
                     } label: {
                         LocationRow(title: "Camera FTP Live Ingest",
-                                    subtitle: "Sony Wi-Fi / Personal Hotspot receiver",
+                                    subtitle: "Wi-Fi / Personal Hotspot receiver",
                                     symbol: "antenna.radiowaves.left.and.right",
                                     tint: Theme.accent)
                     }

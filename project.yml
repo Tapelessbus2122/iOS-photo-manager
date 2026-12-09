@@ -54,8 +54,8 @@ targets:
       path: PhotoForge/Resources/Info.plist
       properties:
         CFBundleDisplayName: PhotoForge
-        CFBundleShortVersionString: "1.15.0"
-        CFBundleVersion: "65"
+        CFBundleShortVersionString: "1.15.1"
+        CFBundleVersion: "66"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -63,7 +63,7 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
-        NSLocalNetworkUsageDescription: PhotoForge uses the local network for SMB, FTP, SFTP, and WebDAV NAS transfers, receiving live photos from Sony cameras over FTP, and syncing your catalog with your iPad or iPhone.
+        NSLocalNetworkUsageDescription: PhotoForge uses the local network for SMB, FTP, SFTP, and WebDAV NAS transfers, receiving live photos from cameras over FTP, and syncing your catalog with your iPad or iPhone.
         NSPhotoLibraryAddUsageDescription: PhotoForge can save exported DNG files, graded photos, and video frame grabs to your photo library.
         NSPhotoLibraryUsageDescription: PhotoForge can import RAW photos and videos from your photo library.
         NSLocationWhenInUseUsageDescription: PhotoForge uses your location only when you tap Use My Location in the Sun & Light Planner to calculate local sun and moon angles.
@@ -129,8 +129,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tapelessbus.photoforge
-        MARKETING_VERSION: "1.15.0"
-        CURRENT_PROJECT_VERSION: "65"
+        MARKETING_VERSION: "1.15.1"
+        CURRENT_PROJECT_VERSION: "66"
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
@@ -157,15 +157,15 @@ targets:
       path: PhotoForgeWidgets/Info.plist
       properties:
         CFBundleDisplayName: PhotoForge Widgets
-        CFBundleShortVersionString: "1.15.0"
-        CFBundleVersion: "65"
+        CFBundleShortVersionString: "1.15.1"
+        CFBundleVersion: "66"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tapelessbus.photoforge.widgets
-        MARKETING_VERSION: "1.15.0"
-        CURRENT_PROJECT_VERSION: "65"
+        MARKETING_VERSION: "1.15.1"
+        CURRENT_PROJECT_VERSION: "66"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Manual
         DEVELOPMENT_TEAM: ""

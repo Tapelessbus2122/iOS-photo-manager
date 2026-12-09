@@ -12,7 +12,7 @@ struct FTPLiveIngestView: View {
     @State private var showPEMShare = false
     @State private var pemURL: URL?
     @State private var pemError: String?
-    @State private var showSonyGuide = false
+    @State private var showSetupGuide = false
     @State private var copiedNotice: String?
 
     private var selectedEvent: MotorsportEvent? {
@@ -81,8 +81,8 @@ struct FTPLiveIngestView: View {
                 ShareSheet(items: [pemURL])
             }
         }
-        .sheet(isPresented: $showSonyGuide) {
-            sonySetupGuideSheet
+        .sheet(isPresented: $showSetupGuide) {
+            setupGuideSheet
         }
         .alert("FTPS Certificate", isPresented: Binding(
             get: { pemError != nil },
@@ -284,8 +284,8 @@ struct FTPLiveIngestView: View {
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(Theme.textSecondary)
                                 .lineLimit(3)
-                            Button("Sony α Camera Setup Guide") {
-                                showSonyGuide = true
+                            Button("Camera FTP Setup Guide") {
+                                showSetupGuide = true
                             }
                             .font(.system(size: 12, weight: .semibold, design: .rounded))
                             .foregroundStyle(Theme.accent)
@@ -318,7 +318,7 @@ struct FTPLiveIngestView: View {
                         pemError = error.localizedDescription
                     }
                 } label: {
-                    Label("Export FTPS Certificate (.pem) for Sony Camera…", systemImage: "lock.doc")
+                    Label("Export FTPS Certificate (.pem) for Camera…", systemImage: "lock.doc")
                         .font(.system(size: 13, weight: .semibold, design: .rounded))
                 }
 
@@ -363,7 +363,7 @@ struct FTPLiveIngestView: View {
                 }
 
                 if manager.recentEvents.isEmpty {
-                    Text("Photos, videos, and Sony M01 XML sidecars sent by your camera appear here immediately after SHA-256 verification.")
+                    Text("Photos, videos, and XML sidecars sent by your camera appear here immediately after SHA-256 verification.")
                         .font(.system(size: 12, design: .rounded))
                         .foregroundStyle(Theme.textSecondary)
                 } else {
@@ -419,28 +419,28 @@ struct FTPLiveIngestView: View {
         }
     }
 
-    private var sonySetupGuideSheet: some View {
+    private var setupGuideSheet: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("Sony α Camera Setup Steps")
+                    Text("Camera FTP Setup Steps")
                         .font(.title3.bold())
-                    Text("1. Turn on iPhone Personal Hotspot (Maximize Compatibility off is fine) and connect your Sony camera Wi-Fi to your iPhone's hotspot.")
-                    Text("2. On the Sony camera open: Network → Transfer/Remote → FTP Transfer Func. → Server Setting → Server 1.")
+                    Text("1. Turn on Personal Hotspot on your iPhone or iPad (or join the same Wi-Fi network) and connect your camera's Wi-Fi to it.")
+                    Text("2. On your camera, open its Network / FTP Transfer Server Settings and create a new FTP server profile.")
                     Text("3. Set Destination Settings: Host Name = \(manager.activeIPAddress), Port = \(Int(manager.isRunning ? manager.activePort : manager.config.port)), Passive Mode = ON, User = \(manager.config.username), Password = \(manager.config.password).")
-                    Text("4. For encrypted FTPS (optional), export the .pem certificate to an SD card slot and load it under Camera → FTP Root Certificate, or use standard FTP inside your private Hotspot.")
-                    Text("5. Enable Auto FTP Transfer or press the custom button / rate a keeper in Playback to beam shots live trackside.")
+                    Text("4. For encrypted FTPS (optional), export the .pem certificate to a memory card and load it as an FTP Root Certificate on your camera, or use standard FTP inside your private Hotspot.")
+                    Text("5. Enable Auto FTP Transfer or trigger FTP transfer in Playback to beam shots live trackside.")
                 }
                 .font(.system(size: 14, design: .rounded))
                 .foregroundStyle(Theme.textPrimary)
                 .padding(20)
             }
             .background(Theme.background.ignoresSafeArea())
-            .navigationTitle("Sony FTP Guide")
+            .navigationTitle("Camera FTP Guide")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { showSonyGuide = false }
+                    Button("Done") { showSetupGuide = false }
                 }
             }
         }

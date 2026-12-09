@@ -57,6 +57,12 @@ final class FTPLiveIngestTests: XCTestCase {
 
         let pass = FTPServerConfig.generateRandomPassword(length: 10)
         XCTAssertEqual(pass.count, 10)
+
+        XCTAssertEqual(FTPServerConfig.sanitizedUsername(from: "iPhone"), "iPhone")
+        XCTAssertEqual(FTPServerConfig.sanitizedUsername(from: "iPad Pro"), "iPad-Pro")
+        XCTAssertEqual(FTPServerConfig.sanitizedUsername(from: "Alex’s iPhone"), "Alexs-iPhone")
+        XCTAssertEqual(FTPServerConfig.sanitizedUsername(from: "   "), "PhotoForge")
+        XCTAssertFalse(FTPServerConfig.defaultDeviceUsername().isEmpty)
     }
 
     func testFTPLiveIngestServerRealLocalhostUploadAndSHA256Deduplication() async throws {
