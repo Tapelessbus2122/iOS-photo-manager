@@ -2,13 +2,49 @@ import CryptoKit
 import Darwin
 import Foundation
 import Security
+#if canImport(UIKit)
+import UIKit
+#endif
 
 struct FTPServerConfig: Equatable, Codable, Sendable {
     var port: UInt16 = 2121
-    var username: String = "sony"
+    var username: String = FTPServerConfig.defaultDeviceUsername()
     var password: String = FTPServerConfig.generateRandomPassword()
     var allowAnonymous: Bool = false
     var useFTPS: Bool = false
+
+    static func defaultDeviceUsername() -> String {
+        #if canImport(UIKit)
+        if Thread.isMainThread {
+            return sanitizedUsername(from: MainActor.assumeIsolated { UIDevice.current.name })
+        }
+        #endif
+        let host = ProcessInfo.processInfo.hostName
+            .replacingOccurrences(of: ".local", with: "", options: [.caseInsensitive, .anchored, .backwards])
+        return sanitizedUsername(from: host)
+    }
+
+    static func sanitizedUsername(from rawName: String) -> String {
+        let stripped = rawName
+            .replacingOccurrences(of: "'", with: "")
+            .replacingOccurrences(of: "\u{2019}", with: "")
+        var result = ""
+        var lastWasDash = false
+        for scalar in stripped.unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar) || scalar == "_" || scalar == "." {
+                result.unicodeScalars.append(scalar)
+                lastWasDash = false
+            } else if !lastWasDash && !result.isEmpty {
+                result.append("-")
+                lastWasDash = true
+            }
+        }
+        while result.hasSuffix("-") {
+            result.removeLast()
+        }
+        let trimmed = String(result.prefix(32))
+        return trimmed.isEmpty ? "PhotoForge" : trimmed
+    }
 
     static func generateRandomPassword(length: Int = 8) -> String {
         let chars = Array("23456789ABCDEFGHJKLMNPQRSTUVWXYZ")

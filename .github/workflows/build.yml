@@ -19,7 +19,7 @@ permissions:
   actions: read
 
 env:
-  VERSION: "1.15.0"
+  VERSION: "1.15.1"
 
 jobs:
   check:
@@ -344,7 +344,7 @@ jobs:
             - .cube LUT Preset Processing across PhotoForge (3D up to 65³ & 1D Adobe .cube engine, Full LUT Library with 6 built-in starter looks + Files/NAS/Open-In/Folder imports & favorites, live Photo Review .cube strip + intensity slider, Batch .cube Processor in Files & Motorsport, multi-format JPEG/HEIF/PNG/16-bit TIFF export with resize & EXIF, optional post-Denoise .cube graded export alongside Linear DNGs, and App Backup Snapshot embedding)
             - Background Jobs & Guard Rails (iOS 26 BGContinuedProcessingTask queued background continuation with automatic CPU Core ML & Core Image fallback, configurable Parallel / Serial / Serial-Workflow concurrency, thermal/battery/Low Power Mode/cellular guard rails, in-app Jobs Center with Live Activities / WidgetKit extension, completion notifications, and Resume All interruption recovery)
             - User-Creatable Workflows (shared DAG engine powering Linear Steps & 2D Branching Graph editors across Filter, Denoise, LUT/Adjustments, Watermark, multi-variant Export, Rename, Save to Files/Photos/NAS, XMP Write, SHA-256-verified Backup, and Notify steps, 4 starter templates, Card/FTP ingest triggers, and Apple Shortcuts support)
-            - Camera Wi-Fi / FTP Live Ingest (on-device Sony-compatible FTP & FTPS receiver on iPhone Personal Hotspot or shared Wi-Fi with QR setup, P-256 .pem cert export, streaming SHA-256 deduplication, Pocket Mode keep-awake, timed background continuation, and debounced on-ingest Workflow triggers)
+            - Camera Wi-Fi / FTP Live Ingest (on-device Wi-Fi / Personal Hotspot FTP & FTPS receiver with QR setup, P-256 .pem cert export, device-name default username, streaming SHA-256 deduplication, Pocket Mode keep-awake, timed background continuation, and debounced on-ingest Workflow triggers)
             - Video Clip Support across Files & Motorsport (.MP4/.MOV/.M4V/.MTS/.M2TS browsing with Sony M01.XML & S03.MP4 proxy/SUB companions, AVPlayer review with 1-frame step & 0.25x–2x slow-mo, full-resolution Frame Grab to JPEG/HEIF/PNG/16-bit TIFF with Workflow handoff, while keeping Denoise/LUT RAW-photo-only and excluding videos from sync)
             - iPhone <-> iPad Catalog Sync (Encrypted direct P2P Bonjour + Curve25519/HKDF/ChaChaPoly channel and optional SMB/SFTP/WebDAV NAS Hub mode, HLC per-field LWW conflict merging, 30-day Recently Deleted safety trash for synced photo tombstones, optional P2P-only Keychain credential transfer, and extended App Backup Snapshot support)
 
