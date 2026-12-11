@@ -468,11 +468,13 @@ struct WorkflowEdge: Identifiable, Codable, Equatable, Hashable, Sendable {
 
 struct WorkflowArchiveDocument: Codable, Equatable, Sendable {
     static let formatIdentifier = "com.tapelessbus.photoforge.workflow"
+    static let fileExtension = "pfworkflow"
     static let currentSchemaVersion = 1
 
     var format: String = Self.formatIdentifier
     var schemaVersion: Int = Self.currentSchemaVersion
     var exportedAt: Date = Date()
+    var appVersion: String? = nil
     var workflows: [WorkflowDefinition]
 
     func validate() throws {
