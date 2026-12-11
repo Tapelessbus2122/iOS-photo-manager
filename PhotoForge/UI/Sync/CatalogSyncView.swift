@@ -6,10 +6,12 @@ struct CatalogSyncView: View {
     @ObservedObject private var sync = CatalogSyncEngine.shared
     @ObservedObject private var transport = PeerSyncTransport.shared
     @ObservedObject private var trash = RecentlyDeletedStore.shared
+    @ObservedObject private var motorsport = MotorsportLibrary.shared
     @EnvironmentObject private var servers: ServerStore
 
     @State private var activePairingPayload: SyncPairingPayload?
     @State private var showAcceptPairingSheet = false
+    @State private var showQRScanner = false
     @State private var pastedPairingText = ""
     @State private var pairingAlert: String?
     @State private var isCompletingPairing = false
@@ -17,6 +19,7 @@ struct CatalogSyncView: View {
     var body: some View {
         List {
             deviceAndStatusSection
+            receiveOriginalsSection
             p2pPairingSection
             nearbyPeersSection
             pairedDevicesSection
@@ -42,6 +45,11 @@ struct CatalogSyncView: View {
         }
         .sheet(isPresented: $showAcceptPairingSheet) {
             acceptPairingSheet
+        }
+        .sheet(isPresented: $showQRScanner) {
+            PairingQRScannerSheet { scanned in
+                completePairing(fromRawPayload: scanned)
+            }
         }
         .alert("Device Pairing", isPresented: Binding(
             get: { pairingAlert != nil },
@@ -91,7 +99,106 @@ struct CatalogSyncView: View {
         } header: {
             Text("This Device")
         } footer: {
-            Text("Syncs Motorsport events, ratings, tags, pins, GPX, workflows, .cube LUTs, backup presets, gear lists/battery state, non-secret server profiles, and missing photo originals. Videos are never synced.")
+            Text("Syncs Motorsport events, ratings, tags, pins, GPX, workflows, .cube LUTs, backup presets, gear lists/battery state, non-secret server profiles, and selected photo originals. Videos are never synced.")
+        }
+    }
+
+    private enum ReceiveScopePickerChoice: String, CaseIterable, Identifiable {
+        case allPhotos
+        case keepers3
+        case keepers4
+        case selectedEvents
+        case metadataOnly
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .allPhotos: return "All Photos"
+            case .keepers3: return "Keepers (3★+)"
+            case .keepers4: return "Keepers (4★+)"
+            case .selectedEvents: return "Selected Events"
+            case .metadataOnly: return "Metadata Only"
+            }
+        }
+    }
+
+    private var receiveScopeSelection: Binding<ReceiveScopePickerChoice> {
+        Binding(
+            get: {
+                switch sync.receivePolicy.scope {
+                case .allPhotos: return .allPhotos
+                case .metadataOnly: return .metadataOnly
+                case .minRating(let r): return r >= 4 ? .keepers4 : .keepers3
+                case .selectedEvents: return .selectedEvents
+                }
+            },
+            set: { newChoice in
+                switch newChoice {
+                case .allPhotos:
+                    sync.receivePolicy.scope = .allPhotos
+                case .keepers3:
+                    sync.receivePolicy.scope = .minRating(3)
+                case .keepers4:
+                    sync.receivePolicy.scope = .minRating(4)
+                case .selectedEvents:
+                    if case .selectedEvents = sync.receivePolicy.scope { return }
+                    let initial = motorsport.selectedEventID.map { [$0] } ?? []
+                    sync.receivePolicy.scope = .selectedEvents(initial)
+                case .metadataOnly:
+                    sync.receivePolicy.scope = .metadataOnly
+                }
+            }
+        )
+    }
+
+    private var receiveOriginalsSection: some View {
+        Section {
+            Picker("Receive Originals", selection: receiveScopeSelection) {
+                ForEach(ReceiveScopePickerChoice.allCases) { choice in
+                    Text(choice.title).tag(choice)
+                }
+            }
+
+            if sync.receivePolicy.scope != .metadataOnly {
+                Toggle("Skip Rejected Photos", isOn: $sync.receivePolicy.excludeRejected)
+            }
+
+            if case .selectedEvents(let selectedIDs) = sync.receivePolicy.scope {
+                if motorsport.events.isEmpty {
+                    Text("No Motorsport events on this device yet. Sync metadata first to pick events.")
+                        .font(.system(size: 12, design: .rounded))
+                        .foregroundStyle(Theme.textSecondary)
+                } else {
+                    ForEach(motorsport.events) { event in
+                        let isIncluded = selectedIDs.contains(event.id)
+                        Button {
+                            var updated = selectedIDs
+                            if isIncluded {
+                                updated.removeAll { $0 == event.id }
+                            } else {
+                                updated.append(event.id)
+                            }
+                            sync.receivePolicy.scope = .selectedEvents(updated)
+                        } label: {
+                            HStack {
+                                Image(systemName: isIncluded ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(isIncluded ? Theme.accent : Theme.textSecondary)
+                                Text(event.name)
+                                    .foregroundStyle(Theme.textPrimary)
+                                Spacer()
+                                Text(event.dateSummary)
+                                    .font(.system(size: 11, design: .rounded))
+                                    .foregroundStyle(Theme.textSecondary)
+                            }
+                        }
+                    }
+                }
+            }
+        } header: {
+            Text("Selective Sync (This Device Only)")
+        } footer: {
+            Text("\(sync.receivePolicy.scope.summary) Tightening this filter never deletes photos already stored on this device.")
         }
     }
 
@@ -104,11 +211,19 @@ struct CatalogSyncView: View {
             }
 
             Button {
+                showQRScanner = true
+            } label: {
+                Label("Scan Pairing QR Code with Camera", systemImage: "qrcode.viewfinder")
+            }
+            .disabled(isCompletingPairing)
+
+            Button {
                 pastedPairingText = ""
                 showAcceptPairingSheet = true
             } label: {
                 Label("Enter Pairing Code / Paste QR Payload", systemImage: "link.badge.plus")
             }
+            .disabled(isCompletingPairing)
         } header: {
             Text("Direct P2P Encrypted Sync (iPhone ↔ iPad)")
         } footer: {
@@ -315,52 +430,7 @@ struct CatalogSyncView: View {
 
                 Section {
                     Button {
-                        let trimmed = pastedPairingText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard let decoded = SyncPairingPayload.decode(qrString: trimmed) else {
-                            pairingAlert = "Could not decode pairing payload. Copy the complete pairing payload from the other device."
-                            return
-                        }
-                        if decoded.deviceID == DeviceIdentityStore.currentDeviceID {
-                            pairingAlert = "That pairing payload belongs to this same device."
-                            return
-                        }
-                        guard let peer = sync.acceptPairing(payload: decoded) else {
-                            return
-                        }
-                        transport.startAdvertisingAndBrowsing()
-                        isCompletingPairing = true
-
-                        Task {
-                            defer { isCompletingPairing = false }
-                            // Wait briefly for Bonjour discovery if the peer hasn't appeared yet
-                            var match = transport.discoveredPeers.first(where: { $0.deviceID == decoded.deviceID })
-                            if match == nil {
-                                for _ in 0..<18 {
-                                    try? await Task.sleep(nanoseconds: 200_000_000)
-                                    if let found = transport.discoveredPeers.first(where: { $0.deviceID == decoded.deviceID }) {
-                                        match = found
-                                        break
-                                    }
-                                }
-                            }
-
-                            var confirmedOnPeer = false
-                            if let match {
-                                do {
-                                    try await transport.performPairingConfirmation(with: peer, endpoint: match.endpoint)
-                                    confirmedOnPeer = true
-                                } catch {
-                                    AppDiagnostics.recordError("sync.p2p_pair_confirm_failed", error: error)
-                                }
-                            }
-
-                            showAcceptPairingSheet = false
-                            if confirmedOnPeer {
-                                pairingAlert = "Paired with \(decoded.deviceName) on both devices (code \(decoded.code6))."
-                            } else {
-                                pairingAlert = "Saved \(decoded.deviceName) on this device, but couldn't reach it on Wi-Fi yet. Keep Catalog Sync open on \(decoded.deviceName) on the same Wi-Fi/Hotspot and tap Sync Now to finish pairing both sides."
-                            }
-                        }
+                        completePairing(fromRawPayload: pastedPairingText)
                     } label: {
                         HStack {
                             if isCompletingPairing {
@@ -381,6 +451,54 @@ struct CatalogSyncView: View {
                     Button("Cancel") { showAcceptPairingSheet = false }
                         .disabled(isCompletingPairing)
                 }
+            }
+        }
+    }
+
+    private func completePairing(fromRawPayload raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let decoded = SyncPairingPayload.decode(qrString: trimmed) else {
+            pairingAlert = "Could not decode pairing payload. Scan or copy the complete pairing QR code from the other device."
+            return
+        }
+        if decoded.deviceID == DeviceIdentityStore.currentDeviceID {
+            pairingAlert = "That pairing payload belongs to this same device."
+            return
+        }
+        guard let peer = sync.acceptPairing(payload: decoded) else {
+            return
+        }
+        transport.startAdvertisingAndBrowsing()
+        isCompletingPairing = true
+
+        Task {
+            defer { isCompletingPairing = false }
+            var match = transport.discoveredPeers.first(where: { $0.deviceID == decoded.deviceID })
+            if match == nil {
+                for _ in 0..<18 {
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    if let found = transport.discoveredPeers.first(where: { $0.deviceID == decoded.deviceID }) {
+                        match = found
+                        break
+                    }
+                }
+            }
+
+            var confirmedOnPeer = false
+            if let match {
+                do {
+                    try await transport.performPairingConfirmation(with: peer, endpoint: match.endpoint)
+                    confirmedOnPeer = true
+                } catch {
+                    AppDiagnostics.recordError("sync.p2p_pair_confirm_failed", error: error)
+                }
+            }
+
+            showAcceptPairingSheet = false
+            if confirmedOnPeer {
+                pairingAlert = "Paired with \(decoded.deviceName) on both devices (code \(decoded.code6))."
+            } else {
+                pairingAlert = "Saved \(decoded.deviceName) on this device, but couldn't reach it on Wi-Fi yet. Keep Catalog Sync open on \(decoded.deviceName) on the same Wi-Fi/Hotspot and tap Sync Now to finish pairing both sides."
             }
         }
     }

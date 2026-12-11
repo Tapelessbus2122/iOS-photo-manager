@@ -42,6 +42,7 @@ enum PeerSyncMessage: Codable, @unchecked Sendable {
     case pushCatalog(PeerSyncCatalogPayload)
     case requestObjects(relativePaths: [String])
     case objectChunk(relativePath: String, sha256: String, data: Data)
+    case objectStreamStart(relativePath: String, sha256: String, byteSize: Int64, chunkCount: Int)
     case ack(appliedChanges: Int, message: String)
 }
 
@@ -239,18 +240,17 @@ final class PeerSyncTransport: ObservableObject {
 
         if !missingPhotoPaths.isEmpty {
             try await sendEncrypted(PeerSyncMessage.requestObjects(relativePaths: missingPhotoPaths), session: session, on: conn)
-            for _ in missingPhotoPaths {
-                let msg = try await receiveEncrypted(PeerSyncMessage.self, session: session, on: conn)
-                if case .objectChunk(let relPath, let digest, let data) = msg {
-                    if !PhotoFileFormat.isVideo(relPath) {
-                        if try CatalogSyncEngine.shared.saveIncomingPhotoObject(
-                            relativePath: relPath,
-                            expectedSHA256: digest,
-                            data: data
-                        ) {
-                            downloadedCount += 1
-                        }
-                    }
+            for (index, _) in missingPhotoPaths.enumerated() {
+                await jobContext?.updateProgress(
+                    0.35 + (0.35 * Double(index) / Double(max(1, missingPhotoPaths.count))),
+                    index,
+                    missingPhotoPaths.count,
+                    "Receiving photo \(index + 1)/\(missingPhotoPaths.count)…",
+                    nil,
+                    nil
+                )
+                if try await receivePhotoObject(session: session, on: conn) {
+                    downloadedCount += 1
                 }
             }
         } else {
@@ -260,10 +260,17 @@ final class PeerSyncTransport: ObservableObject {
         // Fulfill any requested photo objects if responder asks
         let peerRequest = try await receiveEncrypted(PeerSyncMessage.self, session: session, on: conn)
         if case .requestObjects(let wantedPaths) = peerRequest {
-            for relPath in wantedPaths where !PhotoFileFormat.isVideo(relPath) {
-                if let (data, sha) = try? CatalogSyncEngine.shared.loadLocalPhotoObject(relativePath: relPath) {
-                    try await sendEncrypted(PeerSyncMessage.objectChunk(relativePath: relPath, sha256: sha, data: data), session: session, on: conn)
-                }
+            let photoPaths = wantedPaths.filter { !PhotoFileFormat.isVideo($0) }
+            for (index, relPath) in photoPaths.enumerated() {
+                await jobContext?.updateProgress(
+                    0.70 + (0.25 * Double(index) / Double(max(1, photoPaths.count))),
+                    index,
+                    photoPaths.count,
+                    "Sending photo \(index + 1)/\(photoPaths.count)…",
+                    nil,
+                    nil
+                )
+                try await sendPhotoObjectStreamed(relativePath: relPath, session: session, on: conn)
             }
         }
 
@@ -322,27 +329,18 @@ final class PeerSyncTransport: ObservableObject {
                     trustSecretsFromPeer: matchedPeer.syncServerCredentialsOverP2P
                 )
 
-                // Serve requested photos to initiator (strictly skip videos)
+                // Serve requested photos to initiator using low-RAM binary chunked streaming (strictly skip videos)
                 let reqMsg = try await receiveEncrypted(PeerSyncMessage.self, session: session, on: conn)
                 if case .requestObjects(let paths) = reqMsg {
                     for relPath in paths where !PhotoFileFormat.isVideo(relPath) {
-                        if let (data, sha) = try? CatalogSyncEngine.shared.loadLocalPhotoObject(relativePath: relPath) {
-                            try await sendEncrypted(PeerSyncMessage.objectChunk(relativePath: relPath, sha256: sha, data: data), session: session, on: conn)
-                        }
+                        try await sendPhotoObjectStreamed(relativePath: relPath, session: session, on: conn)
                     }
                 }
 
                 let missingPhotos = mergeOutcome.missingPhotoPaths.filter { !PhotoFileFormat.isVideo($0) }
                 try await sendEncrypted(PeerSyncMessage.requestObjects(relativePaths: missingPhotos), session: session, on: conn)
                 for _ in missingPhotos {
-                    let chunkMsg = try await receiveEncrypted(PeerSyncMessage.self, session: session, on: conn)
-                    if case .objectChunk(let relPath, let digest, let data) = chunkMsg, !PhotoFileFormat.isVideo(relPath) {
-                        _ = try CatalogSyncEngine.shared.saveIncomingPhotoObject(
-                            relativePath: relPath,
-                            expectedSHA256: digest,
-                            data: data
-                        )
-                    }
+                    _ = try await receivePhotoObject(session: session, on: conn)
                 }
 
                 _ = try? await receiveEncrypted(PeerSyncMessage.self, session: session, on: conn)
@@ -353,6 +351,108 @@ final class PeerSyncTransport: ObservableObject {
             }
         } catch {
             AppDiagnostics.recordError("sync.p2p_responder_failed", error: error)
+        }
+    }
+
+    // MARK: - Binary Chunked Photo Streaming
+
+    static let streamChunkSize = 512 * 1024
+
+    private func sendPhotoObjectStreamed(
+        relativePath: String,
+        session: SyncCryptoSession,
+        on conn: NWConnection
+    ) async throws {
+        guard let info = try? CatalogSyncEngine.shared.localPhotoObjectFileInfo(relativePath: relativePath) else {
+            // Send empty stream header so receiver doesn't stall on a missing file
+            try await sendEncrypted(
+                PeerSyncMessage.objectStreamStart(relativePath: relativePath, sha256: "", byteSize: 0, chunkCount: 0),
+                session: session,
+                on: conn
+            )
+            return
+        }
+
+        let chunkSize = Self.streamChunkSize
+        let chunkCount = info.byteSize == 0 ? 0 : Int((info.byteSize + Int64(chunkSize) - 1) / Int64(chunkSize))
+        try await sendEncrypted(
+            PeerSyncMessage.objectStreamStart(
+                relativePath: relativePath,
+                sha256: info.sha256,
+                byteSize: info.byteSize,
+                chunkCount: chunkCount
+            ),
+            session: session,
+            on: conn
+        )
+
+        guard chunkCount > 0 else { return }
+        let handle = try FileHandle(forReadingFrom: info.url)
+        defer { try? handle.close() }
+
+        for _ in 0..<chunkCount {
+            let chunk = try handle.read(upToCount: chunkSize) ?? Data()
+            let sealedChunk = try session.seal(chunk)
+            try await SyncWireFrame.sendRawFrame(sealedChunk, on: conn)
+        }
+    }
+
+    private func receivePhotoObject(
+        session: SyncCryptoSession,
+        on conn: NWConnection
+    ) async throws -> Bool {
+        let header = try await receiveEncrypted(PeerSyncMessage.self, session: session, on: conn)
+        switch header {
+        case .objectChunk(let relPath, let digest, let data):
+            guard !PhotoFileFormat.isVideo(relPath) else { return false }
+            return try CatalogSyncEngine.shared.saveIncomingPhotoObject(
+                relativePath: relPath,
+                expectedSHA256: digest,
+                data: data
+            )
+
+        case .objectStreamStart(let relPath, let expectedSHA, let byteSize, let chunkCount):
+            guard !PhotoFileFormat.isVideo(relPath), byteSize > 0, !expectedSHA.isEmpty else {
+                // Drain any unexpected chunks if needed
+                for _ in 0..<max(0, chunkCount) {
+                    let cipher = try await SyncWireFrame.receiveRawFrame(on: conn)
+                    _ = try session.open(cipher)
+                }
+                return false
+            }
+
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("PhotoForge-P2PStream-\(UUID().uuidString).partial")
+            FileManager.default.createFile(atPath: tempURL.path, contents: nil)
+            let handle = try FileHandle(forWritingTo: tempURL)
+            var hasher = SHA256()
+
+            do {
+                for _ in 0..<chunkCount {
+                    let cipher = try await SyncWireFrame.receiveRawFrame(on: conn)
+                    let plainChunk = try session.open(cipher)
+                    if !plainChunk.isEmpty {
+                        hasher.update(data: plainChunk)
+                        try handle.write(contentsOf: plainChunk)
+                    }
+                }
+                try handle.close()
+            } catch {
+                try? handle.close()
+                try? FileManager.default.removeItem(at: tempURL)
+                throw error
+            }
+
+            let actualSHA = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            return try CatalogSyncEngine.shared.commitStreamedPhotoObject(
+                tempFileURL: tempURL,
+                relativePath: relPath,
+                actualSHA256: actualSHA,
+                expectedSHA256: expectedSHA
+            )
+
+        default:
+            return false
         }
     }
 

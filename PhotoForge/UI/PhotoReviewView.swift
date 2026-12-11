@@ -540,6 +540,20 @@ struct PhotoReviewPager: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: undoToast != nil)
+        .onAppear { prefetchNeighbors() }
+        .onChange(of: selectedItemID) { _, _ in prefetchNeighbors() }
+    }
+
+    private func prefetchNeighbors() {
+        guard case .local = location, !items.isEmpty else { return }
+        let idx = currentIndex
+        let candidateIndices = [idx - 2, idx - 1, idx + 1, idx + 2].filter { items.indices.contains($0) }
+        let urls = candidateIndices.compactMap { i -> URL? in
+            let item = items[i]
+            guard !item.isDirectory else { return nil }
+            return URL(fileURLWithPath: item.path)
+        }
+        Thumbnails.prefetch(urls: urls, maxPixel: 1600)
     }
 
     private func moveSelection(by offset: Int) {

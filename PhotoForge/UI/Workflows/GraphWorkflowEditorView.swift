@@ -198,6 +198,14 @@ struct GraphWorkflowEditorView: View {
             let dx = max(45, abs(end.x - start.x) * 0.5)
             let mid = CGPoint(x: (start.x + end.x) / 2, y: (start.y + end.y) / 2)
 
+            let hasCondition = edge.condition != nil
+            let filterName = edge.variantFilterID.flatMap { vid in
+                exportVariants.first(where: { $0.id == vid })?.label
+            }
+            let badgeParts = [edge.conditionBadge, filterName].compactMap { $0 }
+            let pillText = badgeParts.isEmpty ? "Link" : badgeParts.joined(separator: " · ")
+            let edgeColor: Color = hasCondition ? .orange : (edge.variantFilterID != nil ? Theme.accent : Theme.textSecondary.opacity(0.65))
+
             ZStack {
                 Path { path in
                     path.move(to: start)
@@ -208,22 +216,33 @@ struct GraphWorkflowEditorView: View {
                     )
                 }
                 .stroke(
-                    edge.variantFilterID != nil ? Theme.accent : Theme.textSecondary.opacity(0.65),
-                    style: StrokeStyle(lineWidth: 2.5, lineCap: .round)
+                    edgeColor,
+                    style: StrokeStyle(
+                        lineWidth: hasCondition ? 3.0 : 2.5,
+                        lineCap: .round,
+                        dash: hasCondition ? [7, 4] : []
+                    )
                 )
 
                 Button {
                     selectedEdgeID = edge.id
                 } label: {
-                    let filterName = edge.variantFilterID.flatMap { vid in
-                        exportVariants.first(where: { $0.id == vid })?.label
+                    HStack(spacing: 3) {
+                        if hasCondition {
+                            Image(systemName: "line.3.horizontal.decrease")
+                                .font(.system(size: 8, weight: .bold))
+                        }
+                        Text(pillText)
                     }
-                    Text(filterName ?? "Link")
-                        .font(.system(size: 9, weight: .bold, design: .rounded))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(Theme.surfaceRaised))
-                        .foregroundStyle(edge.variantFilterID != nil ? Theme.accent : Theme.textSecondary)
+                    .font(.system(size: 9, weight: .bold, design: .rounded))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(Theme.surfaceRaised))
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(hasCondition ? Color.orange.opacity(0.7) : Color.clear, lineWidth: 1)
+                    )
+                    .foregroundStyle(hasCondition ? Color.orange : (edge.variantFilterID != nil ? Theme.accent : Theme.textSecondary))
                 }
                 .position(mid)
             }
@@ -355,13 +374,82 @@ struct GraphWorkflowEditorView: View {
     }
 
     private func edgeEditorSheet(edgeIndex: Int) -> some View {
-        NavigationStack {
+        let conditionEnabled = Binding<Bool>(
+            get: { workflow.edges[edgeIndex].condition != nil },
+            set: { enabled in
+                if enabled {
+                    if workflow.edges[edgeIndex].condition == nil {
+                        workflow.edges[edgeIndex].condition = WorkflowFilterConfig(minRating: 4)
+                    }
+                } else {
+                    workflow.edges[edgeIndex].condition = nil
+                    workflow.edges[edgeIndex].conditionLabel = nil
+                }
+            }
+        )
+
+        return NavigationStack {
             Form {
+                Section {
+                    Toggle("Conditional Branch", isOn: conditionEnabled)
+                    if workflow.edges[edgeIndex].condition != nil {
+                        TextField(
+                            "Branch Label (optional)",
+                            text: Binding(
+                                get: { workflow.edges[edgeIndex].conditionLabel ?? "" },
+                                set: { workflow.edges[edgeIndex].conditionLabel = $0.isEmpty ? nil : $0 }
+                            )
+                        )
+                        Stepper(
+                            "Min Rating: \(workflow.edges[edgeIndex].condition?.minRating ?? 0)★",
+                            value: Binding(
+                                get: { workflow.edges[edgeIndex].condition?.minRating ?? 0 },
+                                set: { workflow.edges[edgeIndex].condition?.minRating = $0 }
+                            ),
+                            in: 0...5
+                        )
+                        Toggle(
+                            "RAW Files Only",
+                            isOn: Binding(
+                                get: { workflow.edges[edgeIndex].condition?.rawOnly ?? false },
+                                set: { workflow.edges[edgeIndex].condition?.rawOnly = $0 }
+                            )
+                        )
+                        Toggle(
+                            "Exclude Rejected",
+                            isOn: Binding(
+                                get: { workflow.edges[edgeIndex].condition?.excludeRejected ?? true },
+                                set: { workflow.edges[edgeIndex].condition?.excludeRejected = $0 }
+                            )
+                        )
+                        Picker(
+                            "Min ISO",
+                            selection: Binding(
+                                get: { Int(workflow.edges[edgeIndex].condition?.minISO ?? 0) },
+                                set: { workflow.edges[edgeIndex].condition?.minISO = Double($0) }
+                            )
+                        ) {
+                            Text("Any ISO").tag(0)
+                            Text("ISO 800+").tag(800)
+                            Text("ISO 1600+").tag(1600)
+                            Text("ISO 3200+").tag(3200)
+                            Text("ISO 6400+").tag(6400)
+                            Text("ISO 12800+").tag(12800)
+                        }
+                    }
+                } header: {
+                    Text("Branch Condition")
+                } footer: {
+                    Text("When enabled, only photos matching these criteria travel down this branch.")
+                }
+
                 if !exportVariants.isEmpty {
-                    Picker("Route Export Variant", selection: $workflow.edges[edgeIndex].variantFilterID) {
-                        Text("All Variants").tag(UUID?.none)
-                        ForEach(exportVariants) { variant in
-                            Text(variant.summary).tag(UUID?.some(variant.id))
+                    Section("Export Variant Routing") {
+                        Picker("Route Export Variant", selection: $workflow.edges[edgeIndex].variantFilterID) {
+                            Text("All Variants").tag(UUID?.none)
+                            ForEach(exportVariants) { variant in
+                                Text(variant.summary).tag(UUID?.some(variant.id))
+                            }
                         }
                     }
                 }
@@ -381,6 +469,6 @@ struct GraphWorkflowEditorView: View {
                 }
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
     }
 }

@@ -2342,6 +2342,7 @@ private struct MotorsportSinglePhotoView: View {
     private func advanceWithUndo(summary: String, photoID: String, previousRating: Int, previousRejected: Bool) {
         if let idx = photoIDs.firstIndex(of: photoID), photoIDs.indices.contains(idx + 1) {
             currentPhotoID = photoIDs[idx + 1]
+            prefetchNeighbors(around: idx + 1)
         }
         undoToast = (summary, photoID, previousRating, previousRejected)
         undoDismissTask?.cancel()
@@ -2356,6 +2357,14 @@ private struct MotorsportSinglePhotoView: View {
         let nextIndex = currentIndex + offset
         guard photoIDs.indices.contains(nextIndex) else { return }
         currentPhotoID = photoIDs[nextIndex]
+        prefetchNeighbors(around: nextIndex)
+    }
+
+    private func prefetchNeighbors(around index: Int) {
+        let indices = [index - 2, index - 1, index + 1, index + 2].filter { photoIDs.indices.contains($0) }
+        let neighborIDs = Set(indices.map { photoIDs[$0] })
+        let urls = library.photos.filter { neighborIDs.contains($0.id) }.map(\.url)
+        Thumbnails.prefetch(urls: urls, maxPixel: 1600)
     }
 
     private func ratingShortcut(_ rating: Int) -> KeyEquivalent {

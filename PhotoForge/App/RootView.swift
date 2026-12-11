@@ -155,6 +155,11 @@ struct RootView: View {
                         importIncomingCubeLUT(url)
                     }
                 }
+                if ext == "PFWORKFLOW" {
+                    Button("Import Workflow (.pfworkflow)") {
+                        importIncomingWorkflow(url)
+                    }
+                }
                 Button("Keep in Files → Inbox") {
                     keepIncomingInInbox(url)
                 }
@@ -236,6 +241,18 @@ struct RootView: View {
             navigation.incomingBannerMessage = "Imported “\(preset.name)” (\(preset.specBadge)) into LUT Library."
         } catch {
             navigation.incomingBannerMessage = "Could not import .cube preset: \(error.localizedDescription)"
+        }
+    }
+
+    private func importIncomingWorkflow(_ url: URL) {
+        navigation.incomingFileURL = nil
+        defer { cleanupIncomingIfTemporary(url) }
+        do {
+            let count = try WorkflowStore.shared.importWorkflowFile(from: url)
+            navigation.incomingBannerMessage = "Imported \(count) workflow\(count == 1 ? "" : "s") into PhotoForge Workflows."
+            navigation.showWorkflows = true
+        } catch {
+            navigation.incomingBannerMessage = "Could not import workflow: \(error.localizedDescription)"
         }
     }
 

@@ -167,6 +167,138 @@ final class WorkflowEngineTests: XCTestCase {
             XCTFail("Expected .needsAttention when backup gated by upstream error, got \(failedOutcome)")
         }
     }
+
+    @MainActor
+    func testConditionalEdgeBranchingRoutesByCondition() async throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("photoforge-wf-cond-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let sourcePhoto = tmp.appendingPathComponent("COND_TEST.png")
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 120, height: 80))
+        try renderer.pngData { ctx in
+            UIColor.systemOrange.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 120, height: 80))
+        }.write(to: sourcePhoto)
+
+        // Photo has rating 0 (unrated). Branch A requires 4★+ (should be skipped); Branch B is unconditional (should run).
+        LocalStore.prepare()
+        let branchADir = LocalStore.root.appendingPathComponent("WFCondA-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        let branchBDir = LocalStore.root.appendingPathComponent("WFCondB-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: branchADir)
+            try? FileManager.default.removeItem(at: branchBDir)
+        }
+
+        let startNode = WorkflowNode(label: "Start", step: .adjustments(WorkflowAdjustmentsConfig(includeExistingItemAdjustments: false)))
+        let exportHigh = WorkflowNode(label: "Export 4★+", step: .export(WorkflowExportConfig(variants: [WorkflowExportVariant(label: "High", format: .jpeg)])))
+        let saveHigh = WorkflowNode(label: "Save 4★+", step: .save(WorkflowSaveConfig(destinations: [.folder(location: .local, path: branchADir.path)])))
+        let exportAll = WorkflowNode(label: "Export All", step: .export(WorkflowExportConfig(variants: [WorkflowExportVariant(label: "All", format: .jpeg)])))
+        let saveAll = WorkflowNode(label: "Save All", step: .save(WorkflowSaveConfig(destinations: [.folder(location: .local, path: branchBDir.path)])))
+
+        let conditionalEdge = WorkflowEdge(
+            fromNodeID: startNode.id,
+            toNodeID: exportHigh.id,
+            condition: WorkflowFilterConfig(minRating: 4),
+            conditionLabel: "Keepers 4★+"
+        )
+        XCTAssertEqual(conditionalEdge.conditionBadge, "Keepers 4★+")
+
+        let workflow = WorkflowDefinition(
+            name: "Conditional Routing",
+            nodes: [startNode, exportHigh, saveHigh, exportAll, saveAll],
+            edges: [
+                conditionalEdge,
+                WorkflowEdge(fromNodeID: exportHigh.id, toNodeID: saveHigh.id),
+                WorkflowEdge(fromNodeID: startNode.id, toNodeID: exportAll.id),
+                WorkflowEdge(fromNodeID: exportAll.id, toNodeID: saveAll.id),
+            ]
+        )
+        XCTAssertFalse(workflow.isLinearRepresentable)
+
+        let outcome = await WorkflowEngine.shared.runSynchronously(workflow: workflow, inputURLs: [sourcePhoto])
+        if case .finished = outcome {
+            // expected
+        } else {
+            XCTFail("Expected .finished, got \(outcome)")
+        }
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: branchADir.path), "4★+ branch must not write for unrated photo")
+        let branchBFiles = try FileManager.default.contentsOfDirectory(atPath: branchBDir.path)
+        XCTAssertEqual(branchBFiles.count, 1)
+    }
+
+    @MainActor
+    func testDryRunPreviewWritesZeroFilesAndSkipsDenoiseByDefault() async throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("photoforge-wf-dryrun-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let sourcePhoto = tmp.appendingPathComponent("DRYRUN_CAR.png")
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 200, height: 150))
+        try renderer.pngData { ctx in
+            UIColor.systemTeal.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 200, height: 150))
+        }.write(to: sourcePhoto)
+
+        LocalStore.prepare()
+        let untouchedDir = LocalStore.root.appendingPathComponent("WFDryRunUntouched-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: untouchedDir) }
+
+        let steps: [(String, WorkflowStepConfig, Bool)] = [
+            ("Adjust", .adjustments(WorkflowAdjustmentsConfig(adjustments: PhotoAdjustments(exposureEV: 0.3), includeExistingItemAdjustments: false)), true),
+            ("Watermark", .watermark(WorkflowWatermarkConfig(text: "PREVIEW", position: .bottomRight)), true),
+            ("Rename", .rename(WorkflowRenameConfig(pattern: "DryRun_{seq}", sequenceStart: 1, sequenceDigits: 3)), true),
+            ("Export", .export(WorkflowExportConfig(variants: [WorkflowExportVariant(label: "Web", format: .jpeg, maxLongEdge: 120)])), true),
+            ("Save", .save(WorkflowSaveConfig(destinations: [.folder(location: .local, path: untouchedDir.path)])), true),
+            ("XMP", .writeMetadata(WorkflowMetadataConfig(setRating: 5, writeXMPSidecar: true)), true)
+        ]
+        let (nodes, edges) = WorkflowGraphValidator.buildLinearGraph(steps: steps)
+        let workflow = WorkflowDefinition(name: "Dry-Run Test", nodes: nodes, edges: edges)
+
+        let result = await WorkflowEngine.shared.dryRunPreview(
+            workflow: workflow,
+            sampleURL: sourcePhoto,
+            includeDenoise: false
+        )
+
+        XCTAssertTrue(result.warnings.isEmpty)
+        XCTAssertEqual(result.variants.count, 1)
+        XCTAssertEqual(result.variants[0].resolvedFilename, "DryRun_001.jpg")
+        XCTAssertNotNil(result.variants[0].previewImage)
+        XCTAssertFalse(result.variants[0].destinations.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: untouchedDir.path), "Dry-run must never write to destination folder")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sourcePhoto.deletingPathExtension().appendingPathExtension("xmp").path), "Dry-run must never write XMP sidecar")
+    }
+
+    @MainActor
+    func testWorkflowArchiveExportAndImportRoundTrip() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("photoforge-wf-archive-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let storeA = WorkflowStore(storageURL: tmp.appendingPathComponent("storeA.json"), seedTemplatesIfMissing: false)
+        let node1 = WorkflowNode(label: "Adjust", step: .adjustments(WorkflowAdjustmentsConfig()))
+        let node2 = WorkflowNode(label: "Export", step: .export(WorkflowExportConfig()))
+        let edge = WorkflowEdge(fromNodeID: node1.id, toNodeID: node2.id, condition: WorkflowFilterConfig(minRating: 3), conditionLabel: "3★+")
+        let wf = WorkflowDefinition(name: "Trackside Export", notes: "Shareable test", nodes: [node1, node2], edges: [edge])
+        storeA.save(wf)
+
+        let exportedURL = try storeA.exportWorkflowFile(wf)
+        defer { try? FileManager.default.removeItem(at: exportedURL.deletingLastPathComponent()) }
+        XCTAssertEqual(exportedURL.pathExtension, WorkflowArchiveDocument.fileExtension)
+
+        let storeB = WorkflowStore(storageURL: tmp.appendingPathComponent("storeB.json"), seedTemplatesIfMissing: false)
+        let importedCount = try storeB.importWorkflowFile(from: exportedURL)
+        XCTAssertEqual(importedCount, 1)
+        XCTAssertEqual(storeB.workflows.count, 1)
+        XCTAssertEqual(storeB.workflows[0].name, "Trackside Export")
+        XCTAssertEqual(storeB.workflows[0].edges.first?.condition?.minRating, 3)
+        XCTAssertEqual(storeB.workflows[0].edges.first?.conditionLabel, "3★+")
+    }
 }
 
 private final class LockedFlag: @unchecked Sendable {

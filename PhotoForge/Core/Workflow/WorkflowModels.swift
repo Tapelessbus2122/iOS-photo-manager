@@ -419,6 +419,73 @@ struct WorkflowEdge: Identifiable, Codable, Equatable, Hashable, Sendable {
     var fromNodeID: UUID
     var toNodeID: UUID
     var variantFilterID: UUID? = nil
+    var condition: WorkflowFilterConfig? = nil
+    var conditionLabel: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id, fromNodeID, toNodeID, variantFilterID, condition, conditionLabel
+    }
+
+    init(
+        id: UUID = UUID(),
+        fromNodeID: UUID,
+        toNodeID: UUID,
+        variantFilterID: UUID? = nil,
+        condition: WorkflowFilterConfig? = nil,
+        conditionLabel: String? = nil
+    ) {
+        self.id = id
+        self.fromNodeID = fromNodeID
+        self.toNodeID = toNodeID
+        self.variantFilterID = variantFilterID
+        self.condition = condition
+        self.conditionLabel = conditionLabel
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        fromNodeID = try c.decode(UUID.self, forKey: .fromNodeID)
+        toNodeID = try c.decode(UUID.self, forKey: .toNodeID)
+        variantFilterID = try c.decodeIfPresent(UUID.self, forKey: .variantFilterID)
+        condition = try c.decodeIfPresent(WorkflowFilterConfig.self, forKey: .condition)
+        conditionLabel = try c.decodeIfPresent(String.self, forKey: .conditionLabel)
+    }
+
+    var conditionBadge: String? {
+        if let label = conditionLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            return label
+        }
+        guard let cfg = condition else { return nil }
+        var parts: [String] = []
+        if cfg.rawOnly { parts.append("RAW") }
+        if cfg.minRating > 0 { parts.append("\(cfg.minRating)★+") }
+        if let color = cfg.requiredColorLabel { parts.append(color.title) }
+        if cfg.minISO > 0 { parts.append("ISO \(Int(cfg.minISO))+") }
+        return parts.isEmpty ? "Filtered" : parts.joined(separator: " · ")
+    }
+}
+
+struct WorkflowArchiveDocument: Codable, Equatable, Sendable {
+    static let formatIdentifier = "com.tapelessbus.photoforge.workflow"
+    static let currentSchemaVersion = 1
+
+    var format: String = Self.formatIdentifier
+    var schemaVersion: Int = Self.currentSchemaVersion
+    var exportedAt: Date = Date()
+    var workflows: [WorkflowDefinition]
+
+    func validate() throws {
+        guard format == Self.formatIdentifier else {
+            throw RemoteError.protocolError("This file is not a PhotoForge workflow (.pfworkflow).")
+        }
+        guard (1...Self.currentSchemaVersion).contains(schemaVersion) else {
+            throw RemoteError.protocolError("This workflow file version (\(schemaVersion)) is newer than this app supports.")
+        }
+        guard !workflows.isEmpty else {
+            throw RemoteError.protocolError("This workflow file does not contain any workflows.")
+        }
+    }
 }
 
 struct WorkflowDefinition: Identifiable, Codable, Equatable, Hashable, Sendable {
@@ -517,7 +584,7 @@ enum WorkflowGraphValidator {
             return nodes
         }
         guard !hasCycle(nodes: nodes, edges: edges) else { return nil }
-        if edges.contains(where: { $0.variantFilterID != nil }) { return nil }
+        if edges.contains(where: { $0.variantFilterID != nil || $0.condition != nil }) { return nil }
 
         let nodeIDs = Set(nodes.map(\.id))
         var inEdges: [UUID: [WorkflowEdge]] = [:]

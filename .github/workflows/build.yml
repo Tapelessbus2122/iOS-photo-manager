@@ -19,7 +19,7 @@ permissions:
   actions: read
 
 env:
-  VERSION: "1.15.1"
+  VERSION: "1.16.0"
 
 jobs:
   check:
@@ -347,5 +347,8 @@ jobs:
             - Camera Wi-Fi / FTP Live Ingest (on-device Wi-Fi / Personal Hotspot FTP & FTPS receiver with QR setup, P-256 .pem cert export, device-name default username, streaming SHA-256 deduplication, Pocket Mode keep-awake, timed background continuation, and debounced on-ingest Workflow triggers)
             - Video Clip Support across Files & Motorsport (.MP4/.MOV/.M4V/.MTS/.M2TS browsing with Sony M01.XML & S03.MP4 proxy/SUB companions, AVPlayer review with 1-frame step & 0.25x–2x slow-mo, full-resolution Frame Grab to JPEG/HEIF/PNG/16-bit TIFF with Workflow handoff, while keeping Denoise/LUT RAW-photo-only and excluding videos from sync)
             - iPhone <-> iPad Catalog Sync (Encrypted direct P2P Bonjour + Curve25519/HKDF/ChaChaPoly channel and optional SMB/SFTP/WebDAV NAS Hub mode, HLC per-field LWW conflict merging, 30-day Recently Deleted safety trash for synced photo tombstones, optional P2P-only Keychain credential transfer, and extended App Backup Snapshot support)
+            - Faster, low-memory Catalog Sync with persistent SHA-256 digest caching, 512 KB binary chunked P2P streaming, per-device Selective Sync ("Receive Originals" filter by rating, event, or metadata-only), and an in-app Camera QR Pairing Scanner
+            - Persistent LRU disk thumbnail cache (configurable 250 MB / 500 MB / 1 GB cap in Settings) with ±2 neighbor preview preloading in Photo Review & Motorsport Quick Review, plus shared Core ML CPU-fallback model caching for Background Denoise
+            - Workflow Power-Ups: conditional branching edges (rating, RAW-only, ISO, reject filters), live 1-photo Dry-Run Preview (zero disk writes, before/after toggle & step trace), and shareable `.pfworkflow` import/export with Open-In support
 
 

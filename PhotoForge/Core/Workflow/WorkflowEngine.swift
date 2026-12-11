@@ -1,6 +1,8 @@
+import CoreImage
 import CoreML
 import Foundation
 import ImageIO
+import UIKit
 import UserNotifications
 
 @MainActor
@@ -73,7 +75,9 @@ final class WorkflowStore: ObservableObject {
                 id: UUID(),
                 fromNodeID: idMap[edge.fromNodeID] ?? edge.fromNodeID,
                 toNodeID: idMap[edge.toNodeID] ?? edge.toNodeID,
-                variantFilterID: edge.variantFilterID
+                variantFilterID: edge.variantFilterID,
+                condition: edge.condition,
+                conditionLabel: edge.conditionLabel
             )
         }
         let copy = WorkflowDefinition(
@@ -121,6 +125,82 @@ final class WorkflowStore: ObservableObject {
             saveAll()
         }
         return addedOrUpdated
+    }
+
+    /// Exports one or more workflows as a shareable `.pfworkflow` JSON archive in a temporary file.
+    func exportWorkflowFile(_ workflow: WorkflowDefinition) throws -> URL {
+        try exportWorkflowsFile([workflow], suggestedName: workflow.name)
+    }
+
+    func exportWorkflowsFile(_ items: [WorkflowDefinition], suggestedName: String = "PhotoForge-Workflows") throws -> URL {
+        let archive = WorkflowArchiveDocument(
+            exportedAt: Date(),
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.16.0",
+            workflows: items
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(archive)
+
+        let slug = suggestedName
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: "-")
+        let fileName = (slug.isEmpty ? "workflow" : slug) + ".\(WorkflowArchiveDocument.fileExtension)"
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PhotoForge-Export-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent(fileName)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+
+    /// Imports a `.pfworkflow` (or raw JSON workflow) file, assigning fresh timestamps so imported copies
+    /// merge cleanly, and returns the number of workflows added or updated.
+    @discardableResult
+    func importWorkflowFile(from url: URL) throws -> Int {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+
+        let data = try Data(contentsOf: url)
+        let iso = JSONDecoder()
+        iso.dateDecodingStrategy = .iso8601
+        let plain = JSONDecoder()
+
+        let decodedWorkflows: [WorkflowDefinition]
+        if let archive = (try? iso.decode(WorkflowArchiveDocument.self, from: data)) ?? (try? plain.decode(WorkflowArchiveDocument.self, from: data)) {
+            try archive.validate()
+            decodedWorkflows = archive.workflows
+        } else if let list = (try? iso.decode([WorkflowDefinition].self, from: data)) ?? (try? plain.decode([WorkflowDefinition].self, from: data)), !list.isEmpty {
+            decodedWorkflows = list
+        } else if let single = (try? iso.decode(WorkflowDefinition.self, from: data)) ?? (try? plain.decode(WorkflowDefinition.self, from: data)) {
+            decodedWorkflows = [single]
+        } else {
+            throw RemoteError.protocolError("File is not a valid PhotoForge workflow (.pfworkflow).")
+        }
+
+        // Validate DAG acyclicity for each imported workflow and assign fresh IDs if an identical ID already exists with different content.
+        var normalized: [WorkflowDefinition] = []
+        for var wf in decodedWorkflows {
+            guard WorkflowGraphValidator.topologicalOrder(nodes: wf.nodes, edges: wf.edges) != nil else {
+                throw RemoteError.protocolError("Workflow “\(wf.name)” contains a cycle and cannot be imported.")
+            }
+            if let existing = workflows.first(where: { $0.id == wf.id }) {
+                if existing.nodes != wf.nodes || existing.edges != wf.edges || existing.name != wf.name {
+                    wf.id = UUID()
+                    wf.name = "\(wf.name) (Imported)"
+                }
+            }
+            wf.updatedAt = Date()
+            normalized.append(wf)
+        }
+
+        let count = mergeImported(normalized)
+        for wf in normalized {
+            CatalogSyncEngine.shared.recordLocalChange(entityKind: .workflow, entityKey: wf.id.uuidString)
+        }
+        return max(count, normalized.count)
     }
 
     func replaceAll(_ updated: [WorkflowDefinition]) {
@@ -427,6 +507,9 @@ final class WorkflowEngine: ObservableObject {
                     guard !outgoingPackets.isEmpty else { continue }
                     for edge in outgoing[node.id] ?? [] {
                         for packet in outgoingPackets {
+                            if let condition = edge.condition, !passesFilter(condition, packet: packet) {
+                                continue
+                            }
                             if let filterID = edge.variantFilterID {
                                 let matched = packet.artifacts.filter { $0.variantID == filterID }
                                 guard !matched.isEmpty else { continue }
@@ -1052,4 +1135,534 @@ final class WorkflowEngine: ObservableObject {
         )
         UNUserNotificationCenter.current().add(request)
     }
+
+    // MARK: - Live 1-Photo Dry-Run Preview
+
+    /// Simulates a workflow on a single sample photo without writing to Files, Photos, NAS, XMP, or Backups.
+    /// Full-resolution AI Denoise is skipped by default (`includeDenoise == false`) for instant feedback.
+    func dryRunPreview(
+        workflow: WorkflowDefinition,
+        sampleURL: URL,
+        eventID: UUID? = nil,
+        sessionID: UUID? = nil,
+        includeDenoise: Bool = false
+    ) async -> WorkflowDryRunResult {
+        let startedAt = Date()
+        var traces: [WorkflowDryRunStepTrace] = []
+        var warnings: [String] = []
+        var denoiseSkipped = false
+
+        let basePreview = await Thumbnails.load(url: sampleURL, maxPixel: 1200)
+
+        guard let orderedNodes = WorkflowGraphValidator.topologicalOrder(nodes: workflow.nodes, edges: workflow.edges) else {
+            warnings.append("Workflow “\(workflow.name)” contains a cycle and cannot run.")
+            return WorkflowDryRunResult(
+                sampleURL: sampleURL,
+                originalPreview: basePreview,
+                variants: [],
+                traces: traces,
+                warnings: warnings,
+                denoiseWasSkippedForSpeed: false,
+                elapsedSeconds: Date().timeIntervalSince(startedAt)
+            )
+        }
+
+        var outgoing: [UUID: [WorkflowEdge]] = [:]
+        var inDegree: [UUID: Int] = Dictionary(uniqueKeysWithValues: orderedNodes.map { ($0.id, 0) })
+        let nodeIDs = Set(orderedNodes.map(\.id))
+        let nodesByID = Dictionary(uniqueKeysWithValues: orderedNodes.map { ($0.id, $0) })
+        for edge in workflow.edges where nodeIDs.contains(edge.fromNodeID) && nodeIDs.contains(edge.toNodeID) {
+            outgoing[edge.fromNodeID, default: []].append(edge)
+            inDegree[edge.toNodeID, default: 0] += 1
+        }
+        let rootNodeIDs = Set(orderedNodes.filter { (inDegree[$0.id] ?? 0) == 0 }.map(\.id))
+
+        let initialPacket = makeInitialPacket(
+            for: sampleURL,
+            sequence: 1,
+            eventID: eventID,
+            sessionID: sessionID
+        )
+        var packetsByNode: [UUID: [WorkflowBranchPacket]] = [:]
+        for rootID in rootNodeIDs {
+            packetsByNode[rootID] = [initialPacket]
+        }
+
+        var variantPreviews: [WorkflowDryRunVariantPreview] = []
+        var variantIndexByID: [UUID: Int] = [:]
+        var tempURLsToCleanup: [URL] = []
+        defer {
+            for tempURL in tempURLsToCleanup {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
+        }
+
+        for node in orderedNodes {
+            let incomingPackets = packetsByNode[node.id] ?? []
+            guard !incomingPackets.isEmpty else { continue }
+
+            if !node.isEnabled {
+                traces.append(WorkflowDryRunStepTrace(
+                    nodeID: node.id,
+                    label: node.label,
+                    stepKind: node.step.kind.title,
+                    status: .skippedDisabled,
+                    detail: "Disabled step — passed through unchanged."
+                ))
+                for edge in outgoing[node.id] ?? [] {
+                    for packet in incomingPackets {
+                        if let cond = edge.condition, !passesFilter(cond, packet: packet) { continue }
+                        packetsByNode[edge.toNodeID, default: []].append(packet)
+                    }
+                }
+                continue
+            }
+
+            var outgoingPackets: [WorkflowBranchPacket] = []
+
+            for packet in incomingPackets {
+                var next = packet
+                let ext = packet.workingURL.pathExtension.uppercased()
+                let isVideo = Self.videoExtensions.contains(ext)
+
+                switch node.step {
+                case .filter(let cfg):
+                    let filterSummary = WorkflowStepConfig.filter(cfg).summary
+                    if passesFilter(cfg, packet: packet) {
+                        traces.append(WorkflowDryRunStepTrace(
+                            nodeID: node.id,
+                            label: node.label,
+                            stepKind: node.step.kind.title,
+                            status: .executed,
+                            detail: "Matched filter (\(filterSummary))."
+                        ))
+                        outgoingPackets.append(next)
+                    } else {
+                        traces.append(WorkflowDryRunStepTrace(
+                            nodeID: node.id,
+                            label: node.label,
+                            stepKind: node.step.kind.title,
+                            status: .filteredOut,
+                            detail: "Did not match filter (\(filterSummary)) — branch stopped."
+                        ))
+                    }
+
+                case .denoise(let cfg):
+                    if isVideo || !ImportedFileStore.denoisableExtensions.contains(ext) {
+                        traces.append(WorkflowDryRunStepTrace(
+                            nodeID: node.id,
+                            label: node.label,
+                            stepKind: node.step.kind.title,
+                            status: .simulated,
+                            detail: "Non-RAW input — denoise step skipped."
+                        ))
+                        outgoingPackets.append(next)
+                    } else if !includeDenoise {
+                        denoiseSkipped = true
+                        traces.append(WorkflowDryRunStepTrace(
+                            nodeID: node.id,
+                            label: node.label,
+                            stepKind: node.step.kind.title,
+                            status: .skippedFastMode,
+                            detail: "Skipped \(cfg.model.title) (\(Int(cfg.strength * 100))%) for fast preview. Enable “Include Full Denoise” to run AI denoise."
+                        ))
+                        outgoingPackets.append(next)
+                    } else {
+                        do {
+                            let denoisedURL = FileManager.default.temporaryDirectory
+                                .appendingPathComponent("PhotoForge-WFDryRun-\(UUID().uuidString)")
+                                .appendingPathExtension("dng")
+                            tempURLsToCleanup.append(denoisedURL)
+                            let settings = DenoiseSettings(strength: cfg.strength, isoOverride: cfg.isoOverride)
+                            let srcURL = packet.workingURL
+                            try await Task.detached(priority: .userInitiated) {
+                                try DenoisePipeline.process(
+                                    url: srcURL,
+                                    model: cfg.model,
+                                    destination: denoisedURL,
+                                    computeUnits: .cpuAndNeuralEngine,
+                                    settings: settings,
+                                    xmpData: nil,
+                                    progress: { _ in },
+                                    isCancelled: { Task.isCancelled }
+                                )
+                            }.value
+                            next.workingURL = denoisedURL
+                            next.workingIsTemporary = true
+                            traces.append(WorkflowDryRunStepTrace(
+                                nodeID: node.id,
+                                label: node.label,
+                                stepKind: node.step.kind.title,
+                                status: .executed,
+                                detail: "Ran \(cfg.model.title) (\(Int(cfg.strength * 100))%) in memory/temp."
+                            ))
+                            outgoingPackets.append(next)
+                        } catch {
+                            warnings.append("Denoise failed: \(error.localizedDescription)")
+                            traces.append(WorkflowDryRunStepTrace(
+                                nodeID: node.id,
+                                label: node.label,
+                                stepKind: node.step.kind.title,
+                                status: .error,
+                                detail: error.localizedDescription
+                            ))
+                            outgoingPackets.append(next)
+                        }
+                    }
+
+                case .adjustments(let cfg):
+                    if isVideo {
+                        traces.append(WorkflowDryRunStepTrace(
+                            nodeID: node.id,
+                            label: node.label,
+                            stepKind: node.step.kind.title,
+                            status: .simulated,
+                            detail: "Video clip — adjustments skipped."
+                        ))
+                        outgoingPackets.append(next)
+                        continue
+                    }
+                    var merged = cfg.adjustments
+                    if cfg.includeExistingItemAdjustments {
+                        let remoteItem = RemoteItem(
+                            name: packet.sourceURL.lastPathComponent,
+                            path: packet.sourceURL.path,
+                            isDirectory: false,
+                            size: 0,
+                            modified: nil
+                        )
+                        if let saved = PhotoAnnotationStore.annotation(for: remoteItem, in: .local).adjustments {
+                            merged = saved
+                        }
+                    }
+                    if let explicitLut = cfg.lutID {
+                        merged.lutID = explicitLut
+                        merged.lutIntensity = cfg.lutIntensity
+                    }
+                    next.adjustments = merged
+                    let lutNote = merged.lutID.flatMap { id in
+                        CubeLUTRuntimeResolver.shared.presetName(for: id)
+                    }.map { " + LUT “\($0)”" } ?? ""
+                    traces.append(WorkflowDryRunStepTrace(
+                        nodeID: node.id,
+                        label: node.label,
+                        stepKind: node.step.kind.title,
+                        status: .executed,
+                        detail: "Applied adjustments\(lutNote)."
+                    ))
+                    outgoingPackets.append(next)
+
+                case .watermark(let cfg):
+                    next.watermark = cfg
+                    traces.append(WorkflowDryRunStepTrace(
+                        nodeID: node.id,
+                        label: node.label,
+                        stepKind: node.step.kind.title,
+                        status: .executed,
+                        detail: "Staged watermark “\(cfg.text)” (\(cfg.position.title))."
+                    ))
+                    outgoingPackets.append(next)
+
+                case .rename(let cfg):
+                    var tokens = packet.renameTokens
+                    tokens.sequence = max(1, cfg.sequenceStart)
+                    tokens.sequenceDigits = cfg.sequenceDigits
+                    let stem = WorkflowGraphValidator.resolveRenameTemplate(cfg.pattern, tokens: tokens)
+                    next.renamedStem = stem
+                    next.artifacts = packet.artifacts.map { art in
+                        var copy = art
+                        let variantSuffix = packet.artifacts.count > 1
+                            ? "_\(Self.sanitizedSlug(art.variantLabel))"
+                            : ""
+                        copy.filename = "\(stem)\(variantSuffix).\(art.format.fileExtension)"
+                        if let vid = art.variantID, let idx = variantIndexByID[vid] {
+                            variantPreviews[idx].resolvedFilename = copy.filename
+                        }
+                        return copy
+                    }
+                    traces.append(WorkflowDryRunStepTrace(
+                        nodeID: node.id,
+                        label: node.label,
+                        stepKind: node.step.kind.title,
+                        status: .executed,
+                        detail: "Resolved filename stem → “\(stem)”."
+                    ))
+                    outgoingPackets.append(next)
+
+                case .export(let cfg):
+                    if isVideo {
+                        traces.append(WorkflowDryRunStepTrace(
+                            nodeID: node.id,
+                            label: node.label,
+                            stepKind: node.step.kind.title,
+                            status: .simulated,
+                            detail: "Video clip — still image export skipped."
+                        ))
+                        outgoingPackets.append(next)
+                        continue
+                    }
+                    let workingPreview: UIImage?
+                    if packet.workingURL.standardizedFileURL == sampleURL.standardizedFileURL {
+                        workingPreview = basePreview
+                    } else {
+                        workingPreview = await Thumbnails.load(url: packet.workingURL, maxPixel: 1200) ?? basePreview
+                    }
+                    let lutCube = packet.adjustments.lutID.flatMap { CubeLUTRuntimeResolver.shared.preparedCube(for: $0) }
+                    var generated: [WorkflowExportedArtifact] = []
+
+                    for variant in cfg.variants {
+                        var tokens = packet.renameTokens
+                        tokens.variantLabel = Self.sanitizedSlug(variant.label)
+                        let baseStem = packet.renamedStem ?? tokens.originalStem
+                        let suffix = cfg.variants.count > 1 ? "_\(Self.sanitizedSlug(variant.label))" : ""
+                        let outName = "\(baseStem)\(suffix).\(variant.format.fileExtension)"
+                        let activeWM = variant.watermarkOverride ?? packet.watermark
+                        let rendered = Self.renderDryRunPreviewImage(
+                            baseImage: workingPreview,
+                            adjustments: packet.adjustments,
+                            lutCube: lutCube,
+                            watermark: activeWM,
+                            maxLongEdge: variant.maxLongEdge
+                        )
+                        generated.append(WorkflowExportedArtifact(
+                            variantID: variant.id,
+                            variantLabel: variant.label,
+                            url: packet.workingURL,
+                            filename: outName,
+                            format: variant.format,
+                            isTemporary: false
+                        ))
+                        let previewEntry = WorkflowDryRunVariantPreview(
+                            variantLabel: variant.label,
+                            format: variant.format,
+                            resolvedFilename: outName,
+                            destinations: [],
+                            previewImage: rendered
+                        )
+                        variantIndexByID[variant.id] = variantPreviews.count
+                        variantPreviews.append(previewEntry)
+                    }
+                    next.artifacts = generated
+                    traces.append(WorkflowDryRunStepTrace(
+                        nodeID: node.id,
+                        label: node.label,
+                        stepKind: node.step.kind.title,
+                        status: .executed,
+                        detail: "Rendered \(cfg.variants.count) preview variant\(cfg.variants.count == 1 ? "" : "s") in memory."
+                    ))
+                    outgoingPackets.append(next)
+
+                case .save(let cfg):
+                    let destTitles = cfg.destinations.map(\.title)
+                    if packet.artifacts.isEmpty {
+                        let fallbackName = Self.resolvedSaveFilename(for: packet)
+                        let lutCube = packet.adjustments.lutID.flatMap { CubeLUTRuntimeResolver.shared.preparedCube(for: $0) }
+                        let rendered = Self.renderDryRunPreviewImage(
+                            baseImage: basePreview,
+                            adjustments: packet.adjustments,
+                            lutCube: lutCube,
+                            watermark: packet.watermark,
+                            maxLongEdge: nil
+                        )
+                        variantPreviews.append(WorkflowDryRunVariantPreview(
+                            variantLabel: "Original",
+                            format: .dng,
+                            resolvedFilename: fallbackName,
+                            destinations: destTitles,
+                            previewImage: rendered
+                        ))
+                    } else {
+                        let wanted = Set(cfg.selectedVariantIDs)
+                        for art in packet.artifacts {
+                            if !wanted.isEmpty, let vid = art.variantID, !wanted.contains(vid) { continue }
+                            if let vid = art.variantID, let idx = variantIndexByID[vid] {
+                                for title in destTitles where !variantPreviews[idx].destinations.contains(title) {
+                                    variantPreviews[idx].destinations.append(title)
+                                }
+                            }
+                        }
+                    }
+                    traces.append(WorkflowDryRunStepTrace(
+                        nodeID: node.id,
+                        label: node.label,
+                        stepKind: node.step.kind.title,
+                        status: .simulated,
+                        detail: "Would save to: \(destTitles.isEmpty ? "None" : destTitles.joined(separator: ", ")) (no files written)."
+                    ))
+                    outgoingPackets.append(next)
+
+                case .writeMetadata(let cfg):
+                    var parts: [String] = []
+                    if let r = cfg.setRating { parts.append("rating \(r)★") }
+                    if cfg.writeXMPSidecar { parts.append("XMP sidecar") }
+                    if !cfg.appendKeywords.isEmpty { parts.append("\(cfg.appendKeywords.count) keywords") }
+                    traces.append(WorkflowDryRunStepTrace(
+                        nodeID: node.id,
+                        label: node.label,
+                        stepKind: node.step.kind.title,
+                        status: .simulated,
+                        detail: "Would write \(parts.isEmpty ? "metadata" : parts.joined(separator: ", ")) (no files written)."
+                    ))
+                    outgoingPackets.append(next)
+
+                case .backup(let cfg):
+                    traces.append(WorkflowDryRunStepTrace(
+                        nodeID: node.id,
+                        label: node.label,
+                        stepKind: node.step.kind.title,
+                        status: .simulated,
+                        detail: "Would run backup (\(WorkflowStepConfig.backup(cfg).summary)) — skipped in dry-run."
+                    ))
+                    outgoingPackets.append(next)
+
+                case .notify(let cfg):
+                    traces.append(WorkflowDryRunStepTrace(
+                        nodeID: node.id,
+                        label: node.label,
+                        stepKind: node.step.kind.title,
+                        status: .simulated,
+                        detail: "Would send notification “\(cfg.title)” — skipped in dry-run."
+                    ))
+                    outgoingPackets.append(next)
+                }
+            }
+
+            guard !outgoingPackets.isEmpty else { continue }
+            for edge in outgoing[node.id] ?? [] {
+                for packet in outgoingPackets {
+                    if let cond = edge.condition, !passesFilter(cond, packet: packet) {
+                        let targetName = nodesByID[edge.toNodeID]?.label ?? "Next Step"
+                        let badge = edge.conditionBadge ?? WorkflowStepConfig.filter(cond).summary
+                        traces.append(WorkflowDryRunStepTrace(
+                            nodeID: edge.toNodeID,
+                            label: "Branch → \(targetName)",
+                            stepKind: "Condition",
+                            status: .filteredOut,
+                            detail: "Skipped branch (\(badge)) — sample did not match."
+                        ))
+                        continue
+                    }
+                    if let filterID = edge.variantFilterID {
+                        let matched = packet.artifacts.filter { $0.variantID == filterID }
+                        guard !matched.isEmpty else { continue }
+                        var filteredPacket = packet
+                        filteredPacket.artifacts = matched
+                        packetsByNode[edge.toNodeID, default: []].append(filteredPacket)
+                    } else {
+                        packetsByNode[edge.toNodeID, default: []].append(packet)
+                    }
+                }
+            }
+        }
+
+        // If the workflow had no Export or Save step, still render an adjusted preview if adjustments/watermark changed.
+        if variantPreviews.isEmpty, let basePreview {
+            let finalPacket = orderedNodes.reversed().compactMap { packetsByNode[$0.id]?.first }.first ?? initialPacket
+            let lutCube = finalPacket.adjustments.lutID.flatMap { CubeLUTRuntimeResolver.shared.preparedCube(for: $0) }
+            let rendered = Self.renderDryRunPreviewImage(
+                baseImage: basePreview,
+                adjustments: finalPacket.adjustments,
+                lutCube: lutCube,
+                watermark: finalPacket.watermark,
+                maxLongEdge: nil
+            )
+            variantPreviews.append(WorkflowDryRunVariantPreview(
+                variantLabel: "Preview",
+                format: .jpeg,
+                resolvedFilename: Self.resolvedSaveFilename(for: finalPacket),
+                destinations: [],
+                previewImage: rendered
+            ))
+        }
+
+        return WorkflowDryRunResult(
+            sampleURL: sampleURL,
+            originalPreview: basePreview,
+            variants: variantPreviews,
+            traces: traces,
+            warnings: warnings,
+            denoiseWasSkippedForSpeed: denoiseSkipped,
+            elapsedSeconds: Date().timeIntervalSince(startedAt)
+        )
+    }
+
+    private static func renderDryRunPreviewImage(
+        baseImage: UIImage?,
+        adjustments: PhotoAdjustments,
+        lutCube: PreparedColorCube?,
+        watermark: WorkflowWatermarkConfig?,
+        maxLongEdge: Int?
+    ) -> UIImage? {
+        guard let baseImage else { return nil }
+        guard var ciImage = CIImage(image: baseImage) else { return baseImage }
+        if !adjustments.isIdentity || lutCube != nil {
+            ciImage = PhotoAdjustmentRenderer.apply(adjustments, to: ciImage, lutCube: lutCube)
+        }
+        if let watermark {
+            ciImage = WatermarkRenderer.apply(watermark, to: ciImage)
+        }
+        if let maxEdge = maxLongEdge, maxEdge > 0 {
+            let capped = CGFloat(min(maxEdge, 1200))
+            let extent = ciImage.extent
+            let longSide = max(extent.width, extent.height)
+            if longSide > capped, longSide > 0 {
+                let scale = capped / longSide
+                ciImage = ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            }
+        }
+        let extent = ciImage.extent
+        guard extent.width > 0, extent.height > 0,
+              let cgImage = PhotoAdjustmentRenderer.context.createCGImage(ciImage, from: extent) else {
+            return baseImage
+        }
+        return UIImage(cgImage: cgImage)
+    }
+}
+
+enum WorkflowDryRunStepStatus: String, Sendable {
+    case executed
+    case simulated
+    case filteredOut
+    case skippedDisabled
+    case skippedFastMode
+    case error
+
+    var symbolName: String {
+        switch self {
+        case .executed: return "checkmark.circle.fill"
+        case .simulated: return "eye.circle.fill"
+        case .filteredOut: return "line.3.horizontal.decrease.circle"
+        case .skippedDisabled: return "pause.circle"
+        case .skippedFastMode: return "bolt.circle.fill"
+        case .error: return "exclamationmark.triangle.fill"
+        }
+    }
+}
+
+struct WorkflowDryRunStepTrace: Identifiable, Sendable {
+    let id = UUID()
+    let nodeID: UUID
+    let label: String
+    let stepKind: String
+    let status: WorkflowDryRunStepStatus
+    let detail: String
+}
+
+struct WorkflowDryRunVariantPreview: Identifiable {
+    let id = UUID()
+    let variantLabel: String
+    let format: WorkflowExportFormat
+    var resolvedFilename: String
+    var destinations: [String]
+    let previewImage: UIImage?
+}
+
+struct WorkflowDryRunResult {
+    let sampleURL: URL
+    let originalPreview: UIImage?
+    let variants: [WorkflowDryRunVariantPreview]
+    let traces: [WorkflowDryRunStepTrace]
+    let warnings: [String]
+    let denoiseWasSkippedForSpeed: Bool
+    let elapsedSeconds: Double
 }
