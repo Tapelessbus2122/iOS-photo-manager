@@ -191,11 +191,11 @@ final class WorkflowEngineTests: XCTestCase {
             try? FileManager.default.removeItem(at: branchBDir)
         }
 
-        let startNode = WorkflowNode(label: "Start", step: .adjustments(WorkflowAdjustmentsConfig(includeExistingItemAdjustments: false)))
-        let exportHigh = WorkflowNode(label: "Export 4★+", step: .export(WorkflowExportConfig(variants: [WorkflowExportVariant(label: "High", format: .jpeg)])))
-        let saveHigh = WorkflowNode(label: "Save 4★+", step: .save(WorkflowSaveConfig(destinations: [.folder(location: .local, path: branchADir.path)])))
-        let exportAll = WorkflowNode(label: "Export All", step: .export(WorkflowExportConfig(variants: [WorkflowExportVariant(label: "All", format: .jpeg)])))
-        let saveAll = WorkflowNode(label: "Save All", step: .save(WorkflowSaveConfig(destinations: [.folder(location: .local, path: branchBDir.path)])))
+        let startNode = WorkflowNode(label: "Start", step: .adjustments(WorkflowAdjustmentsConfig(includeExistingItemAdjustments: false)), positionX: 100, positionY: 100)
+        let exportHigh = WorkflowNode(label: "Export 4★+", step: .export(WorkflowExportConfig(variants: [WorkflowExportVariant(label: "High", format: .jpeg)])), positionX: 300, positionY: 60)
+        let saveHigh = WorkflowNode(label: "Save 4★+", step: .save(WorkflowSaveConfig(destinations: [.folder(location: .local, path: branchADir.path)])), positionX: 500, positionY: 60)
+        let exportAll = WorkflowNode(label: "Export All", step: .export(WorkflowExportConfig(variants: [WorkflowExportVariant(label: "All", format: .jpeg)])), positionX: 300, positionY: 160)
+        let saveAll = WorkflowNode(label: "Save All", step: .save(WorkflowSaveConfig(destinations: [.folder(location: .local, path: branchBDir.path)])), positionX: 500, positionY: 160)
 
         let conditionalEdge = WorkflowEdge(
             fromNodeID: startNode.id,
@@ -253,7 +253,7 @@ final class WorkflowEngineTests: XCTestCase {
             ("Rename", .rename(WorkflowRenameConfig(pattern: "DryRun_{seq}", sequenceStart: 1, sequenceDigits: 3)), true),
             ("Export", .export(WorkflowExportConfig(variants: [WorkflowExportVariant(label: "Web", format: .jpeg, maxLongEdge: 120)])), true),
             ("Save", .save(WorkflowSaveConfig(destinations: [.folder(location: .local, path: untouchedDir.path)])), true),
-            ("XMP", .writeMetadata(WorkflowMetadataConfig(setRating: 5, writeXMPSidecar: true)), true)
+            ("XMP", .writeMetadata(WorkflowMetadataConfig(writeXMPSidecar: true, setRating: 5)), true)
         ]
         let (nodes, edges) = WorkflowGraphValidator.buildLinearGraph(steps: steps)
         let workflow = WorkflowDefinition(name: "Dry-Run Test", nodes: nodes, edges: edges)
@@ -281,8 +281,8 @@ final class WorkflowEngineTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tmp) }
 
         let storeA = WorkflowStore(storageURL: tmp.appendingPathComponent("storeA.json"), seedTemplatesIfMissing: false)
-        let node1 = WorkflowNode(label: "Adjust", step: .adjustments(WorkflowAdjustmentsConfig()))
-        let node2 = WorkflowNode(label: "Export", step: .export(WorkflowExportConfig()))
+        let node1 = WorkflowNode(label: "Adjust", step: .adjustments(WorkflowAdjustmentsConfig()), positionX: 100, positionY: 100)
+        let node2 = WorkflowNode(label: "Export", step: .export(WorkflowExportConfig()), positionX: 300, positionY: 100)
         let edge = WorkflowEdge(fromNodeID: node1.id, toNodeID: node2.id, condition: WorkflowFilterConfig(minRating: 3), conditionLabel: "3★+")
         let wf = WorkflowDefinition(name: "Trackside Export", notes: "Shareable test", nodes: [node1, node2], edges: [edge])
         storeA.save(wf)
