@@ -331,7 +331,7 @@ final class CatalogSyncTests: XCTestCase {
         let cache1 = SyncDigestCache(storageURL: cacheURL)
         let sha1 = try cache1.sha256(for: photoURL)
         XCTAssertEqual(sha1, FileDigest.sha256(dataV1))
-        cache1.flushIfDirty()
+        cache1.persistIfDirty()
 
         // Reload from disk and confirm cache entry persisted
         let cache2 = SyncDigestCache(storageURL: cacheURL)
@@ -354,24 +354,23 @@ final class CatalogSyncTests: XCTestCase {
         let relEventB = "\(eventB.uuidString)/\(UUID().uuidString)/DSC0002.ARW"
 
         let allPolicy = SyncReceiveOriginalsPolicy(scope: .allPhotos, excludeRejected: true)
-        XCTAssertTrue(allPolicy.shouldDownloadOriginal(relativePath: relEventA, rating: 0, isRejected: false, eventID: eventA))
-        XCTAssertFalse(allPolicy.shouldDownloadOriginal(relativePath: relEventA, rating: 5, isRejected: true, eventID: eventA))
+        XCTAssertTrue(allPolicy.shouldDownloadOriginal(relativePath: relEventA, eventID: eventA, rating: 0, isRejected: false))
+        XCTAssertFalse(allPolicy.shouldDownloadOriginal(relativePath: relEventA, eventID: eventA, rating: 5, isRejected: true))
 
         let metadataOnly = SyncReceiveOriginalsPolicy(scope: .metadataOnly, excludeRejected: false)
-        XCTAssertFalse(metadataOnly.shouldDownloadOriginal(relativePath: relEventA, rating: 5, isRejected: false, eventID: eventA))
+        XCTAssertFalse(metadataOnly.shouldDownloadOriginal(relativePath: relEventA, eventID: eventA, rating: 5, isRejected: false))
 
-        let keepers4 = SyncReceiveOriginalsPolicy(scope: .minRating4, excludeRejected: true)
-        XCTAssertFalse(keepers4.shouldDownloadOriginal(relativePath: relEventA, rating: 3, isRejected: false, eventID: eventA))
-        XCTAssertTrue(keepers4.shouldDownloadOriginal(relativePath: relEventA, rating: 4, isRejected: false, eventID: eventA))
-        XCTAssertTrue(keepers4.shouldDownloadOriginal(relativePath: relEventA, rating: 5, isRejected: false, eventID: eventA))
+        let keepers4 = SyncReceiveOriginalsPolicy(scope: .minRating(4), excludeRejected: true)
+        XCTAssertFalse(keepers4.shouldDownloadOriginal(relativePath: relEventA, eventID: eventA, rating: 3, isRejected: false))
+        XCTAssertTrue(keepers4.shouldDownloadOriginal(relativePath: relEventA, eventID: eventA, rating: 4, isRejected: false))
+        XCTAssertTrue(keepers4.shouldDownloadOriginal(relativePath: relEventA, eventID: eventA, rating: 5, isRejected: false))
 
         let selectedEvents = SyncReceiveOriginalsPolicy(
-            scope: .selectedEvents,
-            selectedEventIDs: [eventA],
+            scope: .selectedEvents([eventA]),
             excludeRejected: true
         )
-        XCTAssertTrue(selectedEvents.shouldDownloadOriginal(relativePath: relEventA, rating: 1, isRejected: false, eventID: eventA))
-        XCTAssertFalse(selectedEvents.shouldDownloadOriginal(relativePath: relEventB, rating: 5, isRejected: false, eventID: eventB))
+        XCTAssertTrue(selectedEvents.shouldDownloadOriginal(relativePath: relEventA, eventID: eventA, rating: 1, isRejected: false))
+        XCTAssertFalse(selectedEvents.shouldDownloadOriginal(relativePath: relEventB, eventID: eventB, rating: 5, isRejected: false))
     }
 
     @MainActor
