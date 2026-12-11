@@ -194,9 +194,10 @@ final class ThumbnailDiskCache: @unchecked Sendable {
 
     private func makeCacheKey(for url: URL, maxPixel: Int) -> String {
         let stdPath = url.standardizedFileURL.path
-        let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-        let size = Int64(vals?.fileSize ?? 0)
-        let modMillis = Int64(((vals?.contentModificationDate?.timeIntervalSince1970 ?? 0) * 1000).rounded())
+        let attrs = try? FileManager.default.attributesOfItem(atPath: stdPath)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let modDate = attrs?[.modificationDate] as? Date
+        let modMillis = Int64(((modDate?.timeIntervalSince1970 ?? 0) * 1000).rounded())
         let raw = "\(stdPath)|\(maxPixel)|\(size)|\(modMillis)"
         let digest = SHA256.hash(data: Data(raw.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()

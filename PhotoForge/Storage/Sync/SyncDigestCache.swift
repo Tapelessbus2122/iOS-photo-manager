@@ -95,9 +95,10 @@ final class SyncDigestCache: @unchecked Sendable {
 
     func sha256(for url: URL) throws -> String {
         let stdPath = url.standardizedFileURL.path
-        let values = try url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-        let size = Int64(values.fileSize ?? 0)
-        let modMillis = Int64(((values.contentModificationDate?.timeIntervalSince1970 ?? 0) * 1000).rounded())
+        let attrs = try FileManager.default.attributesOfItem(atPath: stdPath)
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let modDate = attrs[.modificationDate] as? Date
+        let modMillis = Int64(((modDate?.timeIntervalSince1970 ?? 0) * 1000).rounded())
 
         lock.lock()
         if let cached = entries[stdPath],
@@ -119,11 +120,12 @@ final class SyncDigestCache: @unchecked Sendable {
 
     func record(url: URL, sha256: String) {
         let stdPath = url.standardizedFileURL.path
-        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) else {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: stdPath) else {
             return
         }
-        let size = Int64(values.fileSize ?? 0)
-        let modMillis = Int64(((values.contentModificationDate?.timeIntervalSince1970 ?? 0) * 1000).rounded())
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let modDate = attrs[.modificationDate] as? Date
+        let modMillis = Int64(((modDate?.timeIntervalSince1970 ?? 0) * 1000).rounded())
         lock.lock()
         entries[stdPath] = Entry(fileSize: size, modifiedMillis: modMillis, sha256: sha256)
         isDirty = true
