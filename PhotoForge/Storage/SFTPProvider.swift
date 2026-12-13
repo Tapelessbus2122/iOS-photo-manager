@@ -4,6 +4,30 @@ import Foundation
 import NIO
 import NIOSSH
 
+extension NIOSSHError: @retroactive LocalizedError {
+    public var errorDescription: String? {
+        switch type {
+        case .keyExchangeNegotiationFailure:
+            return "SSH algorithm negotiation failed. The SFTP server may require different or legacy SSH algorithms. Update the server’s SSH configuration or enable a compatible algorithm. (\(description))"
+        case .unsupportedVersion:
+            return "The server offered an unsupported SSH version. \(description)"
+        case .invalidSSHMessage, .invalidPacketFormat, .protocolViolation:
+            return "SSH protocol error. Check that the configured port is an SSH/SFTP service (usually port 22), not FTP or FTPS. \(description)"
+        case .channelSetupRejected:
+            return "The SSH server rejected the SFTP channel. \(description)"
+        case .tcpShutdown:
+            return "The SSH server closed the connection. \(description)"
+        case .invalidUserAuthSignature:
+            return "SSH private-key authentication failed. Check that the public key is authorized for this username. \(description)"
+        default:
+            // NIOSSHError is a struct, so Foundation's default bridge reports the
+            // unhelpful "NIOSSHError error 1" for every failure. Its description
+            // contains the actual error type and any server diagnostic details.
+            return "SSH error: \(description)"
+        }
+    }
+}
+
 final class SFTPProvider: RemoteProvider, @unchecked Sendable {
     let kind: ServerKind = .sftp
     var supportsResumableUpload: Bool { true }

@@ -19,7 +19,7 @@ permissions:
   actions: read
 
 env:
-  VERSION: "1.17.1"
+  VERSION: "1.17.2"
 
 jobs:
   check:
@@ -290,6 +290,9 @@ jobs:
             Unsigned iOS build of PhotoForge — RAW denoising with RawForge's TreeNet models, 16-bit linear DNG export, a motorsport event and session workflow, incremental backup, and external SSD / SMB / FTP / SFTP / WebDAV file management.
 
             **Install:** the IPA is not code signed. Sideload it with AltStore, Sideloadly or Xcode using your own Apple ID, or sign it with your team before installing. In LiveContainer, turn on "Fix File Picker" (and leave "(Legacy) Fix File Picker" off) in PhotoForge's settings so external drives can be added.
+
+            **What's new in v1.17.2**
+            - SFTP connection failures now show the specific NIOSSH diagnostic instead of the generic "NIOSSHError error 1", with actionable guidance for algorithm negotiation, protocol, authentication, and channel failures.
 
             **Contents**
             - Batch RAW → 16-bit linear DNG denoise using TreeNetDenoise, Light, SuperLight and Heavy (Core ML, on-device)
