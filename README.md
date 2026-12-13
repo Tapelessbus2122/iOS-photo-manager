@@ -56,6 +56,14 @@ Tap a supported photo in the browser to review its preview and capture metadata,
 
 The app is written in SwiftUI, has no analytics and does all inference on device.
 
+## Android camera bridge
+
+For a **Sony camera → Android FTP receiver → PhotoForge Inbox** workflow, add the Android companion as an FTP server and choose **Import New Photos…** in its server browser. PhotoForge scans the current folder recursively, skips hidden folders/files, `.part` artifacts, non-photo files, and previously imported unchanged identities, then downloads new or changed photos into **Files → Inbox**.
+
+Each download is written to a hidden local partial file, size-verified, and moved to a unique destination without overwriting a different same-name file. Import history is persisted per server after every successful file. A successful batch publishes `/.photoforge-bridge/receipts-<install-UUID>.tsv` (`PFBR1`, Base64URL relative path, size, modification epoch milliseconds) back over ordinary zero-offset FTP upload. Android can use that receipt for explicit manual cleanup; PhotoForge never deletes Android files. Receipt-sync failure is shown separately and can be retried without rolling back imported local photos.
+
+This is a user-initiated foreground import, not automatic background push or PhotoForge's separate Camera FTP Live Ingest. See the Android companion repository for setup and physical-device validation requirements.
+
 ## Architecture
 
 ```

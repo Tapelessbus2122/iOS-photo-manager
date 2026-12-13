@@ -19,7 +19,7 @@ permissions:
   actions: read
 
 env:
-  VERSION: "1.16.0"
+  VERSION: "1.17.0"
 
 jobs:
   check:
@@ -350,5 +350,7 @@ jobs:
             - Faster, low-memory Catalog Sync with persistent SHA-256 digest caching, 512 KB binary chunked P2P streaming, per-device Selective Sync ("Receive Originals" filter by rating, event, or metadata-only), and an in-app Camera QR Pairing Scanner
             - Persistent LRU disk thumbnail cache (configurable 250 MB / 500 MB / 1 GB cap in Settings) with ±2 neighbor preview preloading in Photo Review & Motorsport Quick Review, plus shared Core ML CPU-fallback model caching for Background Denoise
             - Workflow Power-Ups: conditional branching edges (rating, RAW-only, ISO, reject filters), live 1-photo Dry-Run Preview (zero disk writes, before/after toggle & step trace), and shareable `.pfworkflow` import/export with Open-In support
+            - Android Camera Bridge: recursively import new/changed photos from the lightweight Android FTP receiver into Files → Inbox, with hidden-partial filtering, size verification, collision-safe destinations, persistent duplicate detection, and retryable import receipts for conservative Android cleanup
+            - Android FTP timestamp compatibility: MLSD modify values with whole or fractional seconds are accepted in UTC, enabling reliable import identity and cleanup receipts
 
 

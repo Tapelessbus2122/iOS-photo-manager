@@ -135,7 +135,7 @@ final class WorkflowStore: ObservableObject {
     func exportWorkflowsFile(_ items: [WorkflowDefinition], suggestedName: String = "PhotoForge-Workflows") throws -> URL {
         let archive = WorkflowArchiveDocument(
             exportedAt: Date(),
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.16.0",
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.17.0",
             workflows: items
         )
         let encoder = JSONEncoder()

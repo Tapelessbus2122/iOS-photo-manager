@@ -209,10 +209,7 @@ final class FTPClient {
                     case "type": isDirectory = pair[1].lowercased() == "dir"
                     case "size": size = Int64(pair[1]) ?? 0
                     case "modify":
-                        let formatter = DateFormatter()
-                        formatter.dateFormat = "yyyyMMddHHmmss"
-                        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-                        modified = formatter.date(from: pair[1])
+                        modified = Self.parseMachineDate(pair[1])
                     default: break
                     }
                 }
@@ -232,6 +229,18 @@ final class FTPClient {
             if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
             return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
         }
+    }
+
+    static func parseMachineDate(_ value: String) -> Date? {
+        for format in ["yyyyMMddHHmmss.SSS", "yyyyMMddHHmmss"] {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.calendar = Calendar(identifier: .gregorian)
+            formatter.dateFormat = format
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            if let date = formatter.date(from: value) { return date }
+        }
+        return nil
     }
 
     private static func parseUnixLine(_ line: String, parent: String) -> RemoteItem? {

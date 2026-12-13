@@ -35,6 +35,7 @@ struct BrowserView: View {
     @State private var newFolderName = ""
     @State private var showImporter = false
     @State private var showDateImporter = false
+    @State private var showPhotoBridgeImport = false
     @State private var showDestination = false
     @State private var destinationIsMove = false
     @State private var showRename = false
@@ -288,6 +289,15 @@ struct BrowserView: View {
                     Task { await model.importPhotosByCaptureDate(urls) }
                 }, onCancel: { showDateImporter = false })
             }
+            .sheet(isPresented: $showPhotoBridgeImport) {
+                if let profile = model.location.profile {
+                    PhotoBridgeImportSheet(
+                        profile: profile,
+                        path: model.path,
+                        provider: ServerStore.shared.provider(for: profile)
+                    )
+                }
+            }
             .sheet(isPresented: $showDestination) {
                 DestinationPicker(initial: model.location,
                                   initialPath: model.path,
@@ -513,6 +523,11 @@ struct BrowserView: View {
                 Button {
                     showDateImporter = true
                 } label: { Label("Import by Capture Date", systemImage: "calendar.badge.plus") }
+                if let profile = model.location.profile, profile.kind == .ftp {
+                    Button {
+                        showPhotoBridgeImport = true
+                    } label: { Label("Import New Photos…", systemImage: "photo.badge.arrow.down") }
+                }
                 Picker("Photo review", selection: $reviewFilter) {
                     ForEach(PhotoReviewFilter.allCases) { filter in
                         Text(filter.title).tag(filter)
