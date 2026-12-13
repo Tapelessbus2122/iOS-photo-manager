@@ -4,33 +4,16 @@ import UniformTypeIdentifiers
 import UIKit
 
 enum Thumbnails {
-    private static let cache = NSCache<NSString, UIImage>()
-
     static func clearCache() {
-        cache.removeAllObjects()
+        ThumbnailDiskCache.shared.clearCache()
     }
 
     static func load(url: URL, maxPixel: CGFloat = 240) -> UIImage? {
-        if let cached = cache.object(forKey: url.path as NSString) { return cached }
-        if PhotoFileFormat.isVideo(url.lastPathComponent) {
-            if let frame = VideoToolkit.generateThumbnailSync(url: url, maxPixel: maxPixel) {
-                cache.setObject(frame, forKey: url.path as NSString)
-                return frame
-            }
-            return nil
-        }
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
-        ]
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-            return nil
-        }
-        let uiImage = UIImage(cgImage: image)
-        cache.setObject(uiImage, forKey: url.path as NSString)
-        return uiImage
+        ThumbnailDiskCache.shared.load(url: url, maxPixel: maxPixel)
+    }
+
+    static func prefetch(urls: [URL], maxPixel: CGFloat = 1600) {
+        ThumbnailDiskCache.shared.prefetch(urls: urls, maxPixel: maxPixel)
     }
 }
 

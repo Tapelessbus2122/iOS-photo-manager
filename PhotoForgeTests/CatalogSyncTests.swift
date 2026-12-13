@@ -259,4 +259,161 @@ final class CatalogSyncTests: XCTestCase {
         XCTAssertFalse(firstServerKeys.contains("privateKey"))
         XCTAssertFalse(firstServerKeys.contains("sshPrivateKey"))
     }
+
+    @MainActor
+    func testBidirectionalPairingPromotionFromPendingSession() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("photoforge-bidir-pair-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        // 1. iPhone generates QR pairing payload and stores it as a pending session
+        let iphoneEngine = CatalogSyncEngine(storageDirectory: tmp)
+        let payload = iphoneEngine.generatePairingPayload()
+        XCTAssertEqual(iphoneEngine.pendingPairingSessions.count, 1)
+        XCTAssertTrue(iphoneEngine.pairedPeers.isEmpty)
+
+        // 2. Rogue device with wrong key must be rejected
+        let rogueKey = SyncCryptoSession.generatePairingKeyBase64()
+        let rogueSession = try SyncCryptoSession(
+            role: .initiator,
+            pairingKeyBase64: rogueKey,
+            localDeviceID: "Rogue-Device",
+            localDeviceName: "Rogue"
+        )
+        XCTAssertNil(iphoneEngine.resolveOrCompleteIncomingPairing(for: rogueSession.makeHandshakeMessage()))
+        XCTAssertTrue(iphoneEngine.pairedPeers.isEmpty)
+        XCTAssertEqual(iphoneEngine.pendingPairingSessions.count, 1)
+
+        // 3. iPad scans QR, uses payload.pairingKeyBase64, and sends handshake to iPhone
+        let ipadSession = try SyncCryptoSession(
+            role: .initiator,
+            pairingKeyBase64: payload.pairingKeyBase64,
+            localDeviceID: "iPad-Pro-123",
+            localDeviceName: "iPad Pro"
+        )
+        let ipadHello = ipadSession.makeHandshakeMessage()
+        let promoted = try XCTUnwrap(iphoneEngine.resolveOrCompleteIncomingPairing(for: ipadHello))
+        XCTAssertTrue(promoted.wasNewlyPaired)
+        XCTAssertEqual(promoted.peer.id, "iPad-Pro-123")
+        XCTAssertEqual(promoted.peer.name, "iPad Pro")
+        XCTAssertEqual(promoted.peer.pairingKeyBase64, payload.pairingKeyBase64)
+
+        // iPhone now knows it is paired with iPad, and the one-time pending session is consumed
+        XCTAssertEqual(iphoneEngine.pairedPeers.count, 1)
+        XCTAssertEqual(iphoneEngine.pairedPeers.first?.id, "iPad-Pro-123")
+        XCTAssertTrue(iphoneEngine.pendingPairingSessions.isEmpty)
+        XCTAssertNotNil(iphoneEngine.recentPairingNotice)
+
+        // 4. Subsequent sync handshake from same iPad resolves directly from pairedPeers
+        let ipadSession2 = try SyncCryptoSession(
+            role: .initiator,
+            pairingKeyBase64: payload.pairingKeyBase64,
+            localDeviceID: "iPad-Pro-123",
+            localDeviceName: "iPad Pro M4"
+        )
+        let existing = try XCTUnwrap(iphoneEngine.resolveOrCompleteIncomingPairing(for: ipadSession2.makeHandshakeMessage()))
+        XCTAssertFalse(existing.wasNewlyPaired)
+        XCTAssertEqual(existing.peer.name, "iPad Pro M4")
+    }
+
+    func testSyncDigestCacheHitsInvalidatesAndPersists() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("photoforge-digest-cache-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let cacheURL = tmp.appendingPathComponent("digest-cache.json")
+        let photoURL = tmp.appendingPathComponent("IMG_5000.JPG")
+        let dataV1 = Data("original-raw-bytes-v1".utf8)
+        try dataV1.write(to: photoURL)
+
+        let cache1 = SyncDigestCache(storageURL: cacheURL)
+        let sha1 = try cache1.sha256(for: photoURL)
+        XCTAssertEqual(sha1, FileDigest.sha256(dataV1))
+        cache1.persistIfDirty()
+
+        // Reload from disk and confirm cache entry persisted
+        let cache2 = SyncDigestCache(storageURL: cacheURL)
+        XCTAssertEqual(try cache2.sha256(for: photoURL), sha1)
+
+        // Mutate file content & size -> must invalidate and recompute
+        let dataV2 = Data("updated-raw-bytes-with-longer-payload-v2".utf8)
+        try dataV2.write(to: photoURL)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(10)], ofItemAtPath: photoURL.path)
+
+        let sha2 = try cache2.sha256(for: photoURL)
+        XCTAssertEqual(sha2, FileDigest.sha256(dataV2))
+        XCTAssertNotEqual(sha1, sha2)
+    }
+
+    func testSelectiveSyncReceiveOriginalsPolicyFiltering() {
+        let eventA = UUID()
+        let eventB = UUID()
+        let relEventA = "\(eventA.uuidString)/\(UUID().uuidString)/DSC0001.ARW"
+        let relEventB = "\(eventB.uuidString)/\(UUID().uuidString)/DSC0002.ARW"
+
+        let allPolicy = SyncReceiveOriginalsPolicy(scope: .allPhotos, excludeRejected: true)
+        XCTAssertTrue(allPolicy.shouldDownloadOriginal(relativePath: relEventA, eventID: eventA, rating: 0, isRejected: false))
+        XCTAssertFalse(allPolicy.shouldDownloadOriginal(relativePath: relEventA, eventID: eventA, rating: 5, isRejected: true))
+
+        let metadataOnly = SyncReceiveOriginalsPolicy(scope: .metadataOnly, excludeRejected: false)
+        XCTAssertFalse(metadataOnly.shouldDownloadOriginal(relativePath: relEventA, eventID: eventA, rating: 5, isRejected: false))
+
+        let keepers4 = SyncReceiveOriginalsPolicy(scope: .minRating(4), excludeRejected: true)
+        XCTAssertFalse(keepers4.shouldDownloadOriginal(relativePath: relEventA, eventID: eventA, rating: 3, isRejected: false))
+        XCTAssertTrue(keepers4.shouldDownloadOriginal(relativePath: relEventA, eventID: eventA, rating: 4, isRejected: false))
+        XCTAssertTrue(keepers4.shouldDownloadOriginal(relativePath: relEventA, eventID: eventA, rating: 5, isRejected: false))
+
+        let selectedEvents = SyncReceiveOriginalsPolicy(
+            scope: .selectedEvents([eventA]),
+            excludeRejected: true
+        )
+        XCTAssertTrue(selectedEvents.shouldDownloadOriginal(relativePath: relEventA, eventID: eventA, rating: 1, isRejected: false))
+        XCTAssertFalse(selectedEvents.shouldDownloadOriginal(relativePath: relEventB, eventID: eventB, rating: 5, isRejected: false))
+    }
+
+    @MainActor
+    func testCommitStreamedPhotoObjectVerifiesSHA256AndRejectsMismatch() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("photoforge-stream-commit-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let engine = CatalogSyncEngine(storageDirectory: tmp)
+        let testEventID = UUID()
+        let testSessionID = UUID()
+        let relPhoto = "\(testEventID.uuidString)/\(testSessionID.uuidString)/STREAMED_001.JPG"
+        defer {
+            let folder = MotorsportLibrary.libraryRoot.appendingPathComponent(testEventID.uuidString, isDirectory: true)
+            try? FileManager.default.removeItem(at: folder)
+        }
+
+        let payload = Data("streamed-512kb-chunk-test-content".utf8)
+        let validSHA = FileDigest.sha256(payload)
+
+        // 1. SHA mismatch must throw and not commit file
+        let badTemp = tmp.appendingPathComponent("bad.tmp")
+        try payload.write(to: badTemp)
+        XCTAssertThrowsError(try engine.commitStreamedPhotoObject(
+            tempFileURL: badTemp,
+            relativePath: relPhoto,
+            actualSHA256: validSHA,
+            expectedSHA256: String(repeating: "f", count: 64)
+        ))
+
+        // 2. Valid SHA commits file and records digest cache
+        let goodTemp = tmp.appendingPathComponent("good.tmp")
+        try payload.write(to: goodTemp)
+        let committed = try engine.commitStreamedPhotoObject(
+            tempFileURL: goodTemp,
+            relativePath: relPhoto,
+            actualSHA256: validSHA,
+            expectedSHA256: validSHA
+        )
+        XCTAssertTrue(committed)
+        let info = try engine.localPhotoObjectFileInfo(relativePath: relPhoto)
+        XCTAssertEqual(info.sha256.lowercased(), validSHA.lowercased())
+        XCTAssertEqual(info.byteSize, Int64(payload.count))
+    }
 }

@@ -14,6 +14,7 @@ struct AppSettingsView: View {
     @ObservedObject private var lutLibrary = CubeLUTLibrary.shared
     @ObservedObject private var jobManager = JobManager.shared
     @ObservedObject private var featureFlags = FeatureFlags.shared
+    @ObservedObject private var thumbCachePrefs = ThumbnailCachePreferences.shared
     @State private var showFeatureFlags = false
 
     @State private var selectedBackground: PhotosPickerItem?
@@ -100,6 +101,12 @@ struct AppSettingsView: View {
                     StorageBreakdownView()
                 } label: {
                     Label("Storage Breakdown", systemImage: "internaldrive")
+                }
+
+                Picker("Thumbnail Disk Cache", selection: $thumbCachePrefs.diskCap) {
+                    ForEach(ThumbnailDiskCacheCap.allCases) { cap in
+                        Text(cap.title).tag(cap)
+                    }
                 }
 
                 Button(role: .destructive) {

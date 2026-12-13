@@ -193,7 +193,7 @@ final class TiledDenoiser {
                 var usable = false
                 if requestedUnits == .cpuOnly {
                     if cpuModel == nil {
-                        cpuModel = try? Self.loadModel(configuration.model, computeUnits: .cpuOnly)
+                        cpuModel = try? ModelCache.shared.model(for: configuration.model, computeUnits: .cpuOnly)
                     }
                     if let cpuModel {
                         usable = (try? predict(cpuModel, input: input, conditioning: conditioning,
@@ -204,7 +204,7 @@ final class TiledDenoiser {
                                            tile: tile, inputPointer: inputPointer, into: &tilePlane)) ?? false
                     if !usable {
                         if cpuModel == nil {
-                            cpuModel = try? Self.loadModel(configuration.model, computeUnits: .cpuOnly)
+                            cpuModel = try? ModelCache.shared.model(for: configuration.model, computeUnits: .cpuOnly)
                         }
                         if let cpuModel {
                             usable = (try? predict(cpuModel, input: input, conditioning: conditioning,
@@ -306,7 +306,7 @@ final class TiledDenoiser {
                                  tile: tile, inputPointer: inputPointer, into: &denoisedPlane)
         if !usable {
             if cpuModel == nil {
-                cpuModel = try? Self.loadModel(configuration.model, computeUnits: .cpuOnly)
+                cpuModel = try? ModelCache.shared.model(for: configuration.model, computeUnits: .cpuOnly)
             }
             if let cpuModel {
                 usable = try predict(cpuModel, input: input, conditioning: conditioning,

@@ -25,8 +25,13 @@ final class CatalogSyncEngine: ObservableObject {
     nonisolated static let suppressionGate = SyncSuppressionGate()
 
     @Published private(set) var pairedPeers: [PairedSyncPeer] = []
+    @Published private(set) var pendingPairingSessions: [SyncPairingPayload] = []
+    @Published var recentPairingNotice: String?
     @Published var nasConfig: NASHubSyncConfig {
         didSet { persistNASConfig() }
+    }
+    @Published var receivePolicy: SyncReceiveOriginalsPolicy {
+        didSet { persistReceivePolicy() }
     }
     @Published private(set) var isSyncing = false
     @Published private(set) var statusText = "Idle"
@@ -38,10 +43,14 @@ final class CatalogSyncEngine: ObservableObject {
     private(set) var clock: HybridLogicalClock
 
     let storageDirectory: URL
+    let digestCache: SyncDigestCache
     private let peersURL: URL
+    private let pendingPairingsURL: URL
     private let nasConfigURL: URL
+    private let receivePolicyURL: URL
     private let changelogURL: URL
     private let clockURL: URL
+    private let pendingPairingTTLSeconds: TimeInterval = 15 * 60
 
     init(storageDirectory: URL? = nil) {
         let dir = storageDirectory ?? FileManager.default
@@ -50,9 +59,12 @@ final class CatalogSyncEngine: ObservableObject {
             .appendingPathComponent("CatalogSync", isDirectory: true)
         self.storageDirectory = dir
         self.peersURL = dir.appendingPathComponent("paired-peers.json")
+        self.pendingPairingsURL = dir.appendingPathComponent("pending-pairings.json")
         self.nasConfigURL = dir.appendingPathComponent("nas-hub-config.json")
+        self.receivePolicyURL = dir.appendingPathComponent("receive-policy.json")
         self.changelogURL = dir.appendingPathComponent("changelog.json")
         self.clockURL = dir.appendingPathComponent("hlc-clock.json")
+        self.digestCache = SyncDigestCache(storageURL: dir.appendingPathComponent("digest-cache.json"))
 
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
@@ -70,9 +82,22 @@ final class CatalogSyncEngine: ObservableObject {
             self.nasConfig = NASHubSyncConfig()
         }
 
+        if let policyData = try? Data(contentsOf: receivePolicyURL),
+           let loadedPolicy = try? JSONDecoder().decode(SyncReceiveOriginalsPolicy.self, from: policyData) {
+            self.receivePolicy = loadedPolicy
+        } else {
+            self.receivePolicy = SyncReceiveOriginalsPolicy()
+        }
+
         if let peersData = try? Data(contentsOf: peersURL),
            let loadedPeers = try? JSONDecoder().decode([PairedSyncPeer].self, from: peersData) {
             self.pairedPeers = loadedPeers
+        }
+
+        if let pendingData = try? Data(contentsOf: pendingPairingsURL),
+           let loadedPending = try? JSONDecoder().decode([SyncPairingPayload].self, from: pendingData) {
+            self.pendingPairingSessions = loadedPending
+            pruneExpiredPendingPairings()
         }
 
         if let logData = try? Data(contentsOf: changelogURL) {
@@ -124,29 +149,98 @@ final class CatalogSyncEngine: ObservableObject {
     // MARK: - Pairing
 
     func generatePairingPayload() -> SyncPairingPayload {
+        pruneExpiredPendingPairings()
         let keyBase64 = SyncCryptoSession.generatePairingKeyBase64()
         let code = String(format: "%06d", Int.random(in: 0...999_999))
-        return SyncPairingPayload(
+        let payload = SyncPairingPayload(
             deviceID: DeviceIdentityStore.currentDeviceID,
             deviceName: DeviceIdentityStore.currentDeviceName,
             pairingKeyBase64: keyBase64,
             code6: code
         )
+        pendingPairingSessions.append(payload)
+        if pendingPairingSessions.count > 10 {
+            pendingPairingSessions.removeFirst(pendingPairingSessions.count - 10)
+        }
+        persistPendingPairings()
+        PeerSyncTransport.shared.startAdvertisingAndBrowsing()
+        return payload
     }
 
-    func acceptPairing(payload: SyncPairingPayload) {
-        guard payload.deviceID != DeviceIdentityStore.currentDeviceID else { return }
+    @discardableResult
+    func acceptPairing(payload: SyncPairingPayload) -> PairedSyncPeer? {
+        guard payload.deviceID != DeviceIdentityStore.currentDeviceID else { return nil }
+        let saved: PairedSyncPeer
         if let idx = pairedPeers.firstIndex(where: { $0.id == payload.deviceID }) {
             pairedPeers[idx].name = payload.deviceName
             pairedPeers[idx].pairingKeyBase64 = payload.pairingKeyBase64
+            saved = pairedPeers[idx]
         } else {
-            pairedPeers.append(PairedSyncPeer(
+            let peer = PairedSyncPeer(
                 id: payload.deviceID,
                 name: payload.deviceName,
                 pairingKeyBase64: payload.pairingKeyBase64
-            ))
+            )
+            pairedPeers.append(peer)
+            saved = peer
         }
         persistPeers()
+        return saved
+    }
+
+    /// Resolves an already-paired peer or promotes a newly connecting peer whose handshake HMAC
+    /// proves possession of one of this device's active QR pairing keys.
+    func resolveOrCompleteIncomingPairing(for peerHello: SyncHandshakePayload) -> (peer: PairedSyncPeer, wasNewlyPaired: Bool)? {
+        guard peerHello.deviceID != DeviceIdentityStore.currentDeviceID else { return nil }
+
+        let cleanedName = peerHello.deviceName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let idx = pairedPeers.firstIndex(where: { $0.id == peerHello.deviceID }) {
+            if let cleanedName, !cleanedName.isEmpty, pairedPeers[idx].name != cleanedName {
+                pairedPeers[idx].name = cleanedName
+                persistPeers()
+            }
+            return (pairedPeers[idx], false)
+        }
+
+        pruneExpiredPendingPairings()
+        guard let matchIdx = pendingPairingSessions.firstIndex(where: {
+            SyncCryptoSession.verifyHandshakeHMAC(peerHello, pairingKeyBase64: $0.pairingKeyBase64)
+        }) else {
+            return nil
+        }
+
+        let matchedSession = pendingPairingSessions.remove(at: matchIdx)
+        persistPendingPairings()
+
+        let peerDisplayName = (cleanedName?.isEmpty == false) ? cleanedName! : "Paired Device"
+        let newPeer = PairedSyncPeer(
+            id: peerHello.deviceID,
+            name: peerDisplayName,
+            pairingKeyBase64: matchedSession.pairingKeyBase64
+        )
+        pairedPeers.append(newPeer)
+        persistPeers()
+        recentPairingNotice = "Paired with \(newPeer.name) (code \(matchedSession.code6))."
+        statusText = "Paired with \(newPeer.name)"
+        return (newPeer, true)
+    }
+
+    func updatePeerName(peerID: String, name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let idx = pairedPeers.firstIndex(where: { $0.id == peerID }) else { return }
+        if pairedPeers[idx].name != trimmed {
+            pairedPeers[idx].name = trimmed
+            persistPeers()
+        }
+    }
+
+    func pruneExpiredPendingPairings(now: Date = Date()) {
+        let cutoff = now.addingTimeInterval(-pendingPairingTTLSeconds)
+        let before = pendingPairingSessions.count
+        pendingPairingSessions.removeAll { $0.createdAt < cutoff }
+        if pendingPairingSessions.count != before {
+            persistPendingPairings()
+        }
     }
 
     func updatePeerCredentialSync(peerID: String, enabled: Bool) {
@@ -465,15 +559,37 @@ final class CatalogSyncEngine: ObservableObject {
         }
         try? MotorsportLibrary.shared.refreshPhotos()
 
-        // 10. Determine missing photo originals (never request deleted photos, never request videos)
+        // 10. Determine missing photo originals (never request deleted photos, never request videos,
+        // and honor this device's per-device Selective Sync receivePolicy)
         let localHashes = await computeAvailablePhotoHashes()
+        let localDigestSet = Set(localHashes.values)
+        let currentEvents = MotorsportLibrary.shared.events
         var missingPaths: [String] = []
         for (relPath, remoteSHA) in payload.availablePhotoHashes {
             guard !PhotoFileFormat.isVideo(relPath) else { continue }
             guard !deletedRelativePaths.contains(relPath) else { continue }
-            if localHashes[relPath] == nil && !localHashes.values.contains(remoteSHA) {
-                missingPaths.append(relPath)
+            guard localHashes[relPath] == nil && !localDigestSet.contains(remoteSHA) else { continue }
+
+            let parts = relPath.split(separator: "/").map(String.init)
+            let evID = parts.count >= 1 ? UUID(uuidString: parts[0]) : nil
+            let sessID = parts.count >= 2 ? UUID(uuidString: parts[1]) : nil
+            let filename = parts.last ?? relPath
+            let meta = currentEvents
+                .first(where: { $0.id == evID })?
+                .sessions.first(where: { $0.id == sessID })?
+                .annotations[filename]
+            let rating = meta?.rating ?? 0
+            let rejected = meta?.rejected ?? false
+
+            guard receivePolicy.shouldDownloadOriginal(
+                relativePath: relPath,
+                eventID: evID,
+                rating: rating,
+                isRejected: rejected
+            ) else {
+                continue
             }
+            missingPaths.append(relPath)
         }
 
         return (applied, missingPaths.sorted())
@@ -514,7 +630,20 @@ final class CatalogSyncEngine: ObservableObject {
         let url = try safeLibraryURL(forRelativePath: relativePath)
         let data = try Data(contentsOf: url)
         let sha = FileDigest.sha256(data)
+        digestCache.record(url: url, sha256: sha)
         return (data, sha)
+    }
+
+    func localPhotoObjectFileInfo(relativePath: String) throws -> (url: URL, sha256: String, byteSize: Int64) {
+        guard !PhotoFileFormat.isVideo(relativePath) else {
+            throw RemoteError.protocolError("Video files are excluded from catalog sync.")
+        }
+        let url = try safeLibraryURL(forRelativePath: relativePath)
+        let values = try url.resourceValues(forKeys: [.fileSizeKey])
+        let byteSize = Int64(values.fileSize ?? 0)
+        let sha = try digestCache.sha256(for: url)
+        digestCache.persistIfDirty()
+        return (url, sha, byteSize)
     }
 
     @discardableResult
@@ -532,6 +661,37 @@ final class CatalogSyncEngine: ObservableObject {
         let partial = destURL.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).partial")
         try data.write(to: partial, options: .atomic)
         try FileManager.default.moveItem(at: partial, to: destURL)
+        digestCache.record(url: destURL, sha256: actualSHA)
+        digestCache.persistIfDirty()
+        try? MotorsportLibrary.shared.refreshPhotos()
+        return true
+    }
+
+    /// Atomically commits a streamed temporary photo file after verifying its SHA-256 digest.
+    @discardableResult
+    func commitStreamedPhotoObject(
+        tempFileURL: URL,
+        relativePath: String,
+        actualSHA256: String,
+        expectedSHA256: String
+    ) throws -> Bool {
+        guard !PhotoFileFormat.isVideo(relativePath) else {
+            try? FileManager.default.removeItem(at: tempFileURL)
+            return false
+        }
+        guard actualSHA256.lowercased() == expectedSHA256.lowercased() else {
+            try? FileManager.default.removeItem(at: tempFileURL)
+            throw RemoteError.protocolError("SHA-256 verification failed receiving \(relativePath).")
+        }
+        let destURL = try safeLibraryURL(forRelativePath: relativePath)
+        if FileManager.default.fileExists(atPath: destURL.path) {
+            try? FileManager.default.removeItem(at: tempFileURL)
+            return false
+        }
+        try FileManager.default.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.moveItem(at: tempFileURL, to: destURL)
+        digestCache.record(url: destURL, sha256: actualSHA256)
+        digestCache.persistIfDirty()
         try? MotorsportLibrary.shared.refreshPhotos()
         return true
     }
@@ -550,29 +710,38 @@ final class CatalogSyncEngine: ObservableObject {
         let root = MotorsportLibrary.libraryRoot
         guard FileManager.default.fileExists(atPath: root.path) else { return [:] }
         let events = MotorsportLibrary.shared.events
+        let cache = self.digestCache
 
         return await Task.detached(priority: .utility) {
             var hashes: [String: String] = [:]
+            var validPaths = Set<String>()
             let fm = FileManager.default
             for event in events {
                 for session in event.sessions {
                     let folder = root
                         .appendingPathComponent(event.id.uuidString, isDirectory: true)
                         .appendingPathComponent(session.id.uuidString, isDirectory: true)
-                    guard let files = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+                    guard let files = try? fm.contentsOfDirectory(
+                        at: folder,
+                        includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+                        options: [.skipsHiddenFiles]
+                    ) else {
                         continue
                     }
                     for url in files where !url.hasDirectoryPath {
                         guard PhotoFileFormat.isPhoto(url.lastPathComponent), !PhotoFileFormat.isVideo(url.lastPathComponent) else {
                             continue
                         }
-                        if let sha = try? FileDigest.sha256(url) {
+                        validPaths.insert(url.standardizedFileURL.path)
+                        if let sha = try? cache.sha256(for: url) {
                             let rel = "\(event.id.uuidString)/\(session.id.uuidString)/\(url.lastPathComponent)"
                             hashes[rel] = sha
                         }
                     }
                 }
             }
+            cache.pruneMissing(keepingPaths: validPaths)
+            cache.persistIfDirty()
             return hashes
         }.value
     }
@@ -621,9 +790,21 @@ final class CatalogSyncEngine: ObservableObject {
         }
     }
 
+    private func persistPendingPairings() {
+        if let data = try? JSONEncoder().encode(pendingPairingSessions) {
+            try? data.write(to: pendingPairingsURL, options: .atomic)
+        }
+    }
+
     private func persistNASConfig() {
         if let data = try? JSONEncoder().encode(nasConfig) {
             try? data.write(to: nasConfigURL, options: .atomic)
+        }
+    }
+
+    private func persistReceivePolicy() {
+        if let data = try? JSONEncoder().encode(receivePolicy) {
+            try? data.write(to: receivePolicyURL, options: .atomic)
         }
     }
 
