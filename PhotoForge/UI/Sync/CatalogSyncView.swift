@@ -1,4 +1,5 @@
 import CoreImage.CIFilterBuiltins
+import Network
 import SwiftUI
 import UIKit
 
@@ -69,7 +70,13 @@ struct CatalogSyncView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(DeviceIdentityStore.currentDeviceName)
                         .font(.system(size: 15, weight: .semibold, design: .rounded))
-                    Text("Device ID: \(DeviceIdentityStore.currentDeviceID.prefix(8))… · Bonjour \(transport.isAdvertising ? "Advertising" : "Ready")")
+                    let lanBadge: String = {
+                        if let ip = transport.localLANIPv4Hints().first, let port = transport.listeningPort {
+                            return "\(ip):\(port)"
+                        }
+                        return transport.isAdvertising ? "Advertising" : "Ready"
+                    }()
+                    Text("Device ID: \(DeviceIdentityStore.currentDeviceID.prefix(8))… · \(lanBadge)")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(Theme.textSecondary)
                 }
@@ -89,6 +96,12 @@ struct CatalogSyncView: View {
                         .foregroundStyle(Theme.textPrimary)
                 }
                 .font(.system(size: 13, design: .rounded))
+            }
+
+            if let transportErr = transport.lastTransportError {
+                Text("Local Network: \(transportErr). Check iOS Settings → Privacy & Security → Local Network → PhotoForge.")
+                    .font(.system(size: 12, design: .rounded))
+                    .foregroundStyle(Theme.warning)
             }
 
             if let error = sync.lastError {
@@ -205,7 +218,16 @@ struct CatalogSyncView: View {
     private var p2pPairingSection: some View {
         Section {
             Button {
-                activePairingPayload = sync.generatePairingPayload()
+                transport.startAdvertisingAndBrowsing()
+                Task {
+                    if transport.listeningPort == nil {
+                        for _ in 0..<8 {
+                            try? await Task.sleep(nanoseconds: 100_000_000)
+                            if transport.listeningPort != nil { break }
+                        }
+                    }
+                    activePairingPayload = sync.generatePairingPayload()
+                }
             } label: {
                 Label("Show Pairing QR & Code (Share to Other Device)", systemImage: "qrcode")
             }
@@ -227,7 +249,7 @@ struct CatalogSyncView: View {
         } header: {
             Text("Direct P2P Encrypted Sync (iPhone ↔ iPad)")
         } footer: {
-            Text("Uses Curve25519 + pairing-key HMAC authentication + ChaChaPoly encryption over direct local Wi-Fi (_photoforge-sync._tcp).")
+            Text("Uses Curve25519 + pairing-key HMAC authentication + ChaChaPoly encryption over Bonjour, Peer-to-Peer Wi-Fi, and direct local LAN.")
         }
     }
 
@@ -293,6 +315,16 @@ struct CatalogSyncView: View {
                         if let match = transport.discoveredPeers.first(where: { $0.deviceID == peer.id }) {
                             Button("Sync Now with \(peer.name)") {
                                 sync.syncWithPeer(peer, endpoint: match.endpoint)
+                            }
+                            .buttonStyle(PrimaryButtonStyle())
+                        } else if let host = peer.lastKnownHost,
+                                  let portVal = peer.lastKnownPort,
+                                  let nwPort = NWEndpoint.Port(rawValue: portVal) {
+                            Button("Sync Now with \(peer.name) (\(host))") {
+                                sync.syncWithPeer(
+                                    peer,
+                                    endpoint: .hostPort(host: NWEndpoint.Host(host), port: nwPort)
+                                )
                             }
                             .buttonStyle(PrimaryButtonStyle())
                         }
@@ -473,9 +505,14 @@ struct CatalogSyncView: View {
 
         Task {
             defer { isCompletingPairing = false }
+            let directHints = decoded.hostHints ?? []
+            let hasDirectHint = !directHints.isEmpty && decoded.port != nil
+
+            // Give Bonjour a brief window to resolve TXT records (shorter when we already have direct LAN IP:port in the QR).
             var match = transport.discoveredPeers.first(where: { $0.deviceID == decoded.deviceID })
             if match == nil {
-                for _ in 0..<18 {
+                let maxPolls = hasDirectHint ? 6 : 18
+                for _ in 0..<maxPolls {
                     try? await Task.sleep(nanoseconds: 200_000_000)
                     if let found = transport.discoveredPeers.first(where: { $0.deviceID == decoded.deviceID }) {
                         match = found
@@ -485,20 +522,31 @@ struct CatalogSyncView: View {
             }
 
             var confirmedOnPeer = false
-            if let match {
-                do {
-                    try await transport.performPairingConfirmation(with: peer, endpoint: match.endpoint)
-                    confirmedOnPeer = true
-                } catch {
-                    AppDiagnostics.recordError("sync.p2p_pair_confirm_failed", error: error)
-                }
+            var failureDetail: String?
+            do {
+                let confirmedEndpoint = try await transport.performPairingConfirmation(
+                    with: peer,
+                    preferredEndpoint: match?.endpoint,
+                    hostHints: directHints,
+                    port: decoded.port
+                )
+                sync.updatePeerEndpoint(
+                    peerID: peer.id,
+                    host: confirmedEndpoint.host,
+                    port: confirmedEndpoint.port
+                )
+                confirmedOnPeer = true
+            } catch {
+                failureDetail = error.localizedDescription
+                AppDiagnostics.recordError("sync.p2p_pair_confirm_failed", error: error)
             }
 
             showAcceptPairingSheet = false
             if confirmedOnPeer {
                 pairingAlert = "Paired with \(decoded.deviceName) on both devices (code \(decoded.code6))."
             } else {
-                pairingAlert = "Saved \(decoded.deviceName) on this device, but couldn't reach it on Wi-Fi yet. Keep Catalog Sync open on \(decoded.deviceName) on the same Wi-Fi/Hotspot and tap Sync Now to finish pairing both sides."
+                let reason = failureDetail.map { " (\($0))" } ?? ""
+                pairingAlert = "Saved \(decoded.deviceName) on this device, but couldn't reach it on Wi-Fi yet\(reason). Keep Catalog Sync open on \(decoded.deviceName) on the same Wi-Fi/Hotspot, confirm Local Network permission is enabled in iOS Settings for PhotoForge on both devices, and tap Sync Now."
             }
         }
     }

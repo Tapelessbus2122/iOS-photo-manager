@@ -416,4 +416,47 @@ final class CatalogSyncTests: XCTestCase {
         XCTAssertEqual(info.sha256.lowercased(), validSHA.lowercased())
         XCTAssertEqual(info.byteSize, Int64(payload.count))
     }
+
+    @MainActor
+    func testPairingPayloadDirectLANHintsRoundTripAndLegacyDecode() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("photoforge-pair-hints-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let key = SyncCryptoSession.generatePairingKeyBase64()
+        let payload = SyncPairingPayload(
+            deviceID: "iPad-Pro-M4",
+            deviceName: "iPad Pro",
+            pairingKeyBase64: key,
+            code6: "482910",
+            hostHints: ["192.168.1.42", "172.20.10.1"],
+            port: 54321
+        )
+        let qr = try XCTUnwrap(payload.encodedQRString())
+        let decoded = try XCTUnwrap(SyncPairingPayload.decode(qrString: qr))
+        XCTAssertEqual(decoded.deviceID, "iPad-Pro-M4")
+        XCTAssertEqual(decoded.hostHints, ["192.168.1.42", "172.20.10.1"])
+        XCTAssertEqual(decoded.port, 54321)
+
+        // Legacy QR payloads without hostHints/port must still decode cleanly
+        let legacyJSON = """
+        {"v":1,"deviceID":"Legacy-iPad","deviceName":"Old iPad","pairingKeyBase64":"\(key)","code6":"123456","createdAt":0}
+        """
+        let legacyQR = "photoforge-pair://v1/" + Data(legacyJSON.utf8).base64EncodedString()
+        let legacyDecoded = try XCTUnwrap(SyncPairingPayload.decode(qrString: legacyQR))
+        XCTAssertEqual(legacyDecoded.deviceID, "Legacy-iPad")
+        XCTAssertNil(legacyDecoded.hostHints)
+        XCTAssertNil(legacyDecoded.port)
+
+        // Accepting pairing stores lastKnownHost/lastKnownPort and updatePeerEndpoint updates them
+        let engine = CatalogSyncEngine(storageDirectory: tmp)
+        let peer = try XCTUnwrap(engine.acceptPairing(payload: decoded))
+        XCTAssertEqual(peer.lastKnownHost, "192.168.1.42")
+        XCTAssertEqual(peer.lastKnownPort, 54321)
+
+        engine.updatePeerEndpoint(peerID: peer.id, host: "172.20.10.1", port: 55000)
+        XCTAssertEqual(engine.pairedPeers.first?.lastKnownHost, "172.20.10.1")
+        XCTAssertEqual(engine.pairedPeers.first?.lastKnownPort, 55000)
+    }
 }

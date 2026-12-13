@@ -135,10 +135,20 @@ final class CatalogSyncEngine: ObservableObject {
     ) async -> BackgroundJobOutcome {
         if let peerID = peerDeviceID,
            let peer = pairedPeers.first(where: { $0.id == peerID }) {
-            guard let discovered = PeerSyncTransport.shared.discoveredPeers.first(where: { $0.deviceID == peerID }) else {
+            let endpoint: NWEndpoint?
+            if let discovered = PeerSyncTransport.shared.discoveredPeers.first(where: { $0.deviceID == peerID }) {
+                endpoint = discovered.endpoint
+            } else if let host = peer.lastKnownHost,
+                      let portVal = peer.lastKnownPort,
+                      let nwPort = NWEndpoint.Port(rawValue: portVal) {
+                endpoint = .hostPort(host: NWEndpoint.Host(host), port: nwPort)
+            } else {
+                endpoint = nil
+            }
+            guard let endpoint else {
                 return .needsAttention("Peer “\(peer.name)” is not currently visible on the local network.")
             }
-            return await executePeerSync(peer: peer, endpoint: discovered.endpoint, jobContext: jobContext)
+            return await executePeerSync(peer: peer, endpoint: endpoint, jobContext: jobContext)
         }
         if modeDescription.contains("NAS") {
             return await executeNASHubSync(jobContext: jobContext)
@@ -150,20 +160,23 @@ final class CatalogSyncEngine: ObservableObject {
 
     func generatePairingPayload() -> SyncPairingPayload {
         pruneExpiredPendingPairings()
+        PeerSyncTransport.shared.startAdvertisingAndBrowsing()
         let keyBase64 = SyncCryptoSession.generatePairingKeyBase64()
         let code = String(format: "%06d", Int.random(in: 0...999_999))
+        let hints = PeerSyncTransport.shared.localLANIPv4Hints()
         let payload = SyncPairingPayload(
             deviceID: DeviceIdentityStore.currentDeviceID,
             deviceName: DeviceIdentityStore.currentDeviceName,
             pairingKeyBase64: keyBase64,
-            code6: code
+            code6: code,
+            hostHints: hints.isEmpty ? nil : hints,
+            port: PeerSyncTransport.shared.listeningPort
         )
         pendingPairingSessions.append(payload)
         if pendingPairingSessions.count > 10 {
             pendingPairingSessions.removeFirst(pendingPairingSessions.count - 10)
         }
         persistPendingPairings()
-        PeerSyncTransport.shared.startAdvertisingAndBrowsing()
         return payload
     }
 
@@ -174,18 +187,42 @@ final class CatalogSyncEngine: ObservableObject {
         if let idx = pairedPeers.firstIndex(where: { $0.id == payload.deviceID }) {
             pairedPeers[idx].name = payload.deviceName
             pairedPeers[idx].pairingKeyBase64 = payload.pairingKeyBase64
+            if let host = payload.hostHints?.first, !host.isEmpty {
+                pairedPeers[idx].lastKnownHost = host
+            }
+            if let port = payload.port {
+                pairedPeers[idx].lastKnownPort = port
+            }
             saved = pairedPeers[idx]
         } else {
             let peer = PairedSyncPeer(
                 id: payload.deviceID,
                 name: payload.deviceName,
-                pairingKeyBase64: payload.pairingKeyBase64
+                pairingKeyBase64: payload.pairingKeyBase64,
+                lastKnownHost: payload.hostHints?.first,
+                lastKnownPort: payload.port
             )
             pairedPeers.append(peer)
             saved = peer
         }
         persistPeers()
         return saved
+    }
+
+    func updatePeerEndpoint(peerID: String, host: String?, port: UInt16?) {
+        guard let idx = pairedPeers.firstIndex(where: { $0.id == peerID }) else { return }
+        var changed = false
+        if let host, !host.isEmpty, pairedPeers[idx].lastKnownHost != host {
+            pairedPeers[idx].lastKnownHost = host
+            changed = true
+        }
+        if let port, pairedPeers[idx].lastKnownPort != port {
+            pairedPeers[idx].lastKnownPort = port
+            changed = true
+        }
+        if changed {
+            persistPeers()
+        }
     }
 
     /// Resolves an already-paired peer or promotes a newly connecting peer whose handshake HMAC

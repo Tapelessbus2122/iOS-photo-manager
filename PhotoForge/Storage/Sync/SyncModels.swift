@@ -128,6 +128,8 @@ struct PairedSyncPeer: Identifiable, Codable, Equatable, Hashable, Sendable {
     var pairedAt: Date = Date()
     var lastSyncAt: Date? = nil
     var syncServerCredentialsOverP2P: Bool = false
+    var lastKnownHost: String? = nil
+    var lastKnownPort: UInt16? = nil
 }
 
 struct SyncPairingPayload: Codable, Equatable, Sendable {
@@ -138,6 +140,8 @@ struct SyncPairingPayload: Codable, Equatable, Sendable {
     var pairingKeyBase64: String
     var code6: String
     var createdAt: Date = Date()
+    var hostHints: [String]? = nil
+    var port: UInt16? = nil
 
     func encodedQRString() -> String? {
         guard let data = try? JSONEncoder().encode(self) else { return nil }

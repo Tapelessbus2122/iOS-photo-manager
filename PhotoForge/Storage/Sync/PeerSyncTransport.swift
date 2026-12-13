@@ -65,6 +65,8 @@ final class PeerSyncTransport: ObservableObject {
     static let serviceType = "_photoforge-sync._tcp"
 
     @Published private(set) var isAdvertising = false
+    @Published private(set) var listeningPort: UInt16?
+    @Published private(set) var lastTransportError: String?
     @Published private(set) var discoveredPeers: [DiscoveredSyncPeer] = []
 
     private var listener: NWListener?
@@ -72,6 +74,20 @@ final class PeerSyncTransport: ObservableObject {
     private let networkQueue = DispatchQueue(label: "com.tapelessbus.photoforge.p2p-sync")
 
     private init() {}
+
+    static func makePeerToPeerTCPParameters() -> NWParameters {
+        let params = NWParameters.tcp
+        params.includePeerToPeer = true
+        return params
+    }
+
+    func localLANIPv4Hints() -> [String] {
+        LocalIPAddressResolver.allIPv4Interfaces()
+            .filter { info in
+                info.interfaceName.hasPrefix("en") || info.interfaceName.hasPrefix("bridge")
+            }
+            .map(\.ipAddress)
+    }
 
     func startAdvertisingAndBrowsing() {
         startListener()
@@ -84,13 +100,14 @@ final class PeerSyncTransport: ObservableObject {
         browser?.cancel()
         browser = nil
         isAdvertising = false
+        listeningPort = nil
         discoveredPeers.removeAll()
     }
 
     func startListener() {
         guard listener == nil else { return }
         do {
-            let params = NWParameters.tcp
+            let params = Self.makePeerToPeerTCPParameters()
             let txt = NWTXTRecord([
                 "deviceID": DeviceIdentityStore.currentDeviceID,
                 "name": DeviceIdentityStore.currentDeviceName
@@ -103,12 +120,26 @@ final class PeerSyncTransport: ObservableObject {
                 txtRecord: txt
             )
             nwListener.stateUpdateHandler = { [weak self] state in
+                let readyPort = nwListener.port?.rawValue
                 Task { @MainActor in
                     switch state {
                     case .ready:
                         self?.isAdvertising = true
-                    case .failed, .cancelled:
+                        self?.listeningPort = readyPort
+                        self?.lastTransportError = nil
+                    case .failed(let error):
                         self?.isAdvertising = false
+                        self?.listeningPort = nil
+                        self?.lastTransportError = error.localizedDescription
+                        if self?.listener === nwListener {
+                            self?.listener = nil
+                        }
+                    case .cancelled:
+                        self?.isAdvertising = false
+                        self?.listeningPort = nil
+                        if self?.listener === nwListener {
+                            self?.listener = nil
+                        }
                     default:
                         break
                     }
@@ -122,14 +153,34 @@ final class PeerSyncTransport: ObservableObject {
             nwListener.start(queue: networkQueue)
             self.listener = nwListener
         } catch {
+            self.lastTransportError = error.localizedDescription
             AppDiagnostics.recordError("sync.p2p_listener_failed", error: error)
         }
     }
 
     func startBrowser() {
         guard browser == nil else { return }
-        let descriptor = NWBrowser.Descriptor.bonjour(type: Self.serviceType, domain: nil)
-        let nwBrowser = NWBrowser(for: descriptor, using: .tcp)
+        // IMPORTANT: Must use `.bonjourWithTXTRecord` so NWBrowser populates `result.metadata`
+        // with the peer's `deviceID` and `name` TXT keys (plain `.bonjour` omits TXT records).
+        let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(type: Self.serviceType, domain: nil)
+        let nwBrowser = NWBrowser(for: descriptor, using: Self.makePeerToPeerTCPParameters())
+        nwBrowser.stateUpdateHandler = { [weak self] state in
+            Task { @MainActor in
+                switch state {
+                case .failed(let error):
+                    self?.lastTransportError = error.localizedDescription
+                    if self?.browser === nwBrowser {
+                        self?.browser = nil
+                    }
+                case .cancelled:
+                    if self?.browser === nwBrowser {
+                        self?.browser = nil
+                    }
+                default:
+                    break
+                }
+            }
+        }
         nwBrowser.browseResultsChangedHandler = { [weak self] results, _ in
             let peers = results.compactMap { result -> DiscoveredSyncPeer? in
                 guard case .service(let serviceName, _, _, _) = result.endpoint else { return nil }
@@ -164,10 +215,10 @@ final class PeerSyncTransport: ObservableObject {
         with peer: PairedSyncPeer,
         endpoint: NWEndpoint
     ) async throws {
-        let conn = NWConnection(to: endpoint, using: .tcp)
+        let conn = NWConnection(to: endpoint, using: Self.makePeerToPeerTCPParameters())
         defer { conn.cancel() }
 
-        try await connect(conn)
+        try await connect(conn, timeoutSeconds: 5.0)
 
         let session = try SyncCryptoSession(
             role: .initiator,
@@ -195,6 +246,39 @@ final class PeerSyncTransport: ObservableObject {
         }
     }
 
+    /// Tries Bonjour endpoint first (if discovered), then falls back to direct Wi-Fi/Hotspot IPv4 hostHints:port
+    /// embedded in the QR payload so pairing works even when routers block multicast mDNS.
+    func performPairingConfirmation(
+        with peer: PairedSyncPeer,
+        preferredEndpoint: NWEndpoint?,
+        hostHints: [String],
+        port: UInt16?
+    ) async throws -> (host: String?, port: UInt16?) {
+        var candidates: [(endpoint: NWEndpoint, host: String?, port: UInt16?)] = []
+        if let preferredEndpoint {
+            candidates.append((preferredEndpoint, nil, port))
+        }
+        if let port, let nwPort = NWEndpoint.Port(rawValue: port) {
+            for host in hostHints where !host.isEmpty {
+                candidates.append((.hostPort(host: NWEndpoint.Host(host), port: nwPort), host, port))
+            }
+        }
+        guard !candidates.isEmpty else {
+            throw RemoteError.protocolError("No reachable Wi-Fi or Bonjour endpoint was found for \(peer.name).")
+        }
+
+        var lastError: Error = RemoteError.protocolError("Could not connect to \(peer.name).")
+        for candidate in candidates {
+            do {
+                try await performPairingConfirmation(with: peer, endpoint: candidate.endpoint)
+                return (candidate.host, candidate.port)
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
+    }
+
     // MARK: - Outbound Initiator Sync
 
     func performSync(
@@ -202,10 +286,10 @@ final class PeerSyncTransport: ObservableObject {
         endpoint: NWEndpoint,
         jobContext: JobExecutionContext?
     ) async throws -> (appliedChanges: Int, transferredPhotos: Int) {
-        let conn = NWConnection(to: endpoint, using: .tcp)
+        let conn = NWConnection(to: endpoint, using: Self.makePeerToPeerTCPParameters())
         defer { conn.cancel() }
 
-        try await connect(conn)
+        try await connect(conn, timeoutSeconds: 8.0)
 
         let session = try SyncCryptoSession(
             role: .initiator,
@@ -456,7 +540,7 @@ final class PeerSyncTransport: ObservableObject {
         }
     }
 
-    private func connect(_ conn: NWConnection) async throws {
+    private func connect(_ conn: NWConnection, timeoutSeconds: Double = 8.0) async throws {
         let queue = self.networkQueue
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let once = PeerOnceFlag()
@@ -479,6 +563,12 @@ final class PeerSyncTransport: ObservableObject {
                 }
             }
             conn.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + max(1.0, timeoutSeconds)) {
+                if once.tryFire() {
+                    conn.cancel()
+                    cont.resume(throwing: RemoteError.protocolError("Timed out connecting to peer on local network."))
+                }
+            }
         }
     }
 

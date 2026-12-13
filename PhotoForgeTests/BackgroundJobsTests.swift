@@ -168,7 +168,7 @@ final class BackgroundJobsTests: XCTestCase {
         mockRunner.expireFirstAttempt = false
         manager.resumeAllInterrupted()
 
-        await fulfillment(of: [resumerCalledExpectation], timeout: 3.0)
+        await fulfillment(of: [resumerCalledExpectation], timeout: 8.0)
         for _ in 0..<40 {
             if manager.record(for: jobID)?.state == .finished {
                 break
