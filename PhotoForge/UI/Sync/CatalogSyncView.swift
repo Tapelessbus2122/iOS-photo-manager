@@ -64,19 +64,20 @@ struct CatalogSyncView: View {
 
     // MARK: - Sections
 
+    private var lanBadgeText: String {
+        if let ip = transport.localLANIPv4Hints().first, let port = transport.listeningPort {
+            return "\(ip):\(port)"
+        }
+        return transport.isAdvertising ? "Advertising" : "Ready"
+    }
+
     private var deviceAndStatusSection: some View {
         Section {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(DeviceIdentityStore.currentDeviceName)
                         .font(.system(size: 15, weight: .semibold, design: .rounded))
-                    let lanBadge: String = {
-                        if let ip = transport.localLANIPv4Hints().first, let port = transport.listeningPort {
-                            return "\(ip):\(port)"
-                        }
-                        return transport.isAdvertising ? "Advertising" : "Ready"
-                    }()
-                    Text("Device ID: \(DeviceIdentityStore.currentDeviceID.prefix(8))… · \(lanBadge)")
+                    Text("Device ID: \(DeviceIdentityStore.currentDeviceID.prefix(8))… · \(lanBadgeText)")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(Theme.textSecondary)
                 }
@@ -101,7 +102,7 @@ struct CatalogSyncView: View {
             if let transportErr = transport.lastTransportError {
                 Text("Local Network: \(transportErr). Check iOS Settings → Privacy & Security → Local Network → PhotoForge.")
                     .font(.system(size: 12, design: .rounded))
-                    .foregroundStyle(Theme.warning)
+                    .foregroundStyle(Color.orange)
             }
 
             if let error = sync.lastError {
