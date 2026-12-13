@@ -136,10 +136,16 @@ final class BackgroundJobsTests: XCTestCase {
             notifyOnCompletion: false
         )
 
-        let resumerCalledExpectation = expectation(description: "Resumer completed job after Resume All")
+        final class ResumedFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func mark() { lock.lock(); value = true; lock.unlock() }
+            var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
+        }
+        let resumerCalled = ResumedFlag()
         manager.registerPayloadResumer(for: .cubeBatch) { _, context in
             await context.updateProgress(1.0, 1, 1, "Resumed Done", false, nil)
-            resumerCalledExpectation.fulfill()
+            resumerCalled.mark()
             return .finished(subtitle: "Resumed Done")
         }
 
@@ -155,7 +161,7 @@ final class BackgroundJobsTests: XCTestCase {
         }
 
         // Wait until expiration moves job to .interrupted
-        for _ in 0..<60 {
+        for _ in 0..<120 {
             if manager.record(for: jobID)?.state == .interrupted {
                 break
             }
@@ -168,13 +174,13 @@ final class BackgroundJobsTests: XCTestCase {
         mockRunner.expireFirstAttempt = false
         manager.resumeAllInterrupted()
 
-        await fulfillment(of: [resumerCalledExpectation], timeout: 8.0)
-        for _ in 0..<40 {
-            if manager.record(for: jobID)?.state == .finished {
+        for _ in 0..<200 {
+            if resumerCalled.isSet && manager.record(for: jobID)?.state == .finished {
                 break
             }
             try await Task.sleep(nanoseconds: 25_000_000)
         }
+        XCTAssertTrue(resumerCalled.isSet, "Resumer should have run after Resume All")
         XCTAssertEqual(manager.record(for: jobID)?.state, .finished)
     }
 
