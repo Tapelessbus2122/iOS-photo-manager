@@ -45,7 +45,7 @@ final class AndroidPreviewHubTests: XCTestCase {
     }
 
     func testParseProcessingAndUnavailableEntriesWithoutPreviews() throws {
-        let processing = makeRow(path: "DCIM/processing.arw", status: "PROCESSING", previews: false)
+        let processing = makeRow(path: "DCIM/processing.arw", status: "PROCESSING", previews: false, capture: nil)
         let unavailable = makeRow(
             path: "DCIM/unavailable.dng",
             status: "UNAVAILABLE",
