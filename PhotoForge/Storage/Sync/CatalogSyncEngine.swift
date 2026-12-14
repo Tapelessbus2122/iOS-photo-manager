@@ -300,14 +300,15 @@ final class CatalogSyncEngine: ObservableObject {
 
     // MARK: - Changelog Recording
 
+    @discardableResult
     func recordLocalChange(
         entityKind: SyncEntityKind,
         entityKey: String,
         isDelete: Bool = false,
         relativeFilePath: String? = nil,
         sha256: String? = nil
-    ) {
-        guard !isApplyingRemoteChanges, !Self.suppressionGate.isSuppressed else { return }
+    ) -> HybridLogicalClock? {
+        guard !isApplyingRemoteChanges, !Self.suppressionGate.isSuppressed else { return nil }
         let ticked = clock.tick()
         persistClock()
 
@@ -321,9 +322,40 @@ final class CatalogSyncEngine: ObservableObject {
             sha256: sha256
         )
         changelog.append(record)
-        if changelog.count > 2000 {
-            changelog.removeFirst(changelog.count - 2000)
+        trimChangelogPreservingTombstones()
+        persistChangelog()
+        return ticked
+    }
+
+    /// Routine history is capped, but deletion markers are retained so unrelated
+    /// photo activity cannot make a forgotten deletion resurrect from an old peer.
+    private func trimChangelogPreservingTombstones() {
+        guard changelog.count > 2000 else { return }
+        let tombstones = changelog.filter {
+            $0.isDelete && ($0.entityKind == .workflow || $0.entityKind == .gearPlanner)
         }
+        let remainingCapacity = max(0, 2000 - tombstones.count)
+        let regularRecords = changelog.filter {
+            !($0.isDelete && ($0.entityKind == .workflow || $0.entityKind == .gearPlanner))
+        }.suffix(remainingCapacity)
+        changelog = Array(regularRecords) + tombstones
+        changelog.sort { $0.clock < $1.clock }
+    }
+
+    /// Retain workflow and gear tombstones learned from other devices. Keeping the
+    /// original record IDs makes this idempotent and lets NAS Hub devices forward
+    /// deletions without creating a new change on every sync.
+    private func rememberRemoteEntityChanges(_ incoming: [SyncChangeRecord]) {
+        let existingIDs = Set(changelog.map(\.id))
+        let newRecords = incoming.filter {
+            $0.isDelete
+                && ($0.entityKind == .workflow || $0.entityKind == .gearPlanner)
+                && !existingIDs.contains($0.id)
+        }
+        guard !newRecords.isEmpty else { return }
+        changelog.append(contentsOf: newRecords)
+        changelog.sort { $0.clock < $1.clock }
+        trimChangelogPreservingTombstones()
         persistChangelog()
     }
 
@@ -506,6 +538,9 @@ final class CatalogSyncEngine: ObservableObject {
             isApplyingRemoteChanges = false
         }
 
+        rememberRemoteEntityChanges(payload.changes)
+        let entityChanges = changelog + payload.changes
+
         var applied = 0
         for rec in payload.changes {
             _ = clock.receive(remote: rec.clock)
@@ -531,10 +566,11 @@ final class CatalogSyncEngine: ObservableObject {
             applied += (try? PhotoAnnotationStore.mergeSyncedAnnotations(expandedAnnotations)) ?? 0
         }
 
-        // 3. Workflows
-        if !payload.workflows.isEmpty {
-            applied += WorkflowStore.shared.mergeImported(payload.workflows)
-        }
+        // 3. Workflows (including edits and deletion tombstones)
+        applied += WorkflowStore.shared.mergeSynced(
+            payload.workflows,
+            changes: entityChanges
+        )
 
         // 4. .cube LUT library & embedded files
         if let cube = payload.cubeSnapshot {
@@ -548,10 +584,16 @@ final class CatalogSyncEngine: ObservableObject {
             applied += BackupPresetStore.shared.mergeImported(payload.backupPresets)
         }
 
-        // 6. Gear Locker, Packing Lists & Battery Charge States
+        // 6. Gear Locker, Packing Lists, Templates, Catalog & Battery Charge States
         if let gear = payload.gearSnapshot {
-            let gearSummary = GearPlannerStore.shared.importSnapshot(gear)
-            applied += gearSummary.addedInventory + gearSummary.addedLists
+            let gearSummary = GearPlannerStore.shared.mergeSyncedSnapshot(
+                gear,
+                changes: entityChanges
+            )
+            applied += gearSummary.addedInventory
+                + gearSummary.addedTemplates
+                + gearSummary.addedLists
+                + gearSummary.addedCatalogEntries
         }
 
         // 7. Server profiles (always non-secret first)

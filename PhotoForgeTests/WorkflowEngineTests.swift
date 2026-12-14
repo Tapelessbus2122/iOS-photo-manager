@@ -299,6 +299,116 @@ final class WorkflowEngineTests: XCTestCase {
         XCTAssertEqual(storeB.workflows[0].edges.first?.condition?.minRating, 3)
         XCTAssertEqual(storeB.workflows[0].edges.first?.conditionLabel, "3★+")
     }
+
+    @MainActor
+    func testWorkflowSyncMergesEditsAndHonorsDeletionTombstones() throws {
+        let storageURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("photoforge-wf-sync-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: storageURL) }
+
+        let store = WorkflowStore(storageURL: storageURL, seedTemplatesIfMissing: false)
+        let start = Date(timeIntervalSince1970: 2_000_000)
+        let original = WorkflowDefinition(
+            name: "Original Workflow",
+            nodes: [WorkflowNode(label: "Export", step: .export(WorkflowExportConfig()))],
+            edges: [],
+            createdAt: start,
+            updatedAt: start
+        )
+
+        XCTAssertEqual(store.mergeSynced([original], changes: []), 1)
+
+        var edited = original
+        edited.name = "Edited on iPad"
+        edited.updatedAt = start.addingTimeInterval(10)
+        XCTAssertEqual(store.mergeSynced([edited], changes: []), 1)
+        XCTAssertEqual(store.workflow(id: original.id)?.name, "Edited on iPad")
+
+        let deletedAt = start.addingTimeInterval(20)
+        let deletion = SyncChangeRecord(
+            clock: HybridLogicalClock(
+                physicalMillis: Int64((deletedAt.timeIntervalSince1970 * 1000).rounded()),
+                logicalCounter: 0,
+                deviceID: "iPad"
+            ),
+            entityKind: .workflow,
+            entityKey: original.id.uuidString,
+            isDelete: true
+        )
+
+        XCTAssertEqual(store.mergeSynced([edited], changes: [deletion]), 1)
+        XCTAssertNil(store.workflow(id: original.id))
+        XCTAssertEqual(store.mergeSynced([edited], changes: [deletion]), 0, "A stale snapshot must not resurrect a deleted workflow")
+
+        var recreated = edited
+        recreated.name = "Recreated after deletion"
+        recreated.updatedAt = start.addingTimeInterval(30)
+        XCTAssertEqual(store.mergeSynced([recreated], changes: [deletion]), 1)
+        XCTAssertEqual(store.workflow(id: original.id)?.name, "Recreated after deletion")
+    }
+
+    @MainActor
+    func testWorkflowSyncClockSurvivesISO8601AndResolvesSameSecondEdits() throws {
+        let storageURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("photoforge-wf-clock-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: storageURL) }
+
+        let store = WorkflowStore(storageURL: storageURL, seedTemplatesIfMissing: false)
+        let updatedAt = Date(timeIntervalSince1970: 2_000_000.25)
+        let id = UUID()
+        var local = WorkflowDefinition(
+            id: id,
+            name: "iPhone Edit",
+            nodes: [WorkflowNode(label: "Export", step: .export(WorkflowExportConfig()))],
+            edges: [],
+            updatedAt: updatedAt,
+            syncClock: HybridLogicalClock(
+                physicalMillis: 2_000_000_250,
+                logicalCounter: 0,
+                deviceID: "iPhone"
+            )
+        )
+        _ = store.mergeSynced([local], changes: [])
+
+        local.name = "iPad Edit"
+        local.syncClock = HybridLogicalClock(
+            physicalMillis: 2_000_000_250,
+            logicalCounter: 1,
+            deviceID: "iPhone"
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let encoded = try encoder.encode([local])
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let wireWorkflow = try XCTUnwrap(decoder.decode([WorkflowDefinition].self, from: encoded).first)
+        XCTAssertEqual(wireWorkflow.syncClock?.logicalCounter, 1)
+
+        XCTAssertEqual(store.mergeSynced([wireWorkflow], changes: []), 1)
+        XCTAssertEqual(store.workflow(id: id)?.name, "iPad Edit")
+
+        let deletion = SyncChangeRecord(
+            clock: HybridLogicalClock(
+                physicalMillis: 2_000_000_250,
+                logicalCounter: 2,
+                deviceID: "iPhone"
+            ),
+            entityKind: .workflow,
+            entityKey: id.uuidString,
+            isDelete: true
+        )
+        XCTAssertEqual(store.mergeSynced([wireWorkflow], changes: [deletion]), 1)
+        XCTAssertNil(store.workflow(id: id))
+
+        local.name = "Recreated in the same millisecond"
+        local.syncClock = HybridLogicalClock(
+            physicalMillis: 2_000_000_250,
+            logicalCounter: 3,
+            deviceID: "iPhone"
+        )
+        XCTAssertEqual(store.mergeSynced([local], changes: [deletion]), 1)
+        XCTAssertEqual(store.workflow(id: id)?.name, "Recreated in the same millisecond")
+    }
 }
 
 private final class LockedFlag: @unchecked Sendable {

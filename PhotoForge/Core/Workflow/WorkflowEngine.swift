@@ -38,13 +38,16 @@ final class WorkflowStore: ObservableObject {
     func save(_ workflow: WorkflowDefinition) {
         var updated = workflow
         updated.updatedAt = Date()
+        updated.syncClock = CatalogSyncEngine.shared.recordLocalChange(
+            entityKind: .workflow,
+            entityKey: updated.id.uuidString
+        ) ?? workflow.syncClock
         if let index = workflows.firstIndex(where: { $0.id == updated.id }) {
             workflows[index] = updated
         } else {
             workflows.insert(updated, at: 0)
         }
         saveAll()
-        CatalogSyncEngine.shared.recordLocalChange(entityKind: .workflow, entityKey: updated.id.uuidString)
     }
 
     func delete(id: UUID) {
@@ -80,7 +83,7 @@ final class WorkflowStore: ObservableObject {
                 conditionLabel: edge.conditionLabel
             )
         }
-        let copy = WorkflowDefinition(
+        var copy = WorkflowDefinition(
             id: UUID(),
             name: "\(original.name) Copy",
             notes: original.notes,
@@ -91,9 +94,12 @@ final class WorkflowStore: ObservableObject {
             createdAt: Date(),
             updatedAt: Date()
         )
+        copy.syncClock = CatalogSyncEngine.shared.recordLocalChange(
+            entityKind: .workflow,
+            entityKey: copy.id.uuidString
+        )
         workflows.insert(copy, at: 0)
         saveAll()
-        CatalogSyncEngine.shared.recordLocalChange(entityKind: .workflow, entityKey: copy.id.uuidString)
         return copy
     }
 
@@ -125,6 +131,62 @@ final class WorkflowStore: ObservableObject {
             saveAll()
         }
         return addedOrUpdated
+    }
+
+    /// Merges full workflow snapshots from another device with causal-clock
+    /// conflict resolution and persistent deletion tombstones. Manual workflow
+    /// imports intentionally use `mergeImported` instead so they never delete.
+    @discardableResult
+    func mergeSynced(
+        _ imported: [WorkflowDefinition],
+        changes: [SyncChangeRecord]
+    ) -> Int {
+        let tombstones = SyncEntityTombstones.latest(kind: .workflow, changes: changes)
+        var applied = 0
+
+        for (index, existing) in workflows.enumerated().reversed() {
+            guard let tombstone = tombstones[existing.id.uuidString],
+                  SyncEntityTombstones.suppressesUpdate(
+                      updatedAt: existing.updatedAt,
+                      updateClock: existing.syncClock,
+                      tombstone: tombstone
+                  ) else {
+                continue
+            }
+            workflows.remove(at: index)
+            applied += 1
+        }
+
+        for item in imported {
+            let tombstone = tombstones[item.id.uuidString]
+            guard !SyncEntityTombstones.suppressesUpdate(
+                updatedAt: item.updatedAt,
+                updateClock: item.syncClock,
+                tombstone: tombstone
+            ) else {
+                continue
+            }
+            if let index = workflows.firstIndex(where: { $0.id == item.id }) {
+                if SyncEntityTombstones.shouldTakeRemote(
+                    localUpdatedAt: workflows[index].updatedAt,
+                    localClock: workflows[index].syncClock,
+                    remoteUpdatedAt: item.updatedAt,
+                    remoteClock: item.syncClock
+                ) {
+                    workflows[index] = item
+                    applied += 1
+                }
+            } else {
+                workflows.append(item)
+                applied += 1
+            }
+        }
+
+        if applied > 0 {
+            workflows.sort { $0.updatedAt > $1.updatedAt }
+            saveAll()
+        }
+        return applied
     }
 
     /// Exports one or more workflows as a shareable `.pfworkflow` JSON archive in a temporary file.
@@ -193,13 +255,14 @@ final class WorkflowStore: ObservableObject {
                 }
             }
             wf.updatedAt = Date()
+            wf.syncClock = CatalogSyncEngine.shared.recordLocalChange(
+                entityKind: .workflow,
+                entityKey: wf.id.uuidString
+            ) ?? wf.syncClock
             normalized.append(wf)
         }
 
         let count = mergeImported(normalized)
-        for wf in normalized {
-            CatalogSyncEngine.shared.recordLocalChange(entityKind: .workflow, entityKey: wf.id.uuidString)
-        }
         return max(count, normalized.count)
     }
 
