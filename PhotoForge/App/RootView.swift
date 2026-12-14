@@ -179,9 +179,11 @@ struct RootView: View {
         }
         .onAppear {
             ConditionMonitor.shared.setScenePhase(scenePhase)
+            AndroidPreviewAutoRefreshController.shared.setApplicationActive(scenePhase == .active)
         }
         .onChange(of: scenePhase) { _, phase in
             ConditionMonitor.shared.setScenePhase(phase)
+            AndroidPreviewAutoRefreshController.shared.setApplicationActive(phase == .active)
         }
         .sheet(isPresented: $navigation.showJobsCenter) {
             JobsCenterView()
