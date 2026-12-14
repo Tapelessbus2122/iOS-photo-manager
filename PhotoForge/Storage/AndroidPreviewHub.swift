@@ -334,7 +334,7 @@ enum AndroidPreviewHub {
         return path
     }
 
-    private static func lastPathComponent(_ path: String) -> String {
+    static func lastPathComponent(_ path: String) -> String {
         String(path.split(separator: "/").last ?? "")
     }
 }
