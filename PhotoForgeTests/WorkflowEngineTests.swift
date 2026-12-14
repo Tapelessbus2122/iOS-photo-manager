@@ -310,7 +310,7 @@ final class WorkflowEngineTests: XCTestCase {
         let start = Date(timeIntervalSince1970: 2_000_000)
         let original = WorkflowDefinition(
             name: "Original Workflow",
-            nodes: [WorkflowNode(label: "Export", step: .export(WorkflowExportConfig()))],
+            nodes: [WorkflowNode(label: "Export", step: .export(WorkflowExportConfig()), positionX: 0, positionY: 0)],
             edges: [],
             createdAt: start,
             updatedAt: start
@@ -359,7 +359,7 @@ final class WorkflowEngineTests: XCTestCase {
         var local = WorkflowDefinition(
             id: id,
             name: "iPhone Edit",
-            nodes: [WorkflowNode(label: "Export", step: .export(WorkflowExportConfig()))],
+            nodes: [WorkflowNode(label: "Export", step: .export(WorkflowExportConfig()), positionX: 0, positionY: 0)],
             edges: [],
             updatedAt: updatedAt,
             syncClock: HybridLogicalClock(
