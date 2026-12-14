@@ -125,7 +125,7 @@ final class AndroidPreviewHubTests: XCTestCase {
         XCTAssertThrowsError(try parse(rows: [makeRow(status: "UNKNOWN")]))
         XCTAssertThrowsError(try parse(rows: [makeRow(size: -1)]))
         XCTAssertThrowsError(try parse(rows: [makeRow(thumbnailPath: "DCIM/original.jpg")]))
-        var missingPathFields = makeRow(previews: false, status: "UNAVAILABLE")
+        var missingPathFields = makeRow(status: "UNAVAILABLE", previews: false)
             .split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
         missingPathFields[6] = "10"
         missingPathFields[7] = "320"

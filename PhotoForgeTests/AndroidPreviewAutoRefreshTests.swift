@@ -15,7 +15,7 @@ final class AndroidPreviewAutoRefreshTests: XCTestCase {
             preferences: preferences,
             automaticInterval: 0.01,
             profilesProvider: { [profile] },
-            loader: { profile in await loader.load(profile: profile) }
+            loader: { profile in try await loader.load(profile: profile) }
         )
 
         controller.setApplicationActive(true)
@@ -41,7 +41,7 @@ final class AndroidPreviewAutoRefreshTests: XCTestCase {
             preferences: preferences,
             automaticInterval: 0.005,
             profilesProvider: { [profile] },
-            loader: { profile in await loader.load(profile: profile) }
+            loader: { profile in try await loader.load(profile: profile) }
         )
 
         controller.setApplicationActive(true)
@@ -79,7 +79,7 @@ final class AndroidPreviewAutoRefreshTests: XCTestCase {
         let controller = AndroidPreviewAutoRefreshController(
             preferences: preferences,
             profilesProvider: { [profile] },
-            loader: { profile in await loader.load(profile: profile) }
+            loader: { profile in try await loader.load(profile: profile) }
         )
 
         await controller.refresh(profile: profile)
