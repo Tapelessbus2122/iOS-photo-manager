@@ -19,7 +19,7 @@ permissions:
   actions: read
 
 env:
-  VERSION: "1.17.2"
+  VERSION: "1.17.3"
 
 jobs:
   check:
@@ -291,8 +291,13 @@ jobs:
 
             **Install:** the IPA is not code signed. Sideload it with AltStore, Sideloadly or Xcode using your own Apple ID, or sign it with your team before installing. In LiveContainer, turn on "Fix File Picker" (and leave "(Legacy) Fix File Picker" off) in PhotoForge's settings so external drives can be added.
 
-            **What's new in v1.17.2**
-            - SFTP connection failures now show the specific NIOSSH diagnostic instead of the generic "NIOSSHError error 1", with actionable guidance for algorithm negotiation, protocol, authentication, and channel failures.
+            **What's new in v1.17.3**
+            - Optional Android preview hub: receive photos on Android, extract embedded JPEG thumbnails/review images, and browse lightweight previews on iPhone/iPad without downloading every RAW original.
+            - Automatic preview refresh while PhotoForge is open, plus a Manual Refresh Only setting; no continuous background-update promise.
+            - Download selected originals or 4★+ keepers through the existing size-verified, collision-safe Inbox importer, with a working receipt-sync retry path.
+            - Sync workflows, Gear Locker items, packing checklists, custom templates/catalog entries, and battery state across devices with causal conflict resolution and persistent deletion tombstones.
+            - Built-in gear catalog edits, resets, deletions, and restores now synchronize consistently.
+            - Includes v1.17.2's clearer NIOSSH/SFTP connection diagnostics.
 
             **Contents**
             - Batch RAW → 16-bit linear DNG denoise using TreeNetDenoise, Light, SuperLight and Heavy (Core ML, on-device)
