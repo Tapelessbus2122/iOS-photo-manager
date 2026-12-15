@@ -20,8 +20,9 @@ final class EnergyPlannerTests: XCTestCase {
         XCTAssertEqual(plan.totalWh, 51.2, accuracy: 0.0001)
         XCTAssertEqual(plan.reserveWh, 12.8, accuracy: 0.0001)
         XCTAssertEqual(plan.requiredWh, 64, accuracy: 0.0001)
-        XCTAssertEqual(plan.shortfallWh, 64, accuracy: 0.0001)
-        XCTAssertEqual(plan.uncoveredWh, 64, accuracy: 0.0001)
+        XCTAssertEqual(plan.packedWh, 40, accuracy: 0.0001)
+        XCTAssertEqual(plan.shortfallWh, 24, accuracy: 0.0001)
+        XCTAssertEqual(plan.uncoveredWh, 24, accuracy: 0.0001)
     }
 
     func testOffloadDoesNotReduceHeavyProcessing() {
@@ -54,9 +55,15 @@ final class EnergyPlannerTests: XCTestCase {
             chargePercent: 80
         )
         let required = worksheet(shootHours: 8)
+        let packedBank = GearChecklistEntry(
+            gearItemID: bank.id,
+            name: bank.name,
+            category: .power,
+            specs: bank.specs
+        )
         let plan = EnergyPlannerCalculator.plan(
             worksheet: required,
-            checklist: list([cameraBody()]),
+            checklist: list([cameraBody(), packedBank]),
             inventory: [bank]
         )
 
@@ -66,9 +73,15 @@ final class EnergyPlannerTests: XCTestCase {
 
     func testFallbackUsesEfficiencyAndChargeWithoutDoubleDeratingRatedOutput() {
         let bank = powerItem(kind: .powerBank, cellWh: 100, chargePercent: 80)
+        let packedBank = GearChecklistEntry(
+            gearItemID: bank.id,
+            name: bank.name,
+            category: .power,
+            specs: bank.specs
+        )
         let plan = EnergyPlannerCalculator.plan(
             worksheet: worksheet(shootHours: 8),
-            checklist: list([cameraBody()]),
+            checklist: list([cameraBody(), packedBank]),
             inventory: [bank]
         )
         XCTAssertEqual(plan.packedWh, 64, accuracy: 0.0001)
