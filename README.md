@@ -64,6 +64,12 @@ Each download is written to a hidden local partial file, size-verified, and move
 
 This is a user-initiated foreground import, not automatic background push or PhotoForge's separate Camera FTP Live Ingest. See the Android companion repository for setup and physical-device validation requirements.
 
+### Optional Android preview hub
+
+Enable **Settings → Android Photo Bridge → Android Preview Hub**, enable preview generation in the Android companion, then open the Android FTP server and choose **Android Preview Hub**. The companion extracts embedded JPEG thumbnails and review images rather than rendering RAW sensor data. PhotoForge refreshes the preview catalog automatically only while it is open by default; **Manual Refresh Only** disables automatic updates and retains button/pull-to-refresh actions.
+
+Browse previews and rate photos without downloading their RAW originals. **Download Selected Originals**, individual **Original** actions, and **Download Keepers (4★+)** reuse the existing size-verified, collision-safe Inbox importer and per-device receipts. Preview loads never fall back to original downloads, and no continuous refresh occurs while PhotoForge is closed or backgrounded. The existing **Import New Photos…** importer and all iOS-only editing, denoise, workflow, and ingest features remain available when Android is disabled or unavailable.
+
 ## Architecture
 
 ```

@@ -113,7 +113,7 @@ struct CatalogSyncView: View {
         } header: {
             Text("This Device")
         } footer: {
-            Text("Syncs Motorsport events, ratings, tags, pins, GPX, workflows, .cube LUTs, backup presets, gear lists/battery state, non-secret server profiles, and selected photo originals. Videos are never synced.")
+            Text("Syncs Motorsport events, ratings, tags, pins, GPX, workflows, .cube LUTs, backup presets, Gear Locker items, custom gear/catalog entries, packing checklists, templates and battery state—including edits and deletions—plus non-secret server profiles and selected photo originals. Videos are never synced.")
         }
     }
 

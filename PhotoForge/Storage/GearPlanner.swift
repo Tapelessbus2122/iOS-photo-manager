@@ -688,6 +688,8 @@ struct GearCatalogEntry: Identifiable, Codable, Hashable, Sendable {
     var notes: String
     var specs: GearSpecs
     var isBuiltIn: Bool
+    var updatedAt: Date
+    var syncClock: HybridLogicalClock?
 
     init(
         id: UUID = UUID(),
@@ -700,7 +702,9 @@ struct GearCatalogEntry: Identifiable, Codable, Hashable, Sendable {
         weightGrams: Int? = nil,
         notes: String = "",
         specs: GearSpecs = GearSpecs(),
-        isBuiltIn: Bool = false
+        isBuiltIn: Bool = false,
+        updatedAt: Date = .distantPast,
+        syncClock: HybridLogicalClock? = nil
     ) {
         self.id = id
         self.brand = brand
@@ -713,6 +717,8 @@ struct GearCatalogEntry: Identifiable, Codable, Hashable, Sendable {
         self.notes = notes
         self.specs = specs
         self.isBuiltIn = isBuiltIn
+        self.updatedAt = updatedAt
+        self.syncClock = syncClock
     }
 
     init(from decoder: Decoder) throws {
@@ -728,6 +734,8 @@ struct GearCatalogEntry: Identifiable, Codable, Hashable, Sendable {
         notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
         specs = try c.decodeIfPresent(GearSpecs.self, forKey: .specs) ?? GearSpecs()
         isBuiltIn = try c.decodeIfPresent(Bool.self, forKey: .isBuiltIn) ?? false
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .distantPast
+        syncClock = try c.decodeIfPresent(HybridLogicalClock.self, forKey: .syncClock)
     }
 
     var searchableText: String {
@@ -753,6 +761,8 @@ struct GearItem: Identifiable, Codable, Hashable, Sendable {
     var purchasePrice: Double? = nil
     var currencyCode: String = "USD"
     var batteryUnits: [GearBatteryUnit] = []
+    var updatedAt: Date = Date()
+    var syncClock: HybridLogicalClock? = nil
 
     init(id: UUID = UUID(),
          name: String,
@@ -768,7 +778,9 @@ struct GearItem: Identifiable, Codable, Hashable, Sendable {
          purchaseDate: Date? = nil,
          purchasePrice: Double? = nil,
          currencyCode: String = "USD",
-         batteryUnits: [GearBatteryUnit] = []) {
+         batteryUnits: [GearBatteryUnit] = [],
+         updatedAt: Date = Date(),
+         syncClock: HybridLogicalClock? = nil) {
         self.id = id
         self.name = name
         self.category = category
@@ -785,6 +797,8 @@ struct GearItem: Identifiable, Codable, Hashable, Sendable {
         let trimmedCurrency = currencyCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         self.currencyCode = trimmedCurrency.isEmpty ? "USD" : trimmedCurrency
         self.batteryUnits = batteryUnits
+        self.updatedAt = updatedAt
+        self.syncClock = syncClock
     }
 
     init(from decoder: Decoder) throws {
@@ -807,6 +821,8 @@ struct GearItem: Identifiable, Codable, Hashable, Sendable {
             .uppercased()
         currencyCode = decodedCurrency.isEmpty ? "USD" : decodedCurrency
         batteryUnits = try c.decodeIfPresent([GearBatteryUnit].self, forKey: .batteryUnits) ?? []
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .distantPast
+        syncClock = try c.decodeIfPresent(HybridLogicalClock.self, forKey: .syncClock)
     }
 
     var totalInsuredValue: Double {
@@ -912,6 +928,9 @@ struct GearKitTemplate: Identifiable, Codable, Hashable, Sendable {
     var summary: String
     var entries: [GearChecklistEntry]
     var isBuiltIn: Bool = false
+    /// Optional for backward-compatible decoding of snapshots created before sync timestamps existed.
+    var updatedAt: Date? = Date()
+    var syncClock: HybridLogicalClock? = nil
 
     static let motorsportTracksideID = UUID(uuidString: "A1000001-0001-4000-8000-000000000001")!
     static let nightLowLightID = UUID(uuidString: "A1000001-0001-4000-8000-000000000002")!
@@ -989,6 +1008,7 @@ struct GearPackingList: Identifiable, Codable, Hashable, Sendable {
     var locationLongitude: Double? = nil
     var timeZoneIdentifier: String? = nil
     var defaultAimBearingDegrees: Double? = nil
+    var syncClock: HybridLogicalClock? = nil
 
     init(id: UUID = UUID(),
          title: String,
@@ -1003,7 +1023,8 @@ struct GearPackingList: Identifiable, Codable, Hashable, Sendable {
          locationLatitude: Double? = nil,
          locationLongitude: Double? = nil,
          timeZoneIdentifier: String? = nil,
-         defaultAimBearingDegrees: Double? = nil) {
+         defaultAimBearingDegrees: Double? = nil,
+         syncClock: HybridLogicalClock? = nil) {
         self.id = id
         self.title = title
         self.shootDate = shootDate
@@ -1018,6 +1039,7 @@ struct GearPackingList: Identifiable, Codable, Hashable, Sendable {
         self.locationLongitude = locationLongitude
         self.timeZoneIdentifier = timeZoneIdentifier
         self.defaultAimBearingDegrees = defaultAimBearingDegrees.map { SolarLunarCalculator.normalizedDegrees($0) }
+        self.syncClock = syncClock
     }
 
     init(from decoder: Decoder) throws {
@@ -1030,12 +1052,13 @@ struct GearPackingList: Identifiable, Codable, Hashable, Sendable {
         notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
         entries = try c.decodeIfPresent([GearChecklistEntry].self, forKey: .entries) ?? []
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
-        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? createdAt
         maxBagWeightGrams = try c.decodeIfPresent(Int.self, forKey: .maxBagWeightGrams).flatMap { $0 > 0 ? $0 : nil }
         locationLatitude = try c.decodeIfPresent(Double.self, forKey: .locationLatitude)
         locationLongitude = try c.decodeIfPresent(Double.self, forKey: .locationLongitude)
         timeZoneIdentifier = try c.decodeIfPresent(String.self, forKey: .timeZoneIdentifier)
         defaultAimBearingDegrees = try c.decodeIfPresent(Double.self, forKey: .defaultAimBearingDegrees)
+        syncClock = try c.decodeIfPresent(HybridLogicalClock.self, forKey: .syncClock)
     }
 
     var locationCoordinate: CLLocationCoordinate2D? {
@@ -1142,6 +1165,8 @@ struct GearPlannerSnapshot: Codable {
     var catalogOverrides: [GearCatalogEntry] = []
     var customCatalogEntries: [GearCatalogEntry] = []
     var deletedBuiltInCatalogIDs: [UUID] = []
+    /// Causal versions for edited, deleted, reset, and restored built-in entries.
+    var builtInCatalogClocks: [String: HybridLogicalClock] = [:]
 
     init(
         version: Int = 2,
@@ -1150,7 +1175,8 @@ struct GearPlannerSnapshot: Codable {
         lists: [GearPackingList] = [],
         catalogOverrides: [GearCatalogEntry] = [],
         customCatalogEntries: [GearCatalogEntry] = [],
-        deletedBuiltInCatalogIDs: [UUID] = []
+        deletedBuiltInCatalogIDs: [UUID] = [],
+        builtInCatalogClocks: [String: HybridLogicalClock] = [:]
     ) {
         self.version = version
         self.inventory = inventory
@@ -1159,6 +1185,7 @@ struct GearPlannerSnapshot: Codable {
         self.catalogOverrides = catalogOverrides
         self.customCatalogEntries = customCatalogEntries
         self.deletedBuiltInCatalogIDs = deletedBuiltInCatalogIDs
+        self.builtInCatalogClocks = builtInCatalogClocks
     }
 
     init(from decoder: Decoder) throws {
@@ -1170,6 +1197,10 @@ struct GearPlannerSnapshot: Codable {
         catalogOverrides = try c.decodeIfPresent([GearCatalogEntry].self, forKey: .catalogOverrides) ?? []
         customCatalogEntries = try c.decodeIfPresent([GearCatalogEntry].self, forKey: .customCatalogEntries) ?? []
         deletedBuiltInCatalogIDs = try c.decodeIfPresent([UUID].self, forKey: .deletedBuiltInCatalogIDs) ?? []
+        builtInCatalogClocks = try c.decodeIfPresent(
+            [String: HybridLogicalClock].self,
+            forKey: .builtInCatalogClocks
+        ) ?? [:]
     }
 }
 
@@ -1203,6 +1234,7 @@ final class GearPlannerStore: ObservableObject {
     @Published private(set) var customCatalogEntries: [GearCatalogEntry] = []
     @Published private(set) var deletedBuiltInCatalogIDs: Set<UUID> = []
 
+    private var builtInCatalogClocks: [String: HybridLogicalClock] = [:]
     private let storageURL: URL
 
     init(storageURL: URL? = nil) {
@@ -1231,6 +1263,23 @@ final class GearPlannerStore: ObservableObject {
         return builtIn + customCatalogEntries
     }
 
+    private func recordSyncChange(_ entityKey: String) -> HybridLogicalClock? {
+        CatalogSyncEngine.shared.recordLocalChange(
+            entityKind: .gearPlanner,
+            entityKey: entityKey
+        )
+    }
+
+    private func stampInventoryForSync(at index: Int) {
+        let item = inventory[index]
+        inventory[index].syncClock = recordSyncChange("inventory/\(item.id.uuidString)") ?? item.syncClock
+    }
+
+    private func stampListForSync(at index: Int) {
+        let list = lists[index]
+        lists[index].syncClock = recordSyncChange("list/\(list.id.uuidString)") ?? list.syncClock
+    }
+
     // MARK: - Editable Gear Database
 
     func builtInCatalogEntry(id: UUID) -> GearCatalogEntry? {
@@ -1257,11 +1306,19 @@ final class GearPlannerStore: ObservableObject {
         normalized.notes = entry.notes.trimmingCharacters(in: .whitespacesAndNewlines)
         normalized.defaultQuantity = max(1, entry.defaultQuantity)
         normalized.weightGrams = entry.weightGrams.flatMap { $0 > 0 ? $0 : nil }
+        normalized.updatedAt = Date()
+        normalized.syncClock = recordSyncChange("catalog/\(normalized.id.uuidString)") ?? normalized.syncClock
 
         if let base = BuiltInGearDatabase.byID[normalized.id] {
             normalized.isBuiltIn = true
+            if let syncClock = normalized.syncClock {
+                builtInCatalogClocks[normalized.id.uuidString] = syncClock
+            }
             deletedBuiltInCatalogIDs.remove(normalized.id)
-            if normalized == base {
+            var comparison = normalized
+            comparison.updatedAt = base.updatedAt
+            comparison.syncClock = base.syncClock
+            if comparison == base {
                 catalogOverrides.removeValue(forKey: normalized.id)
             } else {
                 catalogOverrides[normalized.id] = normalized
@@ -1279,6 +1336,9 @@ final class GearPlannerStore: ObservableObject {
 
     func resetBuiltInCatalogEntry(id: UUID) {
         guard isBuiltInCatalogEntry(id) else { return }
+        if let clock = recordSyncChange("catalog/\(id.uuidString)") {
+            builtInCatalogClocks[id.uuidString] = clock
+        }
         catalogOverrides.removeValue(forKey: id)
         deletedBuiltInCatalogIDs.remove(id)
         persist()
@@ -1286,16 +1346,34 @@ final class GearPlannerStore: ObservableObject {
 
     func deleteCatalogEntry(id: UUID) {
         if isBuiltInCatalogEntry(id) {
+            let clock = CatalogSyncEngine.shared.recordLocalChange(
+                entityKind: .gearPlanner,
+                entityKey: "catalog/\(id.uuidString)",
+                isDelete: true
+            )
+            if let clock {
+                builtInCatalogClocks[id.uuidString] = clock
+            }
             catalogOverrides.removeValue(forKey: id)
             deletedBuiltInCatalogIDs.insert(id)
         } else {
             customCatalogEntries.removeAll { $0.id == id }
+            CatalogSyncEngine.shared.recordLocalChange(
+                entityKind: .gearPlanner,
+                entityKey: "catalog/\(id.uuidString)",
+                isDelete: true
+            )
         }
         persist()
     }
 
     func restoreAllBuiltInCatalogEntries() {
         guard !deletedBuiltInCatalogIDs.isEmpty else { return }
+        for id in deletedBuiltInCatalogIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
+            if let clock = recordSyncChange("catalog/\(id.uuidString)") {
+                builtInCatalogClocks[id.uuidString] = clock
+            }
+        }
         deletedBuiltInCatalogIDs.removeAll()
         persist()
     }
@@ -1362,6 +1440,8 @@ final class GearPlannerStore: ObservableObject {
         } else {
             normalized.batteryUnits = []
         }
+        normalized.updatedAt = Date()
+        normalized.syncClock = recordSyncChange("inventory/\(normalized.id.uuidString)") ?? normalized.syncClock
         if let index = existingIndex {
             inventory[index] = normalized
         } else {
@@ -1430,6 +1510,8 @@ final class GearPlannerStore: ObservableObject {
         }
 
         inventory[itemIndex].batteryUnits = units
+        inventory[itemIndex].updatedAt = Date()
+        stampInventoryForSync(at: itemIndex)
         persist()
     }
 
@@ -1457,6 +1539,8 @@ final class GearPlannerStore: ObservableObject {
             units[index].lastChargedAt = now
         }
         inventory[itemIndex].batteryUnits = units
+        inventory[itemIndex].updatedAt = now
+        stampInventoryForSync(at: itemIndex)
         persist()
     }
 
@@ -1473,6 +1557,8 @@ final class GearPlannerStore: ObservableObject {
                 units[unitIndex].lastChargedAt = now
             }
             inventory[itemIndex].batteryUnits = units
+            inventory[itemIndex].updatedAt = now
+            stampInventoryForSync(at: itemIndex)
             changed = true
         }
         if changed {
@@ -1518,12 +1604,23 @@ final class GearPlannerStore: ObservableObject {
         }
         inventory[sourceIndex].batteryUnits = sourceUnits
         inventory[targetIndex].batteryUnits = targetUnits
+        inventory[sourceIndex].updatedAt = Date()
+        inventory[targetIndex].updatedAt = inventory[sourceIndex].updatedAt
+        stampInventoryForSync(at: sourceIndex)
+        if targetIndex != sourceIndex {
+            stampInventoryForSync(at: targetIndex)
+        }
         persist()
         return outcome
     }
 
     func deleteInventoryItem(id: UUID) {
         inventory.removeAll { $0.id == id }
+        CatalogSyncEngine.shared.recordLocalChange(
+            entityKind: .gearPlanner,
+            entityKey: "inventory/\(id.uuidString)",
+            isDelete: true
+        )
         persist()
     }
 
@@ -1631,7 +1728,7 @@ final class GearPlannerStore: ObservableObject {
         }
 
         let now = Date()
-        let list = GearPackingList(
+        var list = GearPackingList(
             title: resolvedTitle,
             shootDate: shootDate,
             location: location.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1645,6 +1742,7 @@ final class GearPlannerStore: ObservableObject {
             timeZoneIdentifier: timeZoneIdentifier,
             defaultAimBearingDegrees: defaultAimBearingDegrees
         )
+        list.syncClock = recordSyncChange("list/\(list.id.uuidString)")
         lists.insert(list, at: 0)
         persist()
         return list
@@ -1674,6 +1772,7 @@ final class GearPlannerStore: ObservableObject {
             lists[index].timeZoneIdentifier = timeZoneIdentifier
         }
         lists[index].updatedAt = Date()
+        stampListForSync(at: index)
         persist()
     }
 
@@ -1695,11 +1794,17 @@ final class GearPlannerStore: ObservableObject {
         lists[index].timeZoneIdentifier = timeZoneIdentifier
         lists[index].defaultAimBearingDegrees = aimBearingDegrees.map { SolarLunarCalculator.normalizedDegrees($0) }
         lists[index].updatedAt = Date()
+        stampListForSync(at: index)
         persist()
     }
 
     func deleteList(id: UUID) {
         lists.removeAll { $0.id == id }
+        CatalogSyncEngine.shared.recordLocalChange(
+            entityKind: .gearPlanner,
+            entityKey: "list/\(id.uuidString)",
+            isDelete: true
+        )
         persist()
     }
 
@@ -1723,7 +1828,7 @@ final class GearPlannerStore: ObservableObject {
                 specs: $0.specs
             )
         }
-        let copy = GearPackingList(
+        var copy = GearPackingList(
             title: title,
             shootDate: nil,
             location: existing.location,
@@ -1738,6 +1843,7 @@ final class GearPlannerStore: ObservableObject {
             timeZoneIdentifier: existing.timeZoneIdentifier,
             defaultAimBearingDegrees: existing.defaultAimBearingDegrees
         )
+        copy.syncClock = recordSyncChange("list/\(copy.id.uuidString)")
         lists.insert(copy, at: 0)
         persist()
         return copy
@@ -1749,6 +1855,7 @@ final class GearPlannerStore: ObservableObject {
             lists[index].entries[entryIndex].isPacked = false
         }
         lists[index].updatedAt = Date()
+        stampListForSync(at: index)
         persist()
     }
 
@@ -1757,6 +1864,7 @@ final class GearPlannerStore: ObservableObject {
               let entryIndex = lists[listIndex].entries.firstIndex(where: { $0.id == entryID }) else { return }
         lists[listIndex].entries[entryIndex].isPacked.toggle()
         lists[listIndex].updatedAt = Date()
+        stampListForSync(at: listIndex)
         persist()
     }
 
@@ -1771,6 +1879,7 @@ final class GearPlannerStore: ObservableObject {
         guard !normalized.name.isEmpty else { return }
         lists[listIndex].entries[entryIndex] = normalized
         lists[listIndex].updatedAt = Date()
+        stampListForSync(at: listIndex)
         persist()
     }
 
@@ -1785,6 +1894,7 @@ final class GearPlannerStore: ObservableObject {
         normalized.weightGrams = entry.weightGrams.flatMap { $0 > 0 ? $0 : nil }
         lists[listIndex].entries.append(normalized)
         lists[listIndex].updatedAt = Date()
+        stampListForSync(at: listIndex)
         persist()
     }
 
@@ -1798,6 +1908,7 @@ final class GearPlannerStore: ObservableObject {
         }
         if changed {
             lists[listIndex].updatedAt = Date()
+            stampListForSync(at: listIndex)
             persist()
         }
     }
@@ -1806,6 +1917,7 @@ final class GearPlannerStore: ObservableObject {
         guard let listIndex = lists.firstIndex(where: { $0.id == listID }) else { return }
         lists[listIndex].entries.removeAll { $0.id == entryID }
         lists[listIndex].updatedAt = Date()
+        stampListForSync(at: listIndex)
         persist()
     }
 
@@ -1830,7 +1942,7 @@ final class GearPlannerStore: ObservableObject {
                 specs: $0.specs
             )
         }
-        let template = GearKitTemplate(
+        var template = GearKitTemplate(
             name: resolvedName,
             summary: summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "\(templateEntries.count) items"
@@ -1838,6 +1950,7 @@ final class GearPlannerStore: ObservableObject {
             entries: templateEntries,
             isBuiltIn: false
         )
+        template.syncClock = recordSyncChange("template/\(template.id.uuidString)")
         customTemplates.append(template)
         persist()
         return template
@@ -1845,6 +1958,11 @@ final class GearPlannerStore: ObservableObject {
 
     func deleteCustomTemplate(id: UUID) {
         customTemplates.removeAll { $0.id == id && !$0.isBuiltIn }
+        CatalogSyncEngine.shared.recordLocalChange(
+            entityKind: .gearPlanner,
+            entityKey: "template/\(id.uuidString)",
+            isDelete: true
+        )
         persist()
     }
 
@@ -1878,7 +1996,11 @@ final class GearPlannerStore: ObservableObject {
     func importSnapshot(_ snapshot: GearPlannerSnapshot) -> GearImportSummary {
         let existingInventoryIDs = Set(inventory.map(\.id))
         var addedInventory = 0
-        for item in snapshot.inventory where !existingInventoryIDs.contains(item.id) {
+        for var item in snapshot.inventory where !existingInventoryIDs.contains(item.id) {
+            // A manual import is an intentional local addition. Give it a fresh
+            // causal version so an older deletion cannot remove it on next sync.
+            item.updatedAt = Date()
+            item.syncClock = recordSyncChange("inventory/\(item.id.uuidString)") ?? item.syncClock
             inventory.append(item)
             addedInventory += 1
         }
@@ -1886,14 +2008,18 @@ final class GearPlannerStore: ObservableObject {
 
         let existingTemplateIDs = Set(allTemplates.map(\.id))
         var addedTemplates = 0
-        for template in snapshot.customTemplates where !template.isBuiltIn && !existingTemplateIDs.contains(template.id) {
+        for var template in snapshot.customTemplates where !template.isBuiltIn && !existingTemplateIDs.contains(template.id) {
+            template.updatedAt = Date()
+            template.syncClock = recordSyncChange("template/\(template.id.uuidString)") ?? template.syncClock
             customTemplates.append(template)
             addedTemplates += 1
         }
 
         let existingListIDs = Set(lists.map(\.id))
         var addedLists = 0
-        for list in snapshot.lists where !existingListIDs.contains(list.id) {
+        for var list in snapshot.lists where !existingListIDs.contains(list.id) {
+            list.updatedAt = Date()
+            list.syncClock = recordSyncChange("list/\(list.id.uuidString)") ?? list.syncClock
             lists.append(list)
             addedLists += 1
         }
@@ -1905,6 +2031,8 @@ final class GearPlannerStore: ObservableObject {
         where !isBuiltInCatalogEntry(entry.id) && !existingCustomCatalogIDs.contains(entry.id) {
             var normalized = entry
             normalized.isBuiltIn = false
+            normalized.updatedAt = Date()
+            normalized.syncClock = recordSyncChange("catalog/\(normalized.id.uuidString)") ?? normalized.syncClock
             customCatalogEntries.append(normalized)
             addedCatalogEntries += 1
         }
@@ -1914,11 +2042,260 @@ final class GearPlannerStore: ObservableObject {
             && !deletedBuiltInCatalogIDs.contains(overrideEntry.id) {
             var normalized = overrideEntry
             normalized.isBuiltIn = true
+            normalized.updatedAt = Date()
+            normalized.syncClock = recordSyncChange("catalog/\(normalized.id.uuidString)") ?? normalized.syncClock
+            if let syncClock = normalized.syncClock {
+                builtInCatalogClocks[normalized.id.uuidString] = syncClock
+            }
             catalogOverrides[overrideEntry.id] = normalized
             addedCatalogEntries += 1
         }
 
         persist()
+        return GearImportSummary(
+            addedInventory: addedInventory,
+            addedTemplates: addedTemplates,
+            addedLists: addedLists,
+            addedCatalogEntries: addedCatalogEntries
+        )
+    }
+
+    /// Merges another device's complete gear snapshot using per-item causal clocks.
+    /// Deletion tombstones prevent an older full snapshot from resurrecting gear,
+    /// checklists, templates, or catalog entries removed on another device.
+    @discardableResult
+    func mergeSyncedSnapshot(
+        _ snapshot: GearPlannerSnapshot,
+        changes: [SyncChangeRecord]
+    ) -> GearImportSummary {
+        let tombstones = SyncEntityTombstones.latest(kind: .gearPlanner, changes: changes)
+
+        func isSuppressed(
+            _ prefix: String,
+            _ id: UUID,
+            _ updatedAt: Date,
+            _ updateClock: HybridLogicalClock?
+        ) -> Bool {
+            SyncEntityTombstones.suppressesUpdate(
+                updatedAt: updatedAt,
+                updateClock: updateClock,
+                tombstone: tombstones["\(prefix)/\(id.uuidString)"]
+            )
+        }
+
+        var addedInventory = 0
+        var addedTemplates = 0
+        var addedLists = 0
+        var addedCatalogEntries = 0
+
+        for index in inventory.indices.reversed()
+        where isSuppressed(
+            "inventory",
+            inventory[index].id,
+            inventory[index].updatedAt,
+            inventory[index].syncClock
+        ) {
+            inventory.remove(at: index)
+            addedInventory += 1
+        }
+        for item in snapshot.inventory {
+            guard !isSuppressed("inventory", item.id, item.updatedAt, item.syncClock) else { continue }
+            if let index = inventory.firstIndex(where: { $0.id == item.id }) {
+                if SyncEntityTombstones.shouldTakeRemote(
+                    localUpdatedAt: inventory[index].updatedAt,
+                    localClock: inventory[index].syncClock,
+                    remoteUpdatedAt: item.updatedAt,
+                    remoteClock: item.syncClock
+                ) {
+                    inventory[index] = item
+                    addedInventory += 1
+                }
+            } else {
+                inventory.append(item)
+                addedInventory += 1
+            }
+        }
+        sortInventory()
+
+        for index in customTemplates.indices.reversed()
+        where isSuppressed(
+            "template",
+            customTemplates[index].id,
+            customTemplates[index].updatedAt ?? .distantPast,
+            customTemplates[index].syncClock
+        ) {
+            customTemplates.remove(at: index)
+            addedTemplates += 1
+        }
+        for template in snapshot.customTemplates where !template.isBuiltIn {
+            let incomingDate = template.updatedAt ?? .distantPast
+            guard !isSuppressed("template", template.id, incomingDate, template.syncClock),
+                  !GearKitTemplate.builtInTemplates.contains(where: { $0.id == template.id }) else {
+                continue
+            }
+            if let index = customTemplates.firstIndex(where: { $0.id == template.id }) {
+                if SyncEntityTombstones.shouldTakeRemote(
+                    localUpdatedAt: customTemplates[index].updatedAt ?? .distantPast,
+                    localClock: customTemplates[index].syncClock,
+                    remoteUpdatedAt: incomingDate,
+                    remoteClock: template.syncClock
+                ) {
+                    customTemplates[index] = template
+                    addedTemplates += 1
+                }
+            } else {
+                customTemplates.append(template)
+                addedTemplates += 1
+            }
+        }
+
+        for index in lists.indices.reversed()
+        where isSuppressed("list", lists[index].id, lists[index].updatedAt, lists[index].syncClock) {
+            lists.remove(at: index)
+            addedLists += 1
+        }
+        for list in snapshot.lists {
+            guard !isSuppressed("list", list.id, list.updatedAt, list.syncClock) else { continue }
+            if let index = lists.firstIndex(where: { $0.id == list.id }) {
+                if SyncEntityTombstones.shouldTakeRemote(
+                    localUpdatedAt: lists[index].updatedAt,
+                    localClock: lists[index].syncClock,
+                    remoteUpdatedAt: list.updatedAt,
+                    remoteClock: list.syncClock
+                ) {
+                    lists[index] = list
+                    addedLists += 1
+                }
+            } else {
+                lists.append(list)
+                addedLists += 1
+            }
+        }
+        lists.sort { $0.updatedAt > $1.updatedAt }
+
+        for index in customCatalogEntries.indices.reversed()
+        where isSuppressed(
+            "catalog",
+            customCatalogEntries[index].id,
+            customCatalogEntries[index].updatedAt,
+            customCatalogEntries[index].syncClock
+        ) {
+            customCatalogEntries.remove(at: index)
+            addedCatalogEntries += 1
+        }
+        for entry in snapshot.customCatalogEntries where !isBuiltInCatalogEntry(entry.id) {
+            guard !isSuppressed("catalog", entry.id, entry.updatedAt, entry.syncClock) else { continue }
+            var normalized = entry
+            normalized.isBuiltIn = false
+            if let index = customCatalogEntries.firstIndex(where: { $0.id == entry.id }) {
+                if SyncEntityTombstones.shouldTakeRemote(
+                    localUpdatedAt: customCatalogEntries[index].updatedAt,
+                    localClock: customCatalogEntries[index].syncClock,
+                    remoteUpdatedAt: entry.updatedAt,
+                    remoteClock: entry.syncClock
+                ) {
+                    customCatalogEntries[index] = normalized
+                    addedCatalogEntries += 1
+                }
+            } else {
+                customCatalogEntries.append(normalized)
+                addedCatalogEntries += 1
+            }
+        }
+
+        let incomingDeleted = Set(snapshot.deletedBuiltInCatalogIDs.filter { isBuiltInCatalogEntry($0) })
+        let incomingOverrides = Dictionary(
+            snapshot.catalogOverrides
+                .filter { isBuiltInCatalogEntry($0.id) }
+                .map { ($0.id, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        var catalogIDs = Set(incomingDeleted)
+        catalogIDs.formUnion(incomingOverrides.keys)
+        catalogIDs.formUnion(deletedBuiltInCatalogIDs)
+        catalogIDs.formUnion(catalogOverrides.keys)
+        for key in snapshot.builtInCatalogClocks.keys {
+            if let id = UUID(uuidString: key), isBuiltInCatalogEntry(id) {
+                catalogIDs.insert(id)
+            }
+        }
+        for key in builtInCatalogClocks.keys {
+            if let id = UUID(uuidString: key), isBuiltInCatalogEntry(id) {
+                catalogIDs.insert(id)
+            }
+        }
+
+        for id in catalogIDs {
+            let key = id.uuidString
+            let localOverride = catalogOverrides[id]
+            let localDeleted = deletedBuiltInCatalogIDs.contains(id)
+            let localClock = builtInCatalogClocks[key]
+                ?? localOverride?.syncClock
+                ?? (localDeleted ? tombstones["catalog/\(key)"] : nil)
+            let localHasState = localDeleted || localOverride != nil || builtInCatalogClocks[key] != nil
+            let localDate = localOverride?.updatedAt ?? localClock.map {
+                Date(timeIntervalSince1970: Double($0.physicalMillis) / 1000)
+            } ?? .distantPast
+
+            let remoteDeleted = incomingDeleted.contains(id)
+            let remoteOverride = remoteDeleted ? nil : incomingOverrides[id]
+            let remoteClock = snapshot.builtInCatalogClocks[key]
+                ?? (remoteDeleted ? tombstones["catalog/\(key)"] : remoteOverride?.syncClock)
+            let remoteHasState = remoteDeleted || remoteOverride != nil || snapshot.builtInCatalogClocks[key] != nil
+            let remoteDate = remoteOverride?.updatedAt ?? remoteClock.map {
+                Date(timeIntervalSince1970: Double($0.physicalMillis) / 1000)
+            } ?? .distantPast
+            guard remoteHasState else { continue }
+
+            let takeRemote: Bool
+            if !localHasState {
+                takeRemote = true
+            } else if remoteClock != nil {
+                takeRemote = SyncEntityTombstones.shouldTakeRemote(
+                    localUpdatedAt: localDate,
+                    localClock: localClock,
+                    remoteUpdatedAt: remoteDate,
+                    remoteClock: remoteClock
+                )
+            } else {
+                // Legacy snapshots have no causal clock. They may supply a missing
+                // deletion/override, but cannot overwrite a versioned local state.
+                takeRemote = localClock == nil && (
+                    remoteDeleted && !localDeleted
+                        || remoteOverride != nil && remoteDate > localDate
+                )
+            }
+            guard takeRemote else { continue }
+
+            let stateChanged = localDeleted != remoteDeleted || localOverride != remoteOverride
+            let clockChanged = builtInCatalogClocks[key] != remoteClock
+            if remoteDeleted {
+                catalogOverrides.removeValue(forKey: id)
+                deletedBuiltInCatalogIDs.insert(id)
+            } else {
+                deletedBuiltInCatalogIDs.remove(id)
+                if var override = remoteOverride {
+                    override.isBuiltIn = true
+                    catalogOverrides[id] = override
+                } else {
+                    // An explicit base state represents Reset or Restore, not missing data.
+                    catalogOverrides.removeValue(forKey: id)
+                }
+            }
+            if let remoteClock {
+                builtInCatalogClocks[key] = remoteClock
+            } else {
+                builtInCatalogClocks.removeValue(forKey: key)
+            }
+            if stateChanged || clockChanged {
+                addedCatalogEntries += 1
+            }
+        }
+
+        let applied = addedInventory + addedTemplates + addedLists + addedCatalogEntries
+        if applied > 0 {
+            persist()
+        }
         return GearImportSummary(
             addedInventory: addedInventory,
             addedTemplates: addedTemplates,
@@ -1937,7 +2314,8 @@ final class GearPlannerStore: ObservableObject {
             lists: lists,
             catalogOverrides: Array(catalogOverrides.values).sorted { $0.id.uuidString < $1.id.uuidString },
             customCatalogEntries: customCatalogEntries,
-            deletedBuiltInCatalogIDs: Array(deletedBuiltInCatalogIDs).sorted { $0.uuidString < $1.uuidString }
+            deletedBuiltInCatalogIDs: Array(deletedBuiltInCatalogIDs).sorted { $0.uuidString < $1.uuidString },
+            builtInCatalogClocks: builtInCatalogClocks
         )
     }
 
@@ -1979,6 +2357,10 @@ final class GearPlannerStore: ObservableObject {
         catalogOverrides = overrides
         customCatalogEntries = decoded.customCatalogEntries.filter { !isBuiltInCatalogEntry($0.id) }
         deletedBuiltInCatalogIDs = Set(decoded.deletedBuiltInCatalogIDs.filter { isBuiltInCatalogEntry($0) })
+        builtInCatalogClocks = decoded.builtInCatalogClocks.filter {
+            guard let id = UUID(uuidString: $0.key) else { return false }
+            return isBuiltInCatalogEntry(id)
+        }
     }
 
     private func persist() {

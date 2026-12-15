@@ -28,6 +28,7 @@ struct BrowserView: View {
     @EnvironmentObject private var denoiseQueue: DenoiseQueue
     @ObservedObject private var pairingPrefs = PhotoPairingPreferences.shared
     @ObservedObject private var annotationObserver = PhotoAnnotationObserver.shared
+    @ObservedObject private var androidPreviewPrefs = AndroidPreviewPreferences.shared
 
     @State private var selection = Set<String>()
     @State private var editing = false
@@ -36,6 +37,7 @@ struct BrowserView: View {
     @State private var showImporter = false
     @State private var showDateImporter = false
     @State private var showPhotoBridgeImport = false
+    @State private var showAndroidPreviewHub = false
     @State private var showDestination = false
     @State private var destinationIsMove = false
     @State private var showRename = false
@@ -298,6 +300,11 @@ struct BrowserView: View {
                     )
                 }
             }
+            .sheet(isPresented: $showAndroidPreviewHub) {
+                if let profile = model.location.profile {
+                    AndroidPreviewHubView(profile: profile)
+                }
+            }
             .sheet(isPresented: $showDestination) {
                 DestinationPicker(initial: model.location,
                                   initialPath: model.path,
@@ -524,6 +531,11 @@ struct BrowserView: View {
                     showDateImporter = true
                 } label: { Label("Import by Capture Date", systemImage: "calendar.badge.plus") }
                 if let profile = model.location.profile, profile.kind == .ftp {
+                    if androidPreviewPrefs.isEnabled {
+                        Button {
+                            showAndroidPreviewHub = true
+                        } label: { Label("Android Preview Hub", systemImage: "photo.on.rectangle.angled") }
+                    }
                     Button {
                         showPhotoBridgeImport = true
                     } label: { Label("Import New Photos…", systemImage: "photo.badge.arrow.down") }

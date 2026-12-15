@@ -500,6 +500,8 @@ struct WorkflowDefinition: Identifiable, Codable, Equatable, Hashable, Sendable 
     var edges: [WorkflowEdge]
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
+    /// Causal sync version; nil for legacy/imported documents until edited locally.
+    var syncClock: HybridLogicalClock? = nil
 
     var isLinearRepresentable: Bool {
         WorkflowGraphValidator.isLinearRepresentable(nodes: nodes, edges: edges)

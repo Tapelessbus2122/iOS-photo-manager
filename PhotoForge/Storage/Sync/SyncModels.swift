@@ -121,6 +121,51 @@ struct SyncChangeRecord: Identifiable, Codable, Equatable, Sendable {
     var byteSize: Int64? = nil
 }
 
+enum SyncEntityTombstones {
+    static func latest(
+        kind: SyncEntityKind,
+        changes: [SyncChangeRecord]
+    ) -> [String: HybridLogicalClock] {
+        var result: [String: HybridLogicalClock] = [:]
+        for record in changes where record.entityKind == kind && record.isDelete {
+            if let existing = result[record.entityKey], existing >= record.clock { continue }
+            result[record.entityKey] = record.clock
+        }
+        return result
+    }
+
+    static func suppressesUpdate(
+        updatedAt: Date,
+        updateClock: HybridLogicalClock? = nil,
+        tombstone: HybridLogicalClock?
+    ) -> Bool {
+        guard let tombstone else { return false }
+        if let updateClock {
+            return updateClock <= tombstone
+        }
+        let updatedMillis = Int64((updatedAt.timeIntervalSince1970 * 1000).rounded())
+        return updatedMillis <= tombstone.physicalMillis
+    }
+
+    static func shouldTakeRemote(
+        localUpdatedAt: Date,
+        localClock: HybridLogicalClock?,
+        remoteUpdatedAt: Date,
+        remoteClock: HybridLogicalClock?
+    ) -> Bool {
+        switch (localClock, remoteClock) {
+        case let (.some(local), .some(remote)):
+            return remote > local
+        case (.none, .some):
+            return remoteUpdatedAt >= localUpdatedAt
+        case (.some, .none):
+            return remoteUpdatedAt > localUpdatedAt
+        case (.none, .none):
+            return remoteUpdatedAt > localUpdatedAt
+        }
+    }
+}
+
 struct PairedSyncPeer: Identifiable, Codable, Equatable, Hashable, Sendable {
     var id: String // remote deviceID
     var name: String

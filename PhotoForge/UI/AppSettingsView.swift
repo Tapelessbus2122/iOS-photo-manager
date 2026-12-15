@@ -15,6 +15,7 @@ struct AppSettingsView: View {
     @ObservedObject private var jobManager = JobManager.shared
     @ObservedObject private var featureFlags = FeatureFlags.shared
     @ObservedObject private var thumbCachePrefs = ThumbnailCachePreferences.shared
+    @ObservedObject private var androidPreviewPrefs = AndroidPreviewPreferences.shared
     @State private var showFeatureFlags = false
 
     @State private var selectedBackground: PhotosPickerItem?
@@ -94,6 +95,17 @@ struct AppSettingsView: View {
                 Text("Photo Browsing")
             } footer: {
                 Text("Defaults to Off and persists across launches. When enabled, matching RAW + JPEG / HEIF / HEIC / HIF shots collapse into one item in Browser and Motorsport and sync ratings, rejects, tags, renames, and deletes.")
+            }
+
+            Section {
+                Toggle("Android Preview Hub", isOn: $androidPreviewPrefs.isEnabled)
+                if androidPreviewPrefs.isEnabled {
+                    Toggle("Manual Refresh Only", isOn: $androidPreviewPrefs.manualRefreshOnly)
+                }
+            } header: {
+                Text("Android Photo Bridge")
+            } footer: {
+                Text("Optional low-power Sony ingest through the Android companion. Automatic refresh runs only while PhotoForge is open and enabled for a server; Manual Refresh Only disables the automatic loop. Thumbnails and review images never trigger RAW downloads. Originals import only when you select them or download 4★+ keepers.")
             }
 
             Section("Storage") {

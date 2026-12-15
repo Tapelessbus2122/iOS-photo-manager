@@ -93,6 +93,166 @@ final class GearPlannerTests: XCTestCase {
         XCTAssertEqual(duplicateSummary.addedLists, 0)
     }
 
+    @MainActor
+    func testSyncedSnapshotMergesGearChecklistEditsAndDeletions() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gear-sync-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = GearPlannerStore(storageURL: directory.appendingPathComponent("source.json"))
+        let target = GearPlannerStore(storageURL: directory.appendingPathComponent("target.json"))
+        let item = GearItem(name: "Sony A1", category: .cameraBody, isEssential: true)
+        source.upsertInventoryItem(item)
+        let list = source.createList(title: "Race Weekend", includeAllInventory: true)
+        _ = source.saveListAsTemplate(listID: list.id, name: "Race Kit")
+
+        let initial = target.mergeSyncedSnapshot(source.currentSnapshot(), changes: [])
+        XCTAssertEqual(initial.addedInventory, 1)
+        XCTAssertEqual(initial.addedLists, 1)
+        XCTAssertEqual(initial.addedTemplates, 1)
+
+        var editedItem = try XCTUnwrap(source.inventory.first)
+        editedItem.name = "Sony A1 II"
+        editedItem.serialNumber = "SN-123"
+        source.upsertInventoryItem(editedItem)
+        let firstEntry = try XCTUnwrap(source.lists.first?.entries.first)
+        source.togglePacked(entryID: firstEntry.id, in: list.id)
+        let editedSnapshot = source.currentSnapshot()
+
+        _ = target.mergeSyncedSnapshot(editedSnapshot, changes: [])
+        XCTAssertEqual(target.inventory.first?.name, "Sony A1 II")
+        XCTAssertEqual(target.inventory.first?.serialNumber, "SN-123")
+        XCTAssertEqual(target.lists.first?.packedCount, 1)
+
+        source.deleteInventoryItem(id: item.id)
+        source.deleteList(id: list.id)
+        source.deleteCustomTemplate(id: try XCTUnwrap(source.customTemplates.first).id)
+
+        let deletedAt = Date().addingTimeInterval(60)
+        func deletion(_ prefix: String, _ id: UUID) -> SyncChangeRecord {
+            SyncChangeRecord(
+                clock: HybridLogicalClock(
+                    physicalMillis: Int64((deletedAt.timeIntervalSince1970 * 1000).rounded()),
+                    logicalCounter: 0,
+                    deviceID: "source-device"
+                ),
+                entityKind: .gearPlanner,
+                entityKey: "\(prefix)/\(id.uuidString)",
+                isDelete: true
+            )
+        }
+        let templateID = try XCTUnwrap(editedSnapshot.customTemplates.first).id
+        let deletions = [
+            deletion("inventory", item.id),
+            deletion("list", list.id),
+            deletion("template", templateID)
+        ]
+
+        _ = target.mergeSyncedSnapshot(editedSnapshot, changes: deletions)
+        XCTAssertTrue(target.inventory.isEmpty)
+        XCTAssertTrue(target.lists.isEmpty)
+        XCTAssertTrue(target.customTemplates.isEmpty, "Stale snapshots must not resurrect deleted gear or checklists")
+
+        let recreatedClock = HybridLogicalClock(
+            physicalMillis: Int64((deletedAt.addingTimeInterval(60).timeIntervalSince1970 * 1000).rounded()),
+            logicalCounter: 0,
+            deviceID: "source-device"
+        )
+        var recreatedItem = editedItem
+        recreatedItem.updatedAt = deletedAt.addingTimeInterval(60)
+        recreatedItem.syncClock = recreatedClock
+        var recreatedList = try XCTUnwrap(editedSnapshot.lists.first)
+        recreatedList.updatedAt = deletedAt.addingTimeInterval(60)
+        recreatedList.syncClock = recreatedClock
+        let recreatedSnapshot = GearPlannerSnapshot(
+            inventory: [recreatedItem],
+            lists: [recreatedList]
+        )
+        _ = target.mergeSyncedSnapshot(recreatedSnapshot, changes: deletions)
+        XCTAssertEqual(target.inventory.first?.name, "Sony A1 II")
+        XCTAssertEqual(target.lists.first?.packedCount, 1)
+    }
+
+    @MainActor
+    func testBuiltInCatalogEditResetDeleteAndRestoreSync() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gear-catalog-sync-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = GearPlannerStore(storageURL: directory.appendingPathComponent("source.json"))
+        let target = GearPlannerStore(storageURL: directory.appendingPathComponent("target.json"))
+        let base = try XCTUnwrap(BuiltInGearDatabase.allEntries.first)
+        var edited = base
+        edited.name = "Edited Built-In"
+        edited.updatedAt = Date()
+        source.upsertCatalogEntry(edited)
+        let editedSnapshot = source.currentSnapshot()
+
+        _ = target.mergeSyncedSnapshot(editedSnapshot, changes: [])
+        XCTAssertEqual(target.catalogOverrides[base.id]?.name, "Edited Built-In")
+
+        source.resetBuiltInCatalogEntry(id: base.id)
+        _ = target.mergeSyncedSnapshot(source.currentSnapshot(), changes: [])
+        XCTAssertNil(target.catalogOverrides[base.id], "Reset must beat an older edited override")
+        XCTAssertTrue(target.catalogEntries.contains(where: { $0.id == base.id }))
+
+        source.deleteCatalogEntry(id: base.id)
+        _ = target.mergeSyncedSnapshot(source.currentSnapshot(), changes: [])
+        XCTAssertTrue(target.deletedBuiltInCatalogIDs.contains(base.id))
+        XCTAssertFalse(target.catalogEntries.contains(where: { $0.id == base.id }))
+
+        source.restoreAllBuiltInCatalogEntries()
+        _ = target.mergeSyncedSnapshot(source.currentSnapshot(), changes: [])
+        XCTAssertFalse(target.deletedBuiltInCatalogIDs.contains(base.id))
+        XCTAssertTrue(target.catalogEntries.contains(where: { $0.id == base.id }))
+
+        _ = target.mergeSyncedSnapshot(editedSnapshot, changes: [])
+        XCTAssertNil(target.catalogOverrides[base.id], "A stale snapshot must not undo the later restore")
+    }
+
+    @MainActor
+    func testManualGearImportSurvivesOlderDeletionTombstone() throws {
+        let storageURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gear-manual-restore-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: storageURL) }
+
+        let itemID = UUID()
+        let staleDate = Date(timeIntervalSince1970: 1_000)
+        let staleItem = GearItem(
+            id: itemID,
+            name: "Restored Camera",
+            category: .cameraBody,
+            updatedAt: staleDate,
+            syncClock: HybridLogicalClock(
+                physicalMillis: 1_000_000,
+                logicalCounter: 0,
+                deviceID: "old-device"
+            )
+        )
+        let exported = GearPlannerSnapshot(inventory: [staleItem])
+        let oldDeletion = SyncChangeRecord(
+            clock: HybridLogicalClock(
+                physicalMillis: 2_000_000,
+                logicalCounter: 0,
+                deviceID: "old-device"
+            ),
+            entityKind: .gearPlanner,
+            entityKey: "inventory/\(itemID.uuidString)",
+            isDelete: true
+        )
+
+        let store = GearPlannerStore(storageURL: storageURL)
+        XCTAssertEqual(store.importSnapshot(exported).addedInventory, 1)
+        let restored = try XCTUnwrap(store.inventory.first)
+        XCTAssertNotEqual(restored.syncClock, staleItem.syncClock)
+        XCTAssertGreaterThan(restored.updatedAt, staleDate)
+
+        _ = store.mergeSyncedSnapshot(exported, changes: [oldDeletion])
+        XCTAssertEqual(store.inventory.map(\.id), [itemID], "Manual restoration must not be deleted again by an older tombstone")
+    }
+
     func testGearSpecsFormattingAndSearchableText() {
         var cameraSpecs = GearSpecs()
         cameraSpecs.megapixels = 66.8

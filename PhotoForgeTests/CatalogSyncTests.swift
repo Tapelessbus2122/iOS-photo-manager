@@ -459,4 +459,38 @@ final class CatalogSyncTests: XCTestCase {
         XCTAssertEqual(engine.pairedPeers.first?.lastKnownHost, "172.20.10.1")
         XCTAssertEqual(engine.pairedPeers.first?.lastKnownPort, 55000)
     }
+
+    @MainActor
+    func testWorkflowAndGearTombstonesSurviveRoutineChangelogTrimming() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("photoforge-tombstone-retention-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let engine = CatalogSyncEngine(storageDirectory: tmp)
+        let workflowKey = UUID().uuidString
+        let gearKey = "inventory/\(UUID().uuidString)"
+        engine.recordLocalChange(entityKind: .workflow, entityKey: workflowKey, isDelete: true)
+        engine.recordLocalChange(entityKind: .gearPlanner, entityKey: gearKey, isDelete: true)
+
+        for index in 0..<2_100 {
+            engine.recordLocalChange(entityKind: .photoAnnotation, entityKey: "photo-\(index)")
+        }
+
+        XCTAssertLessThanOrEqual(engine.changelog.count, 2_000)
+        XCTAssertTrue(engine.changelog.contains {
+            $0.entityKind == .workflow && $0.entityKey == workflowKey && $0.isDelete
+        })
+        XCTAssertTrue(engine.changelog.contains {
+            $0.entityKind == .gearPlanner && $0.entityKey == gearKey && $0.isDelete
+        })
+
+        let reloaded = CatalogSyncEngine(storageDirectory: tmp)
+        XCTAssertTrue(reloaded.changelog.contains {
+            $0.entityKind == .workflow && $0.entityKey == workflowKey && $0.isDelete
+        })
+        XCTAssertTrue(reloaded.changelog.contains {
+            $0.entityKind == .gearPlanner && $0.entityKey == gearKey && $0.isDelete
+        })
+    }
 }
