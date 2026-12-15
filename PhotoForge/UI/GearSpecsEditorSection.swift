@@ -216,6 +216,14 @@ struct GearSpecsEditorSection: View {
                 value: $specs.energyCapacityWh,
                 maxFractionDigits: 1
             )
+            if specs.powerKind == .powerBank {
+                OptionalDoubleSpecRow(
+                    title: "Rated Output (Wh)",
+                    placeholder: "Deliverable after conversion",
+                    value: $specs.ratedOutputWh,
+                    maxFractionDigits: 1
+                )
+            }
             OptionalDoubleSpecRow(
                 title: "Voltage (V)",
                 placeholder: "e.g. 7.2",
@@ -230,6 +238,9 @@ struct GearSpecsEditorSection: View {
         } header: {
             Text("Battery & Power Specifications")
         } footer: {
+            if specs.powerKind == .powerBank {
+                Text("Energy Capacity is the internal cell energy. Rated Output is the guaranteed energy the power bank can deliver to a device after its internal voltage conversion; Energy & Battery Planner uses Rated Output when provided, otherwise it applies your conversion-efficiency setting.")
+            }
             if let wh = specs.energyCapacityWh, wh > 0 {
                 if wh > 100 {
                     Text("\(GearSpecs.formatDecimal(wh, maxFractionDigits: 1)) Wh exceeds the standard 100 Wh airline carry-on limit (check carrier rules).")

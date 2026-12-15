@@ -699,6 +699,7 @@ struct GearPackingChecklistDetailView: View {
     @State private var showSunLightPlanner = false
     @State private var showFieldCalculators = false
     @State private var showPowerChargeDashboard = false
+    @State private var showEnergyPlanner = false
 
     private var list: GearPackingList? {
         gearPlanner.lists.first { $0.id == listID }
@@ -710,6 +711,25 @@ struct GearPackingChecklistDetailView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         summaryCard(list)
+                        Button {
+                            showEnergyPlanner = true
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "bolt.batteryblock")
+                                    .foregroundStyle(Theme.accent)
+                                Text("Energy & Battery Planner")
+                                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(Theme.textPrimary)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(Theme.textSecondary)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 11)
+                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
+                        }
+                        .buttonStyle(.plain)
                         sunAndLightCard(list)
                         HStack(spacing: 10) {
                             Button {
@@ -839,6 +859,11 @@ struct GearPackingChecklistDetailView: View {
                                 Label("Sun & Light Planner", systemImage: "sun.horizon")
                             }
                             Button {
+                                showEnergyPlanner = true
+                            } label: {
+                                Label("Energy & Battery Planner", systemImage: "bolt.batteryblock")
+                            }
+                            Button {
                                 showPowerChargeDashboard = true
                             } label: {
                                 Label("Power & Battery Charge", systemImage: "battery.100.bolt")
@@ -914,6 +939,9 @@ struct GearPackingChecklistDetailView: View {
                 }
                 .sheet(isPresented: $showPowerChargeDashboard) {
                     PowerChargeDashboardSheet()
+                }
+                .sheet(isPresented: $showEnergyPlanner) {
+                    EnergyPlannerSheet(listID: list.id)
                 }
                 .sheet(isPresented: $showFieldCalculators) {
                     FieldCalculatorsSheet(

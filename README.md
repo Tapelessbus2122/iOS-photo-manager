@@ -29,6 +29,12 @@ Choose two different backup destinations to copy the session under `Motorsport/<
 
 The Motorsport and Files photo-review screens share local ratings, reject flags, event/track/session, driver, car-number, corner annotations, and non-destructive adjustments. Motorsport-only color labels and car-class tags remain in the event catalog.
 
+## Energy & Battery Planner
+
+Open a packing checklist and choose **Energy & Battery Planner** to estimate shoot-day energy from expected photos, video minutes, shoot hours, heavy-processing time, original-transfer volume, and optional Android companion offload. The itemized camera/iPhone/iPad budget includes editable power-draw assumptions, a **25% default reserve**, and adjustable power-bank efficiency. Existing checklist capacity is subtracted before recommending additional charged Gear Locker batteries or power banks; suggestions are added only when you tap **Add Suggestions to Checklist**.
+
+Power banks can record **Rated Output (Wh)** separately from internal cell energy in the Gear Locker specifications. The planner uses that rated device-deliverable value when present, otherwise it applies your conversion-efficiency setting to nominal cell Wh and recorded charge. Camera batteries use nominal battery Wh scaled by recorded charge. This prevents total internal cell capacity from being mistaken for guaranteed output after internal voltage conversion. Values are planning estimates, not live battery telemetry or manufacturer guarantees.
+
 ## Back up and move
 
 Open the **Transfer** tab and choose **Back Up** or **Move** (or tap a **Saved Preset** to load and scan in one tap):
