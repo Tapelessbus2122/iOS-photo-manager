@@ -20,6 +20,7 @@ struct PhotoForgeApp: App {
         _ = WorkflowEngine.shared
         _ = FTPLiveIngestManager.shared
         _ = CatalogSyncEngine.shared
+        _ = AndroidBridgeJobCoordinator.shared
     }
 
     var body: some Scene {

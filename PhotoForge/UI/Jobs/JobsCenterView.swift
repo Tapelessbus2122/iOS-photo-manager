@@ -3,7 +3,10 @@ import SwiftUI
 struct JobsCenterView: View {
     @ObservedObject private var jobManager = JobManager.shared
     @ObservedObject private var conditionMonitor = ConditionMonitor.shared
+    @ObservedObject private var shootHealth = ShootHealthMonitor.shared
+    @ObservedObject private var previewPreferences = AndroidPreviewPreferences.shared
     @Environment(\.dismiss) private var dismiss
+    private let receiptStore = try? PhotoBridgeReceiptStore()
 
     var body: some View {
         NavigationStack {
@@ -14,6 +17,9 @@ struct JobsCenterView: View {
                     }
 
                     deviceStatusStrip
+                    if previewPreferences.isEnabled {
+                        shootHealthCard
+                    }
 
                     if !jobManager.activeRecords.isEmpty {
                         sectionHeader("Running & Paused", count: jobManager.activeRecords.count)
@@ -86,6 +92,108 @@ struct JobsCenterView: View {
                     Button("Done") { dismiss() }
                         .foregroundStyle(Theme.accent)
                 }
+            }
+        }
+    }
+
+    private var shootHealthCard: some View {
+        let profiles = ServerStore.shared.profiles.filter {
+            $0.kind == .ftp && previewPreferences.isServerEnabled($0.id)
+        }
+        return Card {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Image(systemName: "heart.text.square")
+                        .foregroundStyle(Theme.accent)
+                    Text("Shoot Health")
+                        .font(.system(size: 16, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Theme.textPrimary)
+                    Spacer()
+                    Text("Foreground checks")
+                        .font(.system(size: 11, design: .rounded))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                if profiles.isEmpty {
+                    Text("Open an enabled Android Preview Hub to register its server for health checks.")
+                        .font(.system(size: 12, design: .rounded))
+                        .foregroundStyle(Theme.textSecondary)
+                } else {
+                    ForEach(profiles) { profile in
+                        let snapshot = shootHealth.snapshot(for: profile.id)
+                        VStack(alignment: .leading, spacing: 7) {
+                            HStack {
+                                Text(profile.displayName)
+                                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                                Spacer()
+                                Pill(text: healthTitle(snapshot.state), tone: snapshot.state == .healthy ? Theme.success : Theme.accent)
+                            }
+                            if let error = snapshot.lastError {
+                                Text(error)
+                                    .font(.system(size: 11, design: .rounded))
+                                    .foregroundStyle(.orange)
+                            }
+                            HStack(spacing: 10) {
+                                Label("\(pendingOriginalCount(profile.id)) pending", systemImage: "arrow.down.circle")
+                                Label("\(receiptStore?.records(serverID: profile.id, root: "/").count ?? 0) in Inbox", systemImage: "checkmark.circle")
+                                if let verified = TransferHistoryStore.shared.lastVerifiedBackupDate {
+                                    Label("Verified \(verified.formatted(date: .abbreviated, time: .shortened))", systemImage: "checkmark.shield")
+                                } else {
+                                    Label("No verified backup yet", systemImage: "shield")
+                                }
+                            }
+                            .font(.system(size: 10, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                            HStack {
+                                if let next = snapshot.nextAttemptAt {
+                                    Text("Retry \(next.formatted(date: .omitted, time: .standard))")
+                                        .font(.system(size: 10, design: .rounded))
+                                        .foregroundStyle(Theme.textSecondary)
+                                }
+                                Spacer()
+                                Button(snapshot.isDismissedByUser ? "Resume" : "Pause") {
+                                    shootHealth.setDismissed(!snapshot.isDismissedByUser, serverID: profile.id)
+                                }
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                Button("Retry Now") {
+                                    Task { await shootHealth.retryNow(profile: profile) }
+                                }
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                .foregroundStyle(Theme.accent)
+                            }
+                        }
+                        if profile.id != profiles.last?.id { Divider().background(Theme.divider) }
+                    }
+                }
+                Text("Downloaded originals are not automatically backed up. Verified backup requires SHA-256 verification with zero failures.")
+                    .font(.system(size: 10, design: .rounded))
+                    .foregroundStyle(Theme.textSecondary)
+            }
+        }
+    }
+
+    private func healthTitle(_ state: ShootHealthState) -> String {
+        switch state {
+        case .disabled: return "Disabled"
+        case .backgrounded: return "Backgrounded"
+        case .idle: return "Idle"
+        case .checking: return "Checking"
+        case .healthy: return "Healthy"
+        case .retryScheduled: return "Retry scheduled"
+        case .needsAttention: return "Needs attention"
+        case .recovering: return "Recovering"
+        }
+    }
+
+    private func pendingOriginalCount(_ serverID: UUID) -> Int {
+        jobManager.records.reduce(0) { count, record in
+            guard record.state.isActive || record.state == .queued || record.state == .interrupted,
+                  case .androidBridge(let payload) = record.payload,
+                  payload.serverID == serverID else { return count }
+            switch payload.operation {
+            case .downloadOriginals(let references):
+                return count + max(0, references.count - record.completedItems)
+            case .publishReceipt:
+                return count
             }
         }
     }

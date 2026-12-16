@@ -6,6 +6,8 @@ struct AndroidPreviewHubView: View {
     @StateObject private var model: AndroidPreviewHubModel
     @ObservedObject private var refresher: AndroidPreviewAutoRefreshController
     @ObservedObject private var annotations = PhotoAnnotationObserver.shared
+    @ObservedObject private var jobs = JobManager.shared
+    @ObservedObject private var health = ShootHealthMonitor.shared
     @State private var editingSelection = false
 
     init(
@@ -78,6 +80,18 @@ struct AndroidPreviewHubView: View {
             .refreshable { await model.refresh() }
             .safeAreaInset(edge: .bottom) {
                 VStack(spacing: 8) {
+                    HStack {
+                        Label(healthTitle(health.snapshot(for: model.profile.id).state), systemImage: "heart.text.square")
+                            .font(.caption.weight(.semibold))
+                        Text("\(model.downloadedOriginalCount) originals in Inbox")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Shoot Health") {
+                            AppNavigationState.shared.showJobsCenter = true
+                        }
+                        .font(.caption.weight(.semibold))
+                    }
                     if model.isImporting {
                         ProgressView(value: (Double(model.completedImports) + model.importProgress) / Double(max(1, model.importTotal)))
                         Text("Originals \(model.completedImports) of \(model.importTotal)")
@@ -159,6 +173,19 @@ struct AndroidPreviewHubView: View {
                     Text(summaryText(summary))
                 }
             }
+        }
+    }
+
+    private func healthTitle(_ state: ShootHealthState) -> String {
+        switch state {
+        case .disabled: return "Health disabled"
+        case .backgrounded: return "Health paused"
+        case .idle: return "Health idle"
+        case .checking: return "Checking Android"
+        case .healthy: return "Android healthy"
+        case .retryScheduled: return "Retry scheduled"
+        case .needsAttention: return "Needs attention"
+        case .recovering: return "Recovering"
         }
     }
 

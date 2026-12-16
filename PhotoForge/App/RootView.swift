@@ -9,6 +9,7 @@ struct RootView: View {
     @EnvironmentObject private var appearance: AppearanceSettings
     @EnvironmentObject private var navigation: AppNavigationState
     @ObservedObject private var jobManager = JobManager.shared
+    @ObservedObject private var shootHealth = ShootHealthMonitor.shared
 
     enum Tab: Hashable {
         case files
@@ -74,6 +75,37 @@ struct RootView: View {
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             VStack(spacing: 0) {
+                if let issue = shootHealth.activeAlert {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(issue.title)
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .foregroundStyle(Theme.textPrimary)
+                            Text(issue.message)
+                                .font(.system(size: 11, design: .rounded))
+                                .foregroundStyle(Theme.textSecondary)
+                                .lineLimit(2)
+                        }
+                        Spacer()
+                        if let profile = ServerStore.shared.profiles.first(where: { $0.id == issue.serverID }) {
+                            Button("Retry") {
+                                Task { await shootHealth.retryNow(profile: profile) }
+                            }
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                            .foregroundStyle(Theme.accent)
+                        }
+                        Button("Jobs") {
+                            navigation.showJobsCenter = true
+                        }
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .foregroundStyle(Theme.textSecondary)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(Theme.surfaceRaised)
+                }
                 if jobManager.interruptedCount > 0 {
                     HStack(spacing: 8) {
                         Image(systemName: "arrow.clockwise.circle.fill")
@@ -180,10 +212,12 @@ struct RootView: View {
         .onAppear {
             ConditionMonitor.shared.setScenePhase(scenePhase)
             AndroidPreviewAutoRefreshController.shared.setApplicationActive(scenePhase == .active)
+            ShootHealthMonitor.shared.setApplicationActive(scenePhase == .active)
         }
         .onChange(of: scenePhase) { _, phase in
             ConditionMonitor.shared.setScenePhase(phase)
             AndroidPreviewAutoRefreshController.shared.setApplicationActive(phase == .active)
+            ShootHealthMonitor.shared.setApplicationActive(phase == .active)
         }
         .sheet(isPresented: $navigation.showJobsCenter) {
             JobsCenterView()

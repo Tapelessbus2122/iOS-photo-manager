@@ -6,21 +6,24 @@ final class FTPProvider: RemoteProvider, @unchecked Sendable {
     private let profile: ServerProfile
     private let password: String
     private var client: FTPClient?
+    private let clientReplacementLock = FTPProviderReplacementLock()
 
     init(profile: ServerProfile, password: String) {
         self.profile = profile
         self.password = password
     }
 
-    private func connection() throws -> FTPClient {
-        if let client { return client }
-        let client = FTPClient(host: profile.host,
-                               port: UInt16(profile.port),
-                               username: profile.username.isEmpty ? "anonymous" : profile.username,
-                               password: password,
-                               tlsMode: profile.ftpTLSMode)
-        self.client = client
-        return client
+    private func connection() async throws -> FTPClient {
+        try await clientReplacementLock.withLock {
+            if let client { return client }
+            let client = FTPClient(host: profile.host,
+                                   port: UInt16(profile.port),
+                                   username: profile.username.isEmpty ? "anonymous" : profile.username,
+                                   password: password,
+                                   tlsMode: profile.ftpTLSMode)
+            self.client = client
+            return client
+        }
     }
 
     func connect() async throws {
@@ -28,12 +31,36 @@ final class FTPProvider: RemoteProvider, @unchecked Sendable {
     }
 
     func disconnect() async {
-        await client?.disconnect()
-        client = nil
+        let existing = await clientReplacementLock.withLock { () -> FTPClient? in
+            let current = client
+            client = nil
+            return current
+        }
+        await existing?.disconnect()
+    }
+
+    /// Provider-owned single-flight socket reset. Client replacement and reconnect
+    /// happen under the same lock, so another operation cannot capture a stale client.
+    func reconnect() async throws {
+        try await clientReplacementLock.withLock {
+            if let client {
+                try await client.reconnect()
+            } else {
+                let client = FTPClient(
+                    host: profile.host,
+                    port: UInt16(profile.port),
+                    username: profile.username.isEmpty ? "anonymous" : profile.username,
+                    password: password,
+                    tlsMode: profile.ftpTLSMode
+                )
+                self.client = client
+                try await client.connect()
+            }
+        }
     }
 
     private func ready() async throws -> FTPClient {
-        let client = try connection()
+        let client = try await connection()
         try await client.connect()
         return client
     }
@@ -64,5 +91,30 @@ final class FTPProvider: RemoteProvider, @unchecked Sendable {
 
     func rename(from: String, to: String) async throws {
         try await ready().rename(from: from, to: to)
+    }
+}
+
+private actor FTPProviderReplacementLock {
+    private var isLocked = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func withLock<T>(_ operation: () async throws -> T) async rethrows -> T {
+        if !isLocked {
+            isLocked = true
+            defer { release() }
+            return try operation()
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+        return try await withLock(operation)
+    }
+
+    private func release() {
+        if waiters.isEmpty {
+            isLocked = false
+        } else {
+            waiters.removeFirst().resume()
+        }
     }
 }

@@ -10,6 +10,7 @@ enum BackgroundJobKind: String, Codable, CaseIterable, Identifiable, Sendable {
     case filesOperation
     case workflowRun
     case catalogSync
+    case androidBridge
 
     var id: String { rawValue }
 
@@ -24,6 +25,7 @@ enum BackgroundJobKind: String, Codable, CaseIterable, Identifiable, Sendable {
         case .filesOperation: return "Files Copy / Move"
         case .workflowRun: return "Workflow Run"
         case .catalogSync: return "Catalog Sync"
+        case .androidBridge: return "Android Photo Bridge"
         }
     }
 
@@ -38,6 +40,7 @@ enum BackgroundJobKind: String, Codable, CaseIterable, Identifiable, Sendable {
         case .filesOperation: return "doc.on.doc"
         case .workflowRun: return "flowchart"
         case .catalogSync: return "arrow.triangle.2.circlepath"
+        case .androidBridge: return "arrow.down.circle"
         }
     }
 
@@ -45,14 +48,14 @@ enum BackgroundJobKind: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .denoise, .cubeBatch, .workflowRun:
             return true
-        case .transferBackup, .motorsportBackup, .cardIngest, .ftpLiveIngest, .filesOperation, .catalogSync:
+        case .transferBackup, .motorsportBackup, .cardIngest, .ftpLiveIngest, .filesOperation, .catalogSync, .androidBridge:
             return false
         }
     }
 
     var usesNetwork: Bool {
         switch self {
-        case .transferBackup, .motorsportBackup, .filesOperation, .catalogSync, .ftpLiveIngest:
+        case .transferBackup, .motorsportBackup, .filesOperation, .catalogSync, .ftpLiveIngest, .androidBridge:
             return true
         case .denoise, .cardIngest, .cubeBatch, .workflowRun:
             return false
@@ -241,6 +244,7 @@ enum BackgroundJobPayload: Codable, Equatable, Sendable {
     case filesOperation(itemNames: [String], move: Bool, destinationTitle: String)
     case workflowRun(workflowID: UUID, workflowName: String, inputPaths: [String], eventID: UUID?, sessionID: UUID?)
     case catalogSync(modeDescription: String, peerDeviceID: String?)
+    case androidBridge(AndroidBridgePayload)
 }
 
 struct BackgroundJobRecord: Identifiable, Codable, Equatable, Sendable {

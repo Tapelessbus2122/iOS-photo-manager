@@ -16,6 +16,7 @@ struct AppSettingsView: View {
     @ObservedObject private var featureFlags = FeatureFlags.shared
     @ObservedObject private var thumbCachePrefs = ThumbnailCachePreferences.shared
     @ObservedObject private var androidPreviewPrefs = AndroidPreviewPreferences.shared
+    @ObservedObject private var shootHealthPrefs = ShootHealthPreferenceStore.shared
     @State private var showFeatureFlags = false
 
     @State private var selectedBackground: PhotosPickerItem?
@@ -101,11 +102,22 @@ struct AppSettingsView: View {
                 Toggle("Android Preview Hub", isOn: $androidPreviewPrefs.isEnabled)
                 if androidPreviewPrefs.isEnabled {
                     Toggle("Manual Refresh Only", isOn: $androidPreviewPrefs.manualRefreshOnly)
+                    Toggle("Shoot Health Alerts", isOn: $shootHealthPrefs.preferences.alertsEnabled)
+                    Toggle("Automatic Recovery", isOn: $shootHealthPrefs.preferences.autoRecoveryEnabled)
+                    Toggle("No New Photo Alerts", isOn: $shootHealthPrefs.preferences.inactivityAlertsEnabled)
+                    if shootHealthPrefs.preferences.inactivityAlertsEnabled {
+                        Picker("Quiet Period", selection: $shootHealthPrefs.preferences.inactivityIntervalSeconds) {
+                            Text("2 minutes").tag(120.0)
+                            Text("5 minutes").tag(300.0)
+                            Text("10 minutes").tag(600.0)
+                            Text("15 minutes").tag(900.0)
+                        }
+                    }
                 }
             } header: {
                 Text("Android Photo Bridge")
             } footer: {
-                Text("Optional low-power Sony ingest through the Android companion. Automatic refresh runs only while PhotoForge is open and enabled for a server; Manual Refresh Only disables the automatic loop. Thumbnails and review images never trigger RAW downloads. Originals import only when you select them or download 4★+ keepers.")
+                Text("Optional low-power Sony ingest through the Android companion. Automatic refresh and bounded health recovery run only while PhotoForge is open and enabled for a server; Manual Refresh Only disables scheduled checks and automatic recovery. Quiet alerts mean check camera/Android, not confirmed disconnection. Originals import only when selected or included in 4★+ keepers.")
             }
 
             Section("Storage") {

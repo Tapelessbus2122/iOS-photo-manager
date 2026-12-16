@@ -1,0 +1,255 @@
+import Combine
+import Foundation
+
+/// Health is inferred only from completed catalog attempts. The monitor never
+/// starts another catalog loop; it schedules a single foreground task and delegates
+/// the actual refresh to AndroidPreviewAutoRefreshController.
+@MainActor
+final class ShootHealthMonitor: ObservableObject {
+    static let shared = ShootHealthMonitor()
+
+    @Published private(set) var snapshots: [UUID: ShootHealthServerSnapshot] = [:]
+    @Published private(set) var activeAlert: ShootHealthAlertIssue?
+
+    private let preferences: ShootHealthPreferenceStore
+    private let previewPreferences: AndroidPreviewPreferences
+    private let refresher: AndroidPreviewAutoRefreshController
+    private let coordinator: AndroidBridgeJobCoordinator
+    private let notifier: ShootHealthNotifying
+    private let now: () -> Date
+    private let sleep: (TimeInterval) async throws -> Void
+    private let profilesProvider: () -> [ServerProfile]
+
+    private var isApplicationActive = false
+    private var healthTask: Task<Void, Never>?
+    private var inFlight: Set<UUID> = []
+    private var preferenceObserver: AnyCancellable?
+    private var previewPreferenceObserver: AnyCancellable?
+
+    init(
+        preferences: ShootHealthPreferenceStore = .shared,
+        previewPreferences: AndroidPreviewPreferences = .shared,
+        refresher: AndroidPreviewAutoRefreshController = .shared,
+        coordinator: AndroidBridgeJobCoordinator = .shared,
+        notifier: ShootHealthNotifying = ShootHealthNotificationManager.shared,
+        now: @escaping () -> Date = Date.init,
+        profilesProvider: (() -> [ServerProfile])? = nil,
+        sleep: ((TimeInterval) async throws -> Void)? = nil
+    ) {
+        self.preferences = preferences
+        self.previewPreferences = previewPreferences
+        self.refresher = refresher
+        self.coordinator = coordinator
+        self.notifier = notifier
+        self.now = now
+        self.profilesProvider = profilesProvider ?? { ServerStore.shared.profiles }
+        self.sleep = sleep ?? { interval in
+            try await Task.sleep(nanoseconds: UInt64(max(0.01, interval) * 1_000_000_000))
+        }
+        preferenceObserver = preferences.objectWillChange.sink { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await Task.yield()
+                self?.reconcile()
+            }
+        }
+        previewPreferenceObserver = previewPreferences.objectWillChange.sink { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await Task.yield()
+                self?.reconcile()
+            }
+        }
+    }
+
+    func setApplicationActive(_ active: Bool) {
+        guard isApplicationActive != active else { return }
+        isApplicationActive = active
+        reconcile()
+    }
+
+    func snapshot(for serverID: UUID) -> ShootHealthServerSnapshot {
+        snapshots[serverID] ?? ShootHealthServerSnapshot()
+    }
+
+    func setDismissed(_ dismissed: Bool, serverID: UUID) {
+        var snapshot = snapshot(for: serverID)
+        snapshot.isDismissedByUser = dismissed
+        snapshots[serverID] = snapshot
+        if dismissed {
+            activeAlert = nil
+            notifier.notify(ShootHealthAlertIssue(
+                key: "\(serverID.uuidString)-outage",
+                kind: .recovered,
+                serverID: serverID,
+                title: "Shoot Health",
+                message: "Dismissed"
+            ))
+        }
+    }
+
+    func retryNow(profile: ServerProfile) async {
+        guard !inFlight.contains(profile.id) else { return }
+        inFlight.insert(profile.id)
+        defer { inFlight.remove(profile.id) }
+        var snapshot = snapshot(for: profile.id)
+        snapshot.state = .checking
+        snapshot.isDismissedByUser = false
+        snapshot.nextAttemptAt = nil
+        snapshots[profile.id] = snapshot
+        let outcome = await refresher.refresh(profile: profile, manual: true)
+        await process(outcome, profile: profile)
+    }
+
+    private func reconcile() {
+        healthTask?.cancel()
+        healthTask = nil
+        guard isApplicationActive,
+              previewPreferences.isEnabled,
+              !previewPreferences.manualRefreshOnly,
+              preferences.preferences.autoRecoveryEnabled else {
+            snapshots.removeAll()
+            healthTask = nil
+            return
+        }
+        healthTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            // Always perform one immediate foreground reconciliation.
+            await runScheduledChecks()
+        }
+    }
+
+    private func runScheduledChecks() async {
+        while !Task.isCancelled, isApplicationActive,
+              previewPreferences.isEnabled,
+              !previewPreferences.manualRefreshOnly,
+              preferences.preferences.autoRecoveryEnabled {
+            let profiles = profilesProvider().filter {
+                $0.kind == .ftp && previewPreferences.isServerEnabled($0.id)
+            }
+            for profile in profiles where !Task.isCancelled {
+                var snapshot = snapshot(for: profile.id)
+                if snapshot.isDismissedByUser || inFlight.contains(profile.id) { continue }
+                if let next = snapshot.nextAttemptAt, next > now() { continue }
+                if snapshot.automaticAttempts >= preferences.preferences.maximumAutomaticAttempts { continue }
+                if refresher.refreshingServers.contains(profile.id) { continue }
+                if snapshot.nextAttemptAt == nil {
+                    snapshot.state = .checking
+                    snapshots[profile.id] = snapshot
+                }
+                inFlight.insert(profile.id)
+                let outcome = await refresher.refresh(profile: profile, manual: false)
+                inFlight.remove(profile.id)
+                await process(outcome, profile: profile)
+            }
+            do {
+                try await sleep(5)
+            } catch {
+                return
+            }
+        }
+    }
+
+    private func process(
+        _ outcome: AndroidPreviewRefreshOutcome,
+        profile: ServerProfile
+    ) async {
+        switch outcome {
+        case .suppressed, .cancelled:
+            return
+        case .success(let catalog):
+            var snapshot = snapshot(for: profile.id)
+            snapshot.state = .healthy
+            snapshot.consecutiveFailures = 0
+            snapshot.automaticAttempts = 0
+            snapshot.lastError = nil
+            snapshot.nextAttemptAt = nil
+            snapshot.lastSuccessfulCheck = now()
+            snapshot.lastCatalogRevision = catalog.revision
+            let newIDs = Set(catalog.entries.map(\.photoID))
+            if snapshot.knownOriginalIDs.isEmpty {
+                snapshot.knownOriginalIDs = newIDs
+                snapshot.quietSince = now()
+            } else if !newIDs.isSubset(of: snapshot.knownOriginalIDs) {
+                snapshot.knownOriginalIDs = newIDs
+                snapshot.quietSince = now()
+            } else {
+                snapshot.knownOriginalIDs = newIDs
+                evaluateInactivity(snapshot: &snapshot, profile: profile)
+            }
+            snapshots[profile.id] = snapshot
+            coordinator.resumeInterrupted(serverID: profile.id)
+            notifier.notify(ShootHealthAlertIssue(
+                key: "\(profile.id.uuidString)-outage",
+                kind: .recovered,
+                serverID: profile.id,
+                title: "\(profile.displayName) Recovered",
+                message: "Preview checks and pending Android bridge work can resume."
+            ))
+            if activeAlert?.serverID == profile.id { activeAlert = nil }
+
+        case .failure(let error):
+            switch ShootHealthErrorClassifier.classify(error) {
+            case .attention(let message):
+                var snapshot = snapshot(for: profile.id)
+                snapshot.state = .needsAttention
+                snapshot.lastError = message
+                snapshot.nextAttemptAt = nil
+                snapshots[profile.id] = snapshot
+                emitOutage(profile: profile, message: message, snapshot: snapshot)
+            case .transient(let message):
+                var snapshot = snapshot(for: profile.id)
+                snapshot.consecutiveFailures += 1
+                snapshot.automaticAttempts += 1
+                snapshot.lastError = message
+                let retryDelays = [5.0, 10.0, 20.0, 40.0, 60.0]
+                let delay = retryDelays[min(retryDelays.count - 1, max(0, snapshot.automaticAttempts - 1))]
+                if snapshot.automaticAttempts >= preferences.preferences.maximumAutomaticAttempts {
+                    snapshot.state = .needsAttention
+                    snapshot.nextAttemptAt = nil
+                } else {
+                    snapshot.state = snapshot.automaticAttempts >= 2 ? .recovering : .retryScheduled
+                    snapshot.nextAttemptAt = now().addingTimeInterval(delay)
+                }
+                snapshots[profile.id] = snapshot
+                if snapshot.consecutiveFailures >= preferences.preferences.failureThreshold {
+                    emitOutage(profile: profile, message: message, snapshot: snapshot)
+                }
+            }
+        }
+    }
+
+    private func evaluateInactivity(
+        snapshot: inout ShootHealthServerSnapshot,
+        profile: ServerProfile
+    ) {
+        guard preferences.preferences.inactivityAlertsEnabled,
+              let quietSince = snapshot.quietSince else { return }
+        let elapsed = now().timeIntervalSince(quietSince)
+        guard elapsed >= preferences.preferences.inactivityIntervalSeconds else { return }
+        let key = "\(profile.id.uuidString)-inactivity-\(Int(quietSince.timeIntervalSince1970))"
+        guard snapshot.lastInactivityAlertKey != key else { return }
+        snapshot.lastInactivityAlertKey = key
+        notifier.notify(ShootHealthAlertIssue(
+            key: key,
+            kind: .inactivity,
+            serverID: profile.id,
+            title: "No New Photos — Check Camera/Android",
+            message: "Catalog checks are healthy, but no new original photos have appeared recently. This does not prove a connection failure."
+        ))
+    }
+
+    private func emitOutage(
+        profile: ServerProfile,
+        message: String,
+        snapshot: ShootHealthServerSnapshot
+    ) {
+        let issue = ShootHealthAlertIssue(
+            key: "\(profile.id.uuidString)-outage",
+            kind: .outage,
+            serverID: profile.id,
+            title: "Android Ingest Interrupted",
+            message: "\(profile.displayName): \(message). Automatic recovery is limited to previously requested work."
+        )
+        if preferences.preferences.alertsEnabled { activeAlert = issue }
+        notifier.notify(issue)
+    }
+}
