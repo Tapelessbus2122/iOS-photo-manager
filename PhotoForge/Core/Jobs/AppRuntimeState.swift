@@ -9,6 +9,7 @@ final class AppRuntimeState: @unchecked Sendable {
 
     private let lock = NSLock()
     private var _isBackgrounded = false
+    private var _shouldPauseCPUHeavyWork = false
 
     var isBackgrounded: Bool {
         get {
@@ -23,9 +24,66 @@ final class AppRuntimeState: @unchecked Sendable {
         }
     }
 
+    var shouldPauseCPUHeavyWork: Bool {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _shouldPauseCPUHeavyWork
+        }
+        set {
+            lock.lock()
+            _shouldPauseCPUHeavyWork = newValue
+            lock.unlock()
+        }
+    }
+
     func updateFromApplicationState() {
         if Thread.isMainThread {
             isBackgrounded = UIApplication.shared.applicationState == .background
         }
     }
 }
+
+/// Thread-safe progress callback throttle to avoid spawning thousands of
+/// `@MainActor` tasks per file transfer or tile-denoise pass.
+final class ProgressThrottle: @unchecked Sendable {
+    private let lock = NSLock()
+    private let minInterval: TimeInterval
+    private let minDelta: Double
+    private var lastEmitTime: CFAbsoluteTime = 0
+    private var lastValue: Double = -1
+
+    init(minInterval: TimeInterval = 0.15, minDelta: Double = 0.015) {
+        self.minInterval = minInterval
+        self.minDelta = minDelta
+    }
+
+    func shouldEmit(_ value: Double, forceEndpoints: Bool = true) -> Bool {
+        let clamped = min(max(value, 0), 1)
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        defer { lock.unlock() }
+        if forceEndpoints && (clamped <= 0.001 || clamped >= 0.999) {
+            if abs(clamped - lastValue) < 0.0001 && lastEmitTime > 0 {
+                return false
+            }
+            lastEmitTime = now
+            lastValue = clamped
+            return true
+        }
+        if lastEmitTime == 0 || (now - lastEmitTime) >= minInterval || abs(clamped - lastValue) >= minDelta {
+            lastEmitTime = now
+            lastValue = clamped
+            return true
+        }
+        return false
+    }
+
+    func reset() {
+        lock.lock()
+        lastEmitTime = 0
+        lastValue = -1
+        lock.unlock()
+    }
+}
+

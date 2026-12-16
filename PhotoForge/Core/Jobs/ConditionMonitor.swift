@@ -57,6 +57,7 @@ final class ConditionMonitor: ObservableObject {
     private let pathMonitor: NWPathMonitor
     private let pathQueue = DispatchQueue(label: "com.tapelessbus.photoforge.condition-network")
     private var observers: [NSObjectProtocol] = []
+    private var conditionWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
 
     init(startMonitoring: Bool = true) {
         self.pathMonitor = NWPathMonitor()
@@ -82,9 +83,15 @@ final class ConditionMonitor: ObservableObject {
 
     func setScenePhase(_ phase: ScenePhase) {
         let background = (phase == .background)
-        isBackgrounded = background
+        let backgroundChanged = (isBackgrounded != background)
+        if backgroundChanged {
+            isBackgrounded = background
+        }
         AppRuntimeState.shared.isBackgrounded = background
         refreshDeviceState()
+        if backgroundChanged {
+            notifyConditionWaiters()
+        }
     }
 
     func refreshDeviceState() {
@@ -92,10 +99,48 @@ final class ConditionMonitor: ObservableObject {
         let batteryLevel = device.batteryLevel
         let batteryState = device.batteryState
         let charging = (batteryState == .charging || batteryState == .full)
-        snapshot.thermalState = ProcessInfo.processInfo.thermalState
-        snapshot.batteryLevel = batteryLevel
-        snapshot.isCharging = charging
-        snapshot.isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+        var next = snapshot
+        next.thermalState = ProcessInfo.processInfo.thermalState
+        next.batteryLevel = batteryLevel
+        next.isCharging = charging
+        next.isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+        if next != snapshot {
+            snapshot = next
+            notifyConditionWaiters()
+        }
+    }
+
+    func waitForConditionChange() async {
+        guard !Task.isCancelled else { return }
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if Task.isCancelled {
+                    continuation.resume()
+                    return
+                }
+                conditionWaiters[id] = continuation
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelConditionWaiter(id)
+            }
+        }
+    }
+
+    private func notifyConditionWaiters() {
+        guard !conditionWaiters.isEmpty else { return }
+        let waiters = Array(conditionWaiters.values)
+        conditionWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
+    private func cancelConditionWaiter(_ id: UUID) {
+        if let waiter = conditionWaiters.removeValue(forKey: id) {
+            waiter.resume()
+        }
     }
 
     private func beginMonitoring() {
@@ -118,14 +163,24 @@ final class ConditionMonitor: ObservableObject {
             let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
                 Task { @MainActor in
                     guard let self else { return }
+                    var backgroundChanged = false
                     if note.name == UIApplication.didEnterBackgroundNotification {
-                        self.isBackgrounded = true
+                        if !self.isBackgrounded {
+                            self.isBackgrounded = true
+                            backgroundChanged = true
+                        }
                         AppRuntimeState.shared.isBackgrounded = true
                     } else if note.name == UIApplication.willEnterForegroundNotification {
-                        self.isBackgrounded = false
+                        if self.isBackgrounded {
+                            self.isBackgrounded = false
+                            backgroundChanged = true
+                        }
                         AppRuntimeState.shared.isBackgrounded = false
                     }
                     self.refreshDeviceState()
+                    if backgroundChanged {
+                        self.notifyConditionWaiters()
+                    }
                 }
             }
             observers.append(token)
@@ -135,8 +190,14 @@ final class ConditionMonitor: ObservableObject {
             let expensive = path.isExpensive
             let satisfied = (path.status == .satisfied)
             Task { @MainActor in
-                self?.snapshot.isExpensiveNetwork = expensive
-                self?.snapshot.isNetworkSatisfied = satisfied
+                guard let self else { return }
+                var next = self.snapshot
+                next.isExpensiveNetwork = expensive
+                next.isNetworkSatisfied = satisfied
+                if next != self.snapshot {
+                    self.snapshot = next
+                    self.notifyConditionWaiters()
+                }
             }
         }
         pathMonitor.start(queue: pathQueue)

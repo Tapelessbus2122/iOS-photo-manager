@@ -35,6 +35,9 @@ struct CatalogSyncView: View {
         .onAppear {
             transport.startAdvertisingAndBrowsing()
         }
+        .onDisappear {
+            transport.stopBrowsing()
+        }
         .onChange(of: sync.recentPairingNotice) { _, notice in
             guard let notice else { return }
             activePairingPayload = nil

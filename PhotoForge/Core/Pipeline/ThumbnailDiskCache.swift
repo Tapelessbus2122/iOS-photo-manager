@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import ImageIO
 import UIKit
@@ -52,13 +53,54 @@ final class ThumbnailCachePreferences: ObservableObject {
 final class ThumbnailDiskCache: @unchecked Sendable {
     static let shared = ThumbnailDiskCache()
 
+    private struct CacheKeyInput: Hashable {
+        let path: String
+        let maxPixel: Int
+        let size: Int64
+        let modMillis: Int64
+    }
+
+    private final class InFlightDecode: @unchecked Sendable {
+        private let lock = NSLock()
+        private var waiters = 0
+        var task: Task<UIImage?, Never>?
+
+        func addWaiter() {
+            lock.lock()
+            waiters += 1
+            lock.unlock()
+        }
+
+        func removeWaiter() {
+            lock.lock()
+            waiters = max(0, waiters - 1)
+            lock.unlock()
+        }
+
+        var isAbandoned: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return waiters == 0
+        }
+    }
+
     let directoryURL: URL
     private let maxBytesProvider: @Sendable () -> Int64
     private let memoryCache = NSCache<NSString, UIImage>()
     private let ioQueue = DispatchQueue(label: "com.tapelessbus.photoforge.thumb-disk", qos: .utility)
-    private let prefetchQueue = DispatchQueue(label: "com.tapelessbus.photoforge.thumb-prefetch", qos: .utility, attributes: .concurrent)
+    private let prefetchQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "com.tapelessbus.photoforge.thumb-prefetch"
+        queue.qualityOfService = .utility
+        queue.maxConcurrentOperationCount = 3
+        return queue
+    }()
     private let stateLock = NSLock()
+    private var keyCache: [CacheKeyInput: String] = [:]
+    private var lastTouchedByPath: [String: CFAbsoluteTime] = [:]
+    private var inFlightDecodes: [String: InFlightDecode] = [:]
     private var writesSinceLastEviction = 0
+    private var memoryWarningObserver: NSObjectProtocol?
 
     init(
         directoryURL: URL? = nil,
@@ -76,21 +118,81 @@ final class ThumbnailDiskCache: @unchecked Sendable {
         self.memoryCache.countLimit = 400
         self.memoryCache.totalCostLimit = 96 * 1024 * 1024
         try? FileManager.default.createDirectory(at: self.directoryURL, withIntermediateDirectories: true)
+
+        let cache = self.memoryCache
+        self.memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            cache.removeAllObjects()
+        }
     }
 
     func load(url: URL, maxPixel: CGFloat = 240) -> UIImage? {
         let bucket = Int(max(64, maxPixel.rounded()))
         let cacheKey = makeCacheKey(for: url, maxPixel: bucket)
-        let nsKey = cacheKey as NSString
+        return loadSynchronously(url: url, bucket: bucket, cacheKey: cacheKey)
+    }
 
+    func loadAsync(url: URL, maxPixel: CGFloat = 240) async -> UIImage? {
+        if Task.isCancelled { return nil }
+        let bucket = Int(max(64, maxPixel.rounded()))
+        let cacheKey = makeCacheKey(for: url, maxPixel: bucket)
+        if let mem = memoryCache.object(forKey: cacheKey as NSString) {
+            return mem
+        }
+        if Task.isCancelled { return nil }
+
+        let (entry, _) = joinOrCreateInFlight(url: url, bucket: bucket, cacheKey: cacheKey, trackWaiter: true)
+        guard let task = entry.task else { return nil }
+
+        let releaseOnce = CancelFlag()
+        let result = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            if !releaseOnce.cancelled {
+                releaseOnce.cancelled = true
+                entry.removeWaiter()
+            }
+        }
+        if !releaseOnce.cancelled {
+            releaseOnce.cancelled = true
+            entry.removeWaiter()
+        }
+        return Task.isCancelled ? nil : result
+    }
+
+    func prefetch(urls: [URL], maxPixel: CGFloat = 1600) {
+        guard !urls.isEmpty else { return }
+        let bucket = Int(max(64, maxPixel.rounded()))
+        let unique = Array(NSOrderedSet(array: urls).compactMap { $0 as? URL })
+        for url in unique {
+            let cacheKey = makeCacheKey(for: url, maxPixel: bucket)
+            if memoryCache.object(forKey: cacheKey as NSString) != nil {
+                continue
+            }
+            _ = joinOrCreateInFlight(url: url, bucket: bucket, cacheKey: cacheKey, trackWaiter: true)
+        }
+    }
+
+    private func loadSynchronously(url: URL, bucket: Int, cacheKey: String) -> UIImage? {
+        let nsKey = cacheKey as NSString
         if let mem = memoryCache.object(forKey: nsKey) {
             return mem
         }
 
         let diskURL = directoryURL.appendingPathComponent("\(cacheKey).jpg")
-        if let diskData = try? Data(contentsOf: diskURL),
-           let diskImage = UIImage(data: diskData) {
-            memoryCache.setObject(diskImage, forKey: nsKey, cost: diskData.count)
+        let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        let decodeOpts: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        if let source = CGImageSourceCreateWithURL(diskURL as CFURL, sourceOpts as CFDictionary),
+           let cgImage = CGImageSourceCreateImageAtIndex(source, 0, decodeOpts as CFDictionary) {
+            let diskImage = UIImage(cgImage: cgImage)
+            let cost = max(1, cgImage.bytesPerRow * cgImage.height)
+            memoryCache.setObject(diskImage, forKey: nsKey, cost: cost)
             touchLRU(diskURL)
             return diskImage
         }
@@ -99,24 +201,66 @@ final class ThumbnailDiskCache: @unchecked Sendable {
             return nil
         }
 
-        let estimatedCost = Int(decoded.size.width * decoded.size.height * decoded.scale * decoded.scale * 4)
+        let estimatedCost = decoded.cgImage.map { max(1, $0.bytesPerRow * $0.height) }
+            ?? max(1, Int(decoded.size.width * decoded.size.height * decoded.scale * decoded.scale * 4))
         memoryCache.setObject(decoded, forKey: nsKey, cost: estimatedCost)
         writeToDisk(decoded, diskURL: diskURL)
         return decoded
     }
 
-    func prefetch(urls: [URL], maxPixel: CGFloat = 1600) {
-        guard !urls.isEmpty else { return }
-        let unique = Array(NSOrderedSet(array: urls).compactMap { $0 as? URL })
-        for url in unique {
-            prefetchQueue.async { [weak self] in
-                _ = self?.load(url: url, maxPixel: maxPixel)
+    private func joinOrCreateInFlight(
+        url: URL,
+        bucket: Int,
+        cacheKey: String,
+        trackWaiter: Bool
+    ) -> (entry: InFlightDecode, created: Bool) {
+        stateLock.lock()
+        if let existing = inFlightDecodes[cacheKey] {
+            if trackWaiter { existing.addWaiter() }
+            stateLock.unlock()
+            return (existing, false)
+        }
+
+        let entry = InFlightDecode()
+        if trackWaiter { entry.addWaiter() }
+        inFlightDecodes[cacheKey] = entry
+
+        let task = Task<UIImage?, Never>(priority: .utility) { [weak self, entry] in
+            defer {
+                self?.stateLock.lock()
+                if self?.inFlightDecodes[cacheKey] === entry {
+                    self?.inFlightDecodes.removeValue(forKey: cacheKey)
+                }
+                self?.stateLock.unlock()
+            }
+            guard let self else { return nil }
+            return await self.runOnBoundedQueue {
+                guard !entry.isAbandoned else { return nil }
+                return self.loadSynchronously(url: url, bucket: bucket, cacheKey: cacheKey)
+            }
+        }
+        entry.task = task
+        stateLock.unlock()
+        return (entry, true)
+    }
+
+    private func runOnBoundedQueue(_ work: @escaping @Sendable () -> UIImage?) async -> UIImage? {
+        prefetchQueue.maxConcurrentOperationCount = ProcessInfo.processInfo.isLowPowerModeEnabled ? 2 : 3
+        return await withCheckedContinuation { continuation in
+            prefetchQueue.addOperation {
+                autoreleasepool {
+                    continuation.resume(returning: work())
+                }
             }
         }
     }
 
     func clearCache() {
         memoryCache.removeAllObjects()
+        stateLock.lock()
+        keyCache.removeAll()
+        lastTouchedByPath.removeAll()
+        stateLock.unlock()
         try? FileManager.default.removeItem(at: directoryURL)
         try? FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
     }
@@ -194,24 +338,64 @@ final class ThumbnailDiskCache: @unchecked Sendable {
 
     private func makeCacheKey(for url: URL, maxPixel: Int) -> String {
         let stdPath = url.standardizedFileURL.path
-        let attrs = try? FileManager.default.attributesOfItem(atPath: stdPath)
-        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-        let modDate = attrs?[.modificationDate] as? Date
-        let modMillis = Int64(((modDate?.timeIntervalSince1970 ?? 0) * 1000).rounded())
+        var st = Darwin.stat()
+        let size: Int64
+        let modMillis: Int64
+        if Darwin.stat(stdPath, &st) == 0 {
+            size = Int64(st.st_size)
+            modMillis = Int64(st.st_mtimespec.tv_sec) * 1000 + Int64(st.st_mtimespec.tv_nsec / 1_000_000)
+        } else {
+            size = 0
+            modMillis = 0
+        }
+
+        let input = CacheKeyInput(path: stdPath, maxPixel: maxPixel, size: size, modMillis: modMillis)
+        stateLock.lock()
+        if let existing = keyCache[input] {
+            stateLock.unlock()
+            return existing
+        }
+        stateLock.unlock()
+
         let raw = "\(stdPath)|\(maxPixel)|\(size)|\(modMillis)"
         let digest = SHA256.hash(data: Data(raw.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+
+        stateLock.lock()
+        if keyCache.count >= 2_000 {
+            keyCache.removeAll(keepingCapacity: true)
+        }
+        keyCache[input] = hex
+        stateLock.unlock()
+        return hex
     }
 
     private func decodeThumbnail(url: URL, maxPixel: CGFloat) -> UIImage? {
         if PhotoFileFormat.isVideo(url.lastPathComponent) {
             return VideoToolkit.generateThumbnailSync(url: url, maxPixel: maxPixel)
         }
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOpts as CFDictionary) else { return nil }
+
+        let fastOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        if let fastCG = CGImageSourceCreateThumbnailAtIndex(source, 0, fastOptions as CFDictionary) {
+            if maxPixel < 800 || max(fastCG.width, fastCG.height) >= Int(maxPixel * 0.5) {
+                return UIImage(cgImage: fastCG)
+            }
+        }
+
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceShouldCacheImmediately: true,
         ]
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             return nil
@@ -242,8 +426,21 @@ final class ThumbnailDiskCache: @unchecked Sendable {
     }
 
     private func touchLRU(_ diskURL: URL) {
+        let now = CFAbsoluteTimeGetCurrent()
+        let path = diskURL.path
+        stateLock.lock()
+        if let last = lastTouchedByPath[path], (now - last) < 3600 {
+            stateLock.unlock()
+            return
+        }
+        if lastTouchedByPath.count >= 2_000 {
+            lastTouchedByPath.removeAll(keepingCapacity: true)
+        }
+        lastTouchedByPath[path] = now
+        stateLock.unlock()
+
         ioQueue.async {
-            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: diskURL.path)
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: path)
         }
     }
 }

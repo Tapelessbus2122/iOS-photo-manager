@@ -55,6 +55,7 @@ actor FTPLiveIngestServer {
     private let listenerQueue = DispatchQueue(label: "com.tapelessbus.photoforge.ftp-server")
     private var sessions: [UUID: FTPLiveSessionConnection] = [:]
     private(set) var boundPort: UInt16?
+    private var cachedTLSIdentity: SecIdentity?
 
     init(
         config: FTPServerConfig,
@@ -127,6 +128,7 @@ actor FTPLiveIngestServer {
         controlListener?.cancel()
         controlListener = nil
         boundPort = nil
+        cachedTLSIdentity = nil
         let activeSessions = Array(sessions.values)
         sessions.removeAll()
         for session in activeSessions {
@@ -184,9 +186,16 @@ actor FTPLiveIngestServer {
         tcpOptions.enableKeepalive = true
 
         if useTLS {
-            let identityInfo = try FTPSIdentityManager.loadOrCreateIdentity()
+            let resolvedIdentity: SecIdentity
+            if let cachedTLSIdentity {
+                resolvedIdentity = cachedTLSIdentity
+            } else {
+                let identityInfo = try FTPSIdentityManager.loadOrCreateIdentity()
+                cachedTLSIdentity = identityInfo.secIdentity
+                resolvedIdentity = identityInfo.secIdentity
+            }
             let tlsOptions = NWProtocolTLS.Options()
-            if let secIdentity = sec_identity_create(identityInfo.secIdentity) {
+            if let secIdentity = sec_identity_create(resolvedIdentity) {
                 sec_protocol_options_set_local_identity(tlsOptions.securityProtocolOptions, secIdentity)
             }
             return NWParameters(tls: tlsOptions, tcp: tcpOptions)
@@ -554,31 +563,47 @@ private actor FTPLiveSessionConnection {
         FileManager.default.createFile(atPath: partialURL.path, contents: nil)
 
         do {
+            var streamedDigest: String?
             if appendMode || resumeOffset > 0, FileManager.default.fileExists(atPath: targetURL.path) {
                 try? FileManager.default.removeItem(at: partialURL)
                 try FileManager.default.copyItem(at: targetURL, to: partialURL)
                 let handle = try FileHandle(forWritingTo: partialURL)
-                if resumeOffset > 0 {
-                    try handle.truncate(atOffset: UInt64(resumeOffset))
-                    try handle.seek(toOffset: UInt64(resumeOffset))
-                } else {
-                    try handle.seekToEnd()
+                do {
+                    if resumeOffset > 0 {
+                        try handle.truncate(atOffset: UInt64(resumeOffset))
+                        try handle.seek(toOffset: UInt64(resumeOffset))
+                    } else {
+                        try handle.seekToEnd()
+                    }
+                    streamedDigest = try await streamFromDataConnection(dataConn, to: handle, computeSHA256: false)
+                    try handle.close()
+                } catch {
+                    try? handle.close()
+                    throw error
                 }
-                try await streamFromDataConnection(dataConn, to: handle)
-                try handle.close()
             } else {
                 let handle = try FileHandle(forWritingTo: partialURL)
-                try await streamFromDataConnection(dataConn, to: handle)
-                try handle.close()
+                do {
+                    streamedDigest = try await streamFromDataConnection(dataConn, to: handle, computeSHA256: true)
+                    try handle.close()
+                } catch {
+                    try? handle.close()
+                    throw error
+                }
             }
 
             dataConn.cancel()
             cleanupPassive()
 
             // Stream SHA-256 verification and dedup against existing Motorsport library
-            let digest = try await Task.detached(priority: .utility) {
-                try FileDigest.sha256(partialURL)
-            }.value
+            let digest: String
+            if let streamedDigest {
+                digest = streamedDigest
+            } else {
+                digest = try await Task.detached(priority: .utility) {
+                    try FileDigest.sha256(partialURL)
+                }.value
+            }
             let attrs = try FileManager.default.attributesOfItem(atPath: partialURL.path)
             let byteCount = (attrs[.size] as? NSNumber)?.int64Value ?? 0
 
@@ -617,7 +642,12 @@ private actor FTPLiveSessionConnection {
         }
     }
 
-    private func streamFromDataConnection(_ dataConn: NWConnection, to fileHandle: FileHandle) async throws {
+    private func streamFromDataConnection(
+        _ dataConn: NWConnection,
+        to fileHandle: FileHandle,
+        computeSHA256: Bool = false
+    ) async throws -> String? {
+        var hasher: SHA256? = computeSHA256 ? SHA256() : nil
         while true {
             let (chunk, isComplete) = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<(Data?, Bool), Error>) in
                 dataConn.receive(minimumIncompleteLength: 1, maximumLength: 131_072) { data, _, complete, error in
@@ -630,11 +660,13 @@ private actor FTPLiveSessionConnection {
             }
             if let chunk, !chunk.isEmpty {
                 try fileHandle.write(contentsOf: chunk)
+                hasher?.update(data: chunk)
             }
             if isComplete {
                 break
             }
         }
+        return hasher?.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     private func startPassiveListener() async throws -> UInt16 {
@@ -715,9 +747,9 @@ final class FTPLiveIngestManager: ObservableObject {
 
     @Published private(set) var isRunning = false
     @Published private(set) var activePort: UInt16 = 2121
-    @Published private(set) var activeIPAddress: String = LocalIPAddressResolver.preferredIPv4Address()?.ipAddress ?? "172.20.10.1"
-    @Published private(set) var activeInterfaceLabel: String = LocalIPAddressResolver.preferredIPv4Address()?.label ?? "Personal Hotspot (bridge100)"
-    @Published private(set) var isUsingHotspot: Bool = LocalIPAddressResolver.preferredIPv4Address()?.isHotspot ?? true
+    @Published private(set) var activeIPAddress: String = "172.20.10.1"
+    @Published private(set) var activeInterfaceLabel: String = "Personal Hotspot (bridge100)"
+    @Published private(set) var isUsingHotspot: Bool = true
     @Published private(set) var receivedCount: Int = 0
     @Published private(set) var duplicateCount: Int = 0
     @Published private(set) var recentEvents: [FTPLiveIngestEvent] = []
@@ -730,12 +762,20 @@ final class FTPLiveIngestManager: ObservableObject {
     private var server: FTPLiveIngestServer?
     private var activeJobID: UUID?
     private var stopRequested = false
+    private var stopWakeContinuation: CheckedContinuation<Void, Never>?
+    private var stopSleepTimerTask: Task<Void, Never>?
     private var pendingWorkflowURLs: [URL] = []
     private var workflowDebounceTask: Task<Void, Never>?
+    private var libraryRefreshDebounceTask: Task<Void, Never>?
     private var activeEventID: UUID?
     private var activeSessionID: UUID?
 
     private init() {
+        if let info = LocalIPAddressResolver.preferredIPv4Address() {
+            activeIPAddress = info.ipAddress
+            activeInterfaceLabel = info.label
+            isUsingHotspot = info.isHotspot
+        }
         registerJobResumer()
     }
 
@@ -806,6 +846,7 @@ final class FTPLiveIngestManager: ObservableObject {
 
     func stopSession() {
         stopRequested = true
+        resumeStopWakeWaiter()
         setPocketMode(false)
         if let activeJobID {
             JobManager.shared.cancel(jobID: activeJobID)
@@ -816,6 +857,40 @@ final class FTPLiveIngestManager: ObservableObject {
     func setPocketMode(_ enabled: Bool) {
         isPocketModeActive = enabled
         UIApplication.shared.isIdleTimerDisabled = enabled && isRunning
+    }
+
+    private func resumeStopWakeWaiter() {
+        stopSleepTimerTask?.cancel()
+        stopSleepTimerTask = nil
+        if let cont = stopWakeContinuation {
+            stopWakeContinuation = nil
+            cont.resume()
+        }
+    }
+
+    private func sleepOrStop(seconds: Int) async {
+        guard !stopRequested && !Task.isCancelled else { return }
+        let clampedSeconds = max(1, seconds)
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if self.stopRequested || Task.isCancelled {
+                    continuation.resume()
+                    return
+                }
+                self.stopWakeContinuation = continuation
+                self.stopSleepTimerTask?.cancel()
+                self.stopSleepTimerTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(clampedSeconds) * 1_000_000_000)
+                    self?.resumeStopWakeWaiter()
+                }
+            }
+            self.stopSleepTimerTask?.cancel()
+            self.stopSleepTimerTask = nil
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.resumeStopWakeWaiter()
+            }
+        }
     }
 
     private func runServerSession(
@@ -835,6 +910,11 @@ final class FTPLiveIngestManager: ObservableObject {
 
         activeEventID = eventID
         activeSessionID = sessionID
+        jobContext.taskHandle.onExpire { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.resumeStopWakeWaiter()
+            }
+        }
 
         let existingDigests = await computeExistingDigests(in: targetFolder)
         let ftpServer = FTPLiveIngestServer(
@@ -856,6 +936,8 @@ final class FTPLiveIngestManager: ObservableObject {
 
             let totalSeconds = max(60, durationMinutes * 60)
             let start = Date()
+            var lastReportedCount = -1
+            var lastReportedRemainingMin = -1
 
             while !stopRequested && !Task.isCancelled && !jobContext.taskHandle.isCancelled {
                 let elapsed = Int(Date().timeIntervalSince(start))
@@ -863,19 +945,26 @@ final class FTPLiveIngestManager: ObservableObject {
                     break
                 }
                 let remainingMin = max(1, (totalSeconds - elapsed + 59) / 60)
-                await jobContext.updateProgress(
-                    Double(elapsed) / Double(totalSeconds),
-                    receivedCount,
-                    0,
-                    "\(receivedCount) received · \(remainingMin)m left on :\(port)",
-                    nil,
-                    nil
-                )
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if receivedCount != lastReportedCount || remainingMin != lastReportedRemainingMin {
+                    lastReportedCount = receivedCount
+                    lastReportedRemainingMin = remainingMin
+                    await jobContext.updateProgress(
+                        Double(elapsed) / Double(totalSeconds),
+                        receivedCount,
+                        0,
+                        "\(receivedCount) received · \(remainingMin)m left on :\(port)",
+                        nil,
+                        nil
+                    )
+                }
+                await sleepOrStop(seconds: min(15, max(1, totalSeconds - elapsed)))
             }
 
+            resumeStopWakeWaiter()
             await ftpServer.stop()
             flushPendingWorkflowBatch()
+            libraryRefreshDebounceTask?.cancel()
+            libraryRefreshDebounceTask = nil
             server = nil
             isRunning = false
             setPocketMode(false)
@@ -890,6 +979,9 @@ final class FTPLiveIngestManager: ObservableObject {
             }
             return .finished(subtitle: "Session ended · \(receivedCount) file(s) received")
         } catch {
+            resumeStopWakeWaiter()
+            libraryRefreshDebounceTask?.cancel()
+            libraryRefreshDebounceTask = nil
             await ftpServer.stop()
             server = nil
             isRunning = false
@@ -907,11 +999,21 @@ final class FTPLiveIngestManager: ObservableObject {
             receivedCount += 1
             pendingWorkflowURLs.append(event.destinationURL)
             scheduleDebouncedWorkflowTrigger()
-            try? MotorsportLibrary.shared.refreshPhotos()
+            scheduleDebouncedLibraryRefresh()
         }
         recentEvents.insert(event, at: 0)
         if recentEvents.count > 100 {
             recentEvents.removeLast(recentEvents.count - 100)
+        }
+    }
+
+    private func scheduleDebouncedLibraryRefresh() {
+        libraryRefreshDebounceTask?.cancel()
+        libraryRefreshDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.libraryRefreshDebounceTask = nil
+            try? MotorsportLibrary.shared.refreshPhotos()
         }
     }
 
@@ -946,13 +1048,15 @@ final class FTPLiveIngestManager: ObservableObject {
         ) else {
             return []
         }
+        let digestCache = CatalogSyncEngine.shared.digestCache
         return await Task.detached(priority: .utility) {
             var set = Set<String>()
             for url in urls where !url.hasDirectoryPath {
-                if let digest = try? FileDigest.sha256(url) {
+                if let digest = try? digestCache.sha256(for: url) {
                     set.insert(digest)
                 }
             }
+            digestCache.persistIfDirty()
             return set
         }.value
     }

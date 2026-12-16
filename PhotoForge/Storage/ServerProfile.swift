@@ -297,6 +297,15 @@ final class ServerStore: ObservableObject {
         }
     }
 
+    func disconnectIdleConnections() {
+        guard !connections.isEmpty else { return }
+        let providers = Array(connections.values)
+        connections.removeAll()
+        for provider in providers {
+            Task { await provider.disconnect() }
+        }
+    }
+
     func provider(for profile: ServerProfile) -> RemoteProvider {
         if let existing = connections[profile.id] { return existing }
         let provider = RemoteProviderFactory.make(

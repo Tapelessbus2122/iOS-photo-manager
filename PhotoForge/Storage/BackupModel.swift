@@ -180,6 +180,11 @@ private final class BackupScanAccumulator {
     var sourceFolders: [BackupSourceFolder] = []
 }
 
+/// Caches source directory listings across primary & secondary backup scans.
+private final class BackupSourceCache {
+    var entriesByPath: [String: [BackupEntry]] = [:]
+}
+
 /// Backs up or moves selected files and folders from one storage location
 /// (this device, an external drive or a server) to a folder on another,
 /// transferring only the files that are not already there.
@@ -532,13 +537,15 @@ final class BackupModel: ObservableObject {
 
         do {
             try await connect(source)
+            let sourceCache = BackupSourceCache()
             scanStatus = secondaryDestination == nil ? "Scanning destination…" : "Scanning primary destination…"
             let primaryPlan = try await scanSingleDestination(
                 destination: destination,
                 rawDestinationPath: primaryPath,
                 source: source,
                 items: items,
-                currentSyncMode: currentSyncMode
+                currentSyncMode: currentSyncMode,
+                sourceCache: sourceCache
             )
 
             var scannedSecondary: BackupPlan?
@@ -549,7 +556,8 @@ final class BackupModel: ObservableObject {
                     rawDestinationPath: secondaryPath,
                     source: source,
                     items: items,
-                    currentSyncMode: currentSyncMode
+                    currentSyncMode: currentSyncMode,
+                    sourceCache: sourceCache
                 )
             }
 
@@ -569,11 +577,23 @@ final class BackupModel: ObservableObject {
         scanTask = nil
     }
 
+    private func cachedSourceEntries(_ source: StorageLocation,
+                                     path: String,
+                                     cache: BackupSourceCache) async throws -> [BackupEntry] {
+        if let cached = cache.entriesByPath[path] {
+            return cached
+        }
+        let entries = try await listEntries(source, path: path)
+        cache.entriesByPath[path] = entries
+        return entries
+    }
+
     private func scanSingleDestination(destination: StorageLocation,
                                        rawDestinationPath: String,
                                        source: StorageLocation,
                                        items: [RemoteItem],
-                                       currentSyncMode: BackupSyncMode) async throws -> BackupPlan {
+                                       currentSyncMode: BackupSyncMode,
+                                       sourceCache: BackupSourceCache) async throws -> BackupPlan {
         let root = Self.normalizedPath(rawDestinationPath, in: destination)
         let destinationHeld = acquire(destination)
         defer {
@@ -608,12 +628,13 @@ final class BackupModel: ObservableObject {
                                      source: source,
                                      destination: destination,
                                      syncMode: currentSyncMode,
+                                     sourceCache: sourceCache,
                                      into: accumulator)
             } else {
                 accumulator.checked += 1
                 let parentPath = RemotePath.parent(of: item.path)
                 if cachedSourceParents[parentPath] == nil {
-                    let parentEntries = (try? await listEntries(source, path: parentPath)) ?? []
+                    let parentEntries = (try? await cachedSourceEntries(source, path: parentPath, cache: sourceCache)) ?? []
                     var map: [String: BackupEntry] = [:]
                     for entry in parentEntries where !entry.isDirectory {
                         map[entry.name] = entry
@@ -658,10 +679,11 @@ final class BackupModel: ObservableObject {
                             source: StorageLocation,
                             destination: StorageLocation,
                             syncMode: BackupSyncMode,
+                            sourceCache: BackupSourceCache,
                             into accumulator: BackupScanAccumulator) async throws {
         try Task.checkCancellation()
         accumulator.sourceFolders.append(BackupSourceFolder(sourcePath: sourcePath, folder: folder))
-        let sourceEntries = try await listEntries(source, path: sourcePath)
+        let sourceEntries = try await cachedSourceEntries(source, path: sourcePath, cache: sourceCache)
         var destinationFiles: [String: BackupEntry] = [:]
         var destinationFolders = Set<String>()
         var destinationNames = Set<String>()
@@ -690,6 +712,7 @@ final class BackupModel: ObservableObject {
                                      source: source,
                                      destination: destination,
                                      syncMode: syncMode,
+                                     sourceCache: sourceCache,
                                      into: accumulator)
             } else {
                 accumulator.checked += 1
@@ -1241,6 +1264,12 @@ final class BackupModel: ObservableObject {
             try? await destinationProvider.remove(path: partialPath, isDirectory: false)
         }
 
+        var downloadedSourceTemp: URL?
+        defer {
+            if let downloadedSourceTemp {
+                try? FileManager.default.removeItem(at: downloadedSourceTemp)
+            }
+        }
         do {
             switch source {
             case .local, .external:
@@ -1254,7 +1283,7 @@ final class BackupModel: ObservableObject {
             case .server(let sourceProfile):
                 let temporary = FileManager.default.temporaryDirectory
                     .appendingPathComponent("backup-\(UUID().uuidString)")
-                defer { try? FileManager.default.removeItem(at: temporary) }
+                downloadedSourceTemp = temporary
                 try await provider(sourceProfile).download(path: file.sourcePath, to: temporary,
                                                            progress: progressHandler(index: index, offset: 0, scale: 0.5))
                 try await RemoteUploadResumer.uploadResumingIfPossible(
@@ -1277,7 +1306,8 @@ final class BackupModel: ObservableObject {
             if verifyCopies {
                 do {
                     try await verifyCopy(sourcePath: file.sourcePath, source: source,
-                                         destinationPath: finalPath, destination: destination)
+                                         destinationPath: finalPath, destination: destination,
+                                         knownSourceURL: downloadedSourceTemp)
                     verifiedFiles += 1
                 } catch let verificationError {
                     do {
@@ -1297,8 +1327,16 @@ final class BackupModel: ObservableObject {
     }
 
     private func verifyCopy(sourcePath: String, source: StorageLocation,
-                            destinationPath: String, destination: StorageLocation) async throws {
-        let (sourceURL, removeSourceURL) = try await verificationURL(path: sourcePath, in: source)
+                            destinationPath: String, destination: StorageLocation,
+                            knownSourceURL: URL? = nil) async throws {
+        let sourceURL: URL
+        let removeSourceURL: Bool
+        if let knownSourceURL {
+            sourceURL = knownSourceURL
+            removeSourceURL = false
+        } else {
+            (sourceURL, removeSourceURL) = try await verificationURL(path: sourcePath, in: source)
+        }
         defer { if removeSourceURL { try? FileManager.default.removeItem(at: sourceURL) } }
         let (destinationURL, removeDestinationURL) = try await verificationURL(path: destinationPath, in: destination)
         defer { if removeDestinationURL { try? FileManager.default.removeItem(at: destinationURL) } }
@@ -1359,10 +1397,13 @@ final class BackupModel: ObservableObject {
     }
 
     private func progressHandler(index: Int, offset: Double = 0, scale: Double = 1) -> @Sendable (Double) -> Void {
-        { [weak self] value in
+        let throttle = ProgressThrottle()
+        return { [weak self] value in
+            let scaled = min(1, offset + value * scale)
+            guard throttle.shouldEmit(scaled) else { return }
             Task { @MainActor in
                 guard let self, self.phase == .running, self.progress.currentIndex == index else { return }
-                self.progress.currentFraction = min(1, offset + value * scale)
+                self.progress.currentFraction = scaled
                 self.progress.recordThroughputSample(
                     at: Date(),
                     lastSampleDate: &self.lastThroughputSampleDate,
@@ -1411,13 +1452,7 @@ final class BackupModel: ObservableObject {
 
     private func listEntries(_ location: StorageLocation, path: String) async throws -> [BackupEntry] {
         switch location {
-        case .local:
-            let url = try LocalStore.localURL(path: path, in: location)
-            return try await Task.detached(priority: .userInitiated) {
-                try Self.listFilesystem(url)
-            }.value
-        case .external(let drive):
-            try await ExternalDriveIndex.shared.ensureIndexed(drive)
+        case .local, .external:
             let url = try LocalStore.localURL(path: path, in: location)
             return try await Task.detached(priority: .userInitiated) {
                 try Self.listFilesystem(url)

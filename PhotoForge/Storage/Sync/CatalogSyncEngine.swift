@@ -44,6 +44,11 @@ final class CatalogSyncEngine: ObservableObject {
 
     let storageDirectory: URL
     let digestCache: SyncDigestCache
+    private let debouncePersistence: Bool
+    private let persistQueue = DispatchQueue(label: "com.tapelessbus.photoforge.sync-persist", qos: .utility)
+    private var persistDebounceTask: Task<Void, Never>?
+    private var hasDirtyClock = false
+    private var hasDirtyChangelog = false
     private let peersURL: URL
     private let pendingPairingsURL: URL
     private let nasConfigURL: URL
@@ -52,12 +57,13 @@ final class CatalogSyncEngine: ObservableObject {
     private let clockURL: URL
     private let pendingPairingTTLSeconds: TimeInterval = 15 * 60
 
-    init(storageDirectory: URL? = nil) {
+    init(storageDirectory: URL? = nil, debouncePersistence: Bool? = nil) {
         let dir = storageDirectory ?? FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("PhotoForge", isDirectory: true)
             .appendingPathComponent("CatalogSync", isDirectory: true)
         self.storageDirectory = dir
+        self.debouncePersistence = debouncePersistence ?? (storageDirectory == nil)
         self.peersURL = dir.appendingPathComponent("paired-peers.json")
         self.pendingPairingsURL = dir.appendingPathComponent("pending-pairings.json")
         self.nasConfigURL = dir.appendingPathComponent("nas-hub-config.json")
@@ -308,23 +314,46 @@ final class CatalogSyncEngine: ObservableObject {
         relativeFilePath: String? = nil,
         sha256: String? = nil
     ) -> HybridLogicalClock? {
-        guard !isApplyingRemoteChanges, !Self.suppressionGate.isSuppressed else { return nil }
-        let ticked = clock.tick()
-        persistClock()
-
-        let record = SyncChangeRecord(
-            clock: ticked,
+        recordLocalChanges([(
             entityKind: entityKind,
             entityKey: entityKey,
             isDelete: isDelete,
-            payloadJSON: nil,
             relativeFilePath: relativeFilePath,
             sha256: sha256
-        )
-        changelog.append(record)
+        )]).last
+    }
+
+    @discardableResult
+    func recordLocalChanges(
+        _ entries: [(
+            entityKind: SyncEntityKind,
+            entityKey: String,
+            isDelete: Bool,
+            relativeFilePath: String?,
+            sha256: String?
+        )]
+    ) -> [HybridLogicalClock] {
+        guard !entries.isEmpty, !isApplyingRemoteChanges, !Self.suppressionGate.isSuppressed else { return [] }
+        var clocks: [HybridLogicalClock] = []
+        clocks.reserveCapacity(entries.count)
+        changelog.reserveCapacity(changelog.count + entries.count)
+        for entry in entries {
+            let ticked = clock.tick()
+            clocks.append(ticked)
+            changelog.append(SyncChangeRecord(
+                clock: ticked,
+                entityKind: entry.entityKind,
+                entityKey: entry.entityKey,
+                isDelete: entry.isDelete,
+                payloadJSON: nil,
+                relativeFilePath: entry.relativeFilePath,
+                sha256: entry.sha256
+            ))
+        }
         trimChangelogPreservingTombstones()
+        persistClock()
         persistChangelog()
-        return ticked
+        return clocks
     }
 
     /// Routine history is capped, but deletion markers are retained so unrelated
@@ -472,6 +501,7 @@ final class CatalogSyncEngine: ObservableObject {
     // MARK: - Snapshot & Merge Adapters
 
     func buildPeerPayload(includeSecrets: Bool) async throws -> PeerSyncCatalogPayload {
+        flushPendingPersistence()
         let motorsport = MotorsportLibrary.shared
         let profile = try? motorsport.makeProfileSnapshot()
         let annotations = portableAnnotationsDictionary(from: PhotoAnnotationStore.annotationsSnapshot())
@@ -615,48 +645,75 @@ final class CatalogSyncEngine: ObservableObject {
             }
         }
 
-        // 9. Process Photo Tombstones -> move local photos to 30-day Recently Deleted
+        // 9. Process Photo Tombstones -> hash off MainActor, then move local photos to 30-day Recently Deleted
         var deletedRelativePaths = Set<String>()
+        var tombstonesToTrash: [(relPath: String, url: URL, eventID: UUID?, sessionID: UUID?)] = []
+        let libraryRoot = MotorsportLibrary.libraryRoot
         for rec in payload.changes where rec.entityKind == .photoTombstone && rec.isDelete {
             guard let relPath = rec.relativeFilePath, !PhotoFileFormat.isVideo(relPath) else { continue }
             deletedRelativePaths.insert(relPath)
-            let targetURL = MotorsportLibrary.libraryRoot.appendingPathComponent(relPath)
+            let targetURL = libraryRoot.appendingPathComponent(relPath)
             if FileManager.default.fileExists(atPath: targetURL.path) {
                 let parts = relPath.split(separator: "/").map(String.init)
                 let evID = parts.count >= 2 ? UUID(uuidString: parts[0]) : nil
                 let sessID = parts.count >= 3 ? UUID(uuidString: parts[1]) : nil
-                if (try? RecentlyDeletedStore.shared.moveToRecentlyDeleted(
-                    fileURL: targetURL,
-                    originalRelativePath: "MotorsportLibrary/\(relPath)",
-                    eventID: evID,
-                    sessionID: sessID,
-                    sourceDeviceID: payload.deviceID
-                )) != nil {
-                    applied += 1
-                }
+                tombstonesToTrash.append((relPath, targetURL, evID, sessID))
             }
         }
-        try? MotorsportLibrary.shared.refreshPhotos()
+        var trashedAny = false
+        if !tombstonesToTrash.isEmpty {
+            let cache = self.digestCache
+            let urls = tombstonesToTrash.map(\.url)
+            let digests = await Task.detached(priority: .utility) { () -> [String: String] in
+                var result: [String: String] = [:]
+                for url in urls {
+                    if let sha = try? cache.sha256(for: url) {
+                        result[url.standardizedFileURL.path] = sha
+                    }
+                }
+                return result
+            }.value
+            for item in tombstonesToTrash {
+                if (try? RecentlyDeletedStore.shared.moveToRecentlyDeleted(
+                    fileURL: item.url,
+                    originalRelativePath: "MotorsportLibrary/\(item.relPath)",
+                    eventID: item.eventID,
+                    sessionID: item.sessionID,
+                    sourceDeviceID: payload.deviceID,
+                    precomputedSHA256: digests[item.url.standardizedFileURL.path]
+                )) != nil {
+                    applied += 1
+                    trashedAny = true
+                }
+            }
+            if trashedAny {
+                try? MotorsportLibrary.shared.refreshPhotos()
+            }
+        }
 
         // 10. Determine missing photo originals (never request deleted photos, never request videos,
         // and honor this device's per-device Selective Sync receivePolicy)
         let localHashes = await computeAvailablePhotoHashes()
         let localDigestSet = Set(localHashes.values)
-        let currentEvents = MotorsportLibrary.shared.events
+        var sessionsByEventAndID: [UUID: [UUID: MotorsportSession]] = [:]
+        for event in MotorsportLibrary.shared.events {
+            sessionsByEventAndID[event.id] = Dictionary(uniqueKeysWithValues: event.sessions.map { ($0.id, $0) })
+        }
         var missingPaths: [String] = []
         for (relPath, remoteSHA) in payload.availablePhotoHashes {
             guard !PhotoFileFormat.isVideo(relPath) else { continue }
             guard !deletedRelativePaths.contains(relPath) else { continue }
             guard localHashes[relPath] == nil && !localDigestSet.contains(remoteSHA) else { continue }
 
-            let parts = relPath.split(separator: "/").map(String.init)
-            let evID = parts.count >= 1 ? UUID(uuidString: parts[0]) : nil
-            let sessID = parts.count >= 2 ? UUID(uuidString: parts[1]) : nil
-            let filename = parts.last ?? relPath
-            let meta = currentEvents
-                .first(where: { $0.id == evID })?
-                .sessions.first(where: { $0.id == sessID })?
-                .annotations[filename]
+            let parts = relPath.split(separator: "/")
+            let evID = parts.count >= 1 ? UUID(uuidString: String(parts[0])) : nil
+            let sessID = parts.count >= 2 ? UUID(uuidString: String(parts[1])) : nil
+            let filename = parts.last.map(String.init) ?? relPath
+            let meta = evID.flatMap { eID in
+                sessID.flatMap { sID in
+                    sessionsByEventAndID[eID]?[sID]?.annotations[filename]
+                }
+            }
             let rating = meta?.rating ?? 0
             let rejected = meta?.rejected ?? false
 
@@ -675,29 +732,27 @@ final class CatalogSyncEngine: ObservableObject {
     }
 
     private func mergeIncomingSessionMetadata(incomingEvents: [MotorsportEvent], existingEvents: [MotorsportEvent]) {
+        var existingByEvent: [UUID: [UUID: MotorsportSession]] = [:]
+        for event in existingEvents {
+            existingByEvent[event.id] = Dictionary(uniqueKeysWithValues: event.sessions.map { ($0.id, $0) })
+        }
+        var batch: [(eventID: UUID, sessionID: UUID, filename: String, metadata: MotorsportPhotoMetadata)] = []
         for incomingEvent in incomingEvents {
             for incomingSession in incomingEvent.sessions {
+                let existingAnnotations = existingByEvent[incomingEvent.id]?[incomingSession.id]?.annotations
                 for (filename, incomingMeta) in incomingSession.annotations {
                     guard !PhotoFileFormat.isVideo(filename) else { continue }
-                    let localMeta = existingEvents
-                        .first(where: { $0.id == incomingEvent.id })?
-                        .sessions.first(where: { $0.id == incomingSession.id })?
-                        .annotations[filename]
                     let merged: MotorsportPhotoMetadata
-                    if let localMeta {
+                    if let localMeta = existingAnnotations?[filename] {
                         merged = SyncConflictMerger.merge(local: localMeta, remote: incomingMeta)
                     } else {
                         merged = incomingMeta
                     }
-                    MotorsportLibrary.shared.applySyncedSessionMetadata(
-                        eventID: incomingEvent.id,
-                        sessionID: incomingSession.id,
-                        filename: filename,
-                        metadata: merged
-                    )
+                    batch.append((incomingEvent.id, incomingSession.id, filename, merged))
                 }
             }
         }
+        MotorsportLibrary.shared.applySyncedSessionMetadataBatch(batch)
     }
 
     // MARK: - Object Transfer Helpers (Photos Only)
@@ -713,7 +768,10 @@ final class CatalogSyncEngine: ObservableObject {
         return (data, sha)
     }
 
-    func localPhotoObjectFileInfo(relativePath: String) throws -> (url: URL, sha256: String, byteSize: Int64) {
+    func localPhotoObjectFileInfo(
+        relativePath: String,
+        deferPersist: Bool = false
+    ) throws -> (url: URL, sha256: String, byteSize: Int64) {
         guard !PhotoFileFormat.isVideo(relativePath) else {
             throw RemoteError.protocolError("Video files are excluded from catalog sync.")
         }
@@ -721,12 +779,19 @@ final class CatalogSyncEngine: ObservableObject {
         let values = try url.resourceValues(forKeys: [.fileSizeKey])
         let byteSize = Int64(values.fileSize ?? 0)
         let sha = try digestCache.sha256(for: url)
-        digestCache.persistIfDirty()
+        if !deferPersist {
+            digestCache.persistIfDirty()
+        }
         return (url, sha, byteSize)
     }
 
     @discardableResult
-    func saveIncomingPhotoObject(relativePath: String, expectedSHA256: String, data: Data) throws -> Bool {
+    func saveIncomingPhotoObject(
+        relativePath: String,
+        expectedSHA256: String,
+        data: Data,
+        deferSideEffects: Bool = false
+    ) throws -> Bool {
         guard !PhotoFileFormat.isVideo(relativePath) else { return false }
         let actualSHA = FileDigest.sha256(data)
         guard actualSHA.lowercased() == expectedSHA256.lowercased() else {
@@ -741,8 +806,10 @@ final class CatalogSyncEngine: ObservableObject {
         try data.write(to: partial, options: .atomic)
         try FileManager.default.moveItem(at: partial, to: destURL)
         digestCache.record(url: destURL, sha256: actualSHA)
-        digestCache.persistIfDirty()
-        try? MotorsportLibrary.shared.refreshPhotos()
+        if !deferSideEffects {
+            digestCache.persistIfDirty()
+            try? MotorsportLibrary.shared.refreshPhotos()
+        }
         return true
     }
 
@@ -752,7 +819,8 @@ final class CatalogSyncEngine: ObservableObject {
         tempFileURL: URL,
         relativePath: String,
         actualSHA256: String,
-        expectedSHA256: String
+        expectedSHA256: String,
+        deferSideEffects: Bool = false
     ) throws -> Bool {
         guard !PhotoFileFormat.isVideo(relativePath) else {
             try? FileManager.default.removeItem(at: tempFileURL)
@@ -770,9 +838,18 @@ final class CatalogSyncEngine: ObservableObject {
         try FileManager.default.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try FileManager.default.moveItem(at: tempFileURL, to: destURL)
         digestCache.record(url: destURL, sha256: actualSHA256)
-        digestCache.persistIfDirty()
-        try? MotorsportLibrary.shared.refreshPhotos()
+        if !deferSideEffects {
+            digestCache.persistIfDirty()
+            try? MotorsportLibrary.shared.refreshPhotos()
+        }
         return true
+    }
+
+    func finalizeIncomingPhotoBatch(refreshPhotos: Bool = true) {
+        digestCache.persistIfDirty()
+        if refreshPhotos {
+            try? MotorsportLibrary.shared.refreshPhotos()
+        }
     }
 
     private func safeLibraryURL(forRelativePath relPath: String) throws -> URL {
@@ -887,16 +964,82 @@ final class CatalogSyncEngine: ObservableObject {
         }
     }
 
+    func flushPendingPersistence() {
+        persistDebounceTask?.cancel()
+        persistDebounceTask = nil
+        if hasDirtyClock {
+            hasDirtyClock = false
+            writeClockSynchronously(clock)
+        }
+        if hasDirtyChangelog {
+            hasDirtyChangelog = false
+            writeChangelogSynchronously(changelog)
+        }
+        digestCache.persistIfDirty()
+    }
+
+    private func scheduleDebouncedPersist() {
+        persistDebounceTask?.cancel()
+        persistDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 750_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.dispatchPendingWritesToBackground()
+        }
+    }
+
+    private func dispatchPendingWritesToBackground() {
+        let clockSnapshot = hasDirtyClock ? clock : nil
+        let changelogSnapshot = hasDirtyChangelog ? changelog : nil
+        hasDirtyClock = false
+        hasDirtyChangelog = false
+        guard clockSnapshot != nil || changelogSnapshot != nil else { return }
+
+        let cURL = clockURL
+        let lURL = changelogURL
+        persistQueue.async {
+            if let clockSnapshot, let data = try? JSONEncoder().encode(clockSnapshot) {
+                try? data.write(to: cURL, options: .atomic)
+            }
+            if let changelogSnapshot {
+                let encoder = JSONEncoder()
+                encoder.dateEncodingStrategy = .iso8601
+                if let data = try? encoder.encode(changelogSnapshot) {
+                    try? data.write(to: lURL, options: .atomic)
+                }
+            }
+        }
+    }
+
     private func persistClock() {
-        if let data = try? JSONEncoder().encode(clock) {
-            try? data.write(to: clockURL, options: .atomic)
+        if debouncePersistence {
+            hasDirtyClock = true
+            scheduleDebouncedPersist()
+        } else {
+            hasDirtyClock = false
+            writeClockSynchronously(clock)
         }
     }
 
     private func persistChangelog() {
+        if debouncePersistence {
+            hasDirtyChangelog = true
+            scheduleDebouncedPersist()
+        } else {
+            hasDirtyChangelog = false
+            writeChangelogSynchronously(changelog)
+        }
+    }
+
+    private func writeClockSynchronously(_ snapshot: HybridLogicalClock) {
+        if let data = try? JSONEncoder().encode(snapshot) {
+            try? data.write(to: clockURL, options: .atomic)
+        }
+    }
+
+    private func writeChangelogSynchronously(_ snapshot: [SyncChangeRecord]) {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        if let data = try? encoder.encode(changelog) {
+        if let data = try? encoder.encode(snapshot) {
             try? data.write(to: changelogURL, options: .atomic)
         }
     }

@@ -109,6 +109,7 @@ final class ShootHealthMonitor: ObservableObject {
             && previewPreferences.isEnabled
             && !previewPreferences.manualRefreshOnly
             && preferences.preferences.autoRecoveryEnabled
+            && !previewPreferences.enabledServerIDs.isEmpty
         refresher.setHealthRecoveryManaged(shouldSchedule)
         guard shouldSchedule else {
             snapshots.removeAll()
@@ -126,7 +127,8 @@ final class ShootHealthMonitor: ObservableObject {
         while !Task.isCancelled, isApplicationActive,
               previewPreferences.isEnabled,
               !previewPreferences.manualRefreshOnly,
-              preferences.preferences.autoRecoveryEnabled {
+              preferences.preferences.autoRecoveryEnabled,
+              !previewPreferences.enabledServerIDs.isEmpty {
             let profiles = profilesProvider().filter {
                 $0.kind == .ftp && previewPreferences.isServerEnabled($0.id)
             }
@@ -150,8 +152,22 @@ final class ShootHealthMonitor: ObservableObject {
                 inFlight.remove(profile.id)
                 await process(outcome, profile: profile, fallbackState: previousState)
             }
+
+            let hasPendingRecovery = profiles.contains { profile in
+                let snap = snapshot(for: profile.id)
+                return !snap.isDismissedByUser
+                    && snap.state != .healthy
+                    && snap.state != .needsAttention
+                    && snap.automaticAttempts < preferences.preferences.maximumAutomaticAttempts
+            }
+            let interval: TimeInterval
+            if hasPendingRecovery {
+                interval = 5
+            } else {
+                interval = ProcessInfo.processInfo.isLowPowerModeEnabled ? 30 : 15
+            }
             do {
-                try await sleep(5)
+                try await sleep(interval)
             } catch {
                 return
             }
@@ -173,14 +189,14 @@ final class ShootHealthMonitor: ObservableObject {
             }
             return
         case .success(let catalog):
-            var snapshot = snapshot(for: profile.id)
+            let previous = snapshot(for: profile.id)
+            var snapshot = previous
             snapshot.state = .healthy
             snapshot.consecutiveFailures = 0
             snapshot.automaticAttempts = 0
             snapshot.lastError = nil
             snapshot.nextAttemptAt = nil
             let hadSuccessfulBaseline = snapshot.lastSuccessfulCheck != nil
-            snapshot.lastSuccessfulCheck = now()
             snapshot.lastCatalogRevision = catalog.revision
             let newIDs = Set(catalog.entries.map(\.photoID))
             if !hadSuccessfulBaseline || !newIDs.isSubset(of: snapshot.knownOriginalIDs) {
@@ -188,7 +204,15 @@ final class ShootHealthMonitor: ObservableObject {
             }
             snapshot.knownOriginalIDs = newIDs
             evaluateInactivity(snapshot: &snapshot, profile: profile)
-            snapshots[profile.id] = snapshot
+
+            var comparePrevious = previous
+            comparePrevious.lastSuccessfulCheck = snapshot.lastSuccessfulCheck
+            if !hadSuccessfulBaseline || snapshot != comparePrevious {
+                snapshot.lastSuccessfulCheck = now()
+            }
+            if snapshots[profile.id] != snapshot {
+                snapshots[profile.id] = snapshot
+            }
             coordinator.resumeInterrupted(serverID: profile.id)
             notifier.notify(ShootHealthAlertIssue(
                 key: "\(profile.id.uuidString)-outage",

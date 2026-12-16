@@ -35,8 +35,10 @@ final class ShootLocationHelper: NSObject, ObservableObject, CLLocationManagerDe
     @Published private(set) var isLocating = false
 
     private let locationManager = CLLocationManager()
-    private var authorizationContinuation: CheckedContinuation<CLAuthorizationStatus, Never>?
+    private var authorizationContinuation: CheckedContinuation<CLAuthorizationStatus, Error>?
     private var locationContinuation: CheckedContinuation<CLLocation, Error>?
+
+    private var activeLocationTask: Task<ShootLocationSelection, Error>?
 
     override init() {
         super.init()
@@ -53,7 +55,11 @@ final class ShootLocationHelper: NSObject, ObservableObject, CLLocationManagerDe
         let request = MKLocalSearch.Request()
         request.naturalLanguageQuery = trimmed
         let search = MKLocalSearch(request: request)
-        let response = try await search.start()
+        let response = try await withTaskCancellationHandler {
+            try await search.start()
+        } onCancel: {
+            search.cancel()
+        }
 
         return response.mapItems.enumerated().compactMap { index, item in
             let coord = item.placemark.coordinate
@@ -79,30 +85,82 @@ final class ShootLocationHelper: NSObject, ObservableObject, CLLocationManagerDe
     }
 
     func requestCurrentLocation() async throws -> ShootLocationSelection {
-        isLocating = true
-        defer { isLocating = false }
+        if let activeLocationTask {
+            return try await activeLocationTask.value
+        }
 
+        let task = Task { @MainActor [weak self] () throws -> ShootLocationSelection in
+            guard let self else { throw CancellationError() }
+            self.isLocating = true
+            defer {
+                self.isLocating = false
+                self.activeLocationTask = nil
+            }
+            return try await self.performCurrentLocationRequest()
+        }
+        activeLocationTask = task
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func performCurrentLocationRequest() async throws -> ShootLocationSelection {
         var status = locationManager.authorizationStatus
         if status == .notDetermined {
-            status = await withCheckedContinuation { continuation in
-                authorizationContinuation = continuation
-                locationManager.requestWhenInUseAuthorization()
+            status = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    if Task.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    authorizationContinuation = continuation
+                    locationManager.requestWhenInUseAuthorization()
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    if let cont = self?.authorizationContinuation {
+                        self?.authorizationContinuation = nil
+                        cont.resume(throwing: CancellationError())
+                    }
+                }
             }
         }
         guard status == .authorizedWhenInUse || status == .authorizedAlways else {
             throw ShootLocationError.locationPermissionDenied
         }
 
-        let location = try await withCheckedThrowingContinuation { continuation in
-            locationContinuation = continuation
-            locationManager.requestLocation()
+        let location = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                locationContinuation = continuation
+                locationManager.requestLocation()
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.locationManager.stopUpdatingLocation()
+                if let cont = self?.locationContinuation {
+                    self?.locationContinuation = nil
+                    cont.resume(throwing: CancellationError())
+                }
+            }
         }
 
         var name = "Current Location"
         var subtitle = String(format: "%.4f, %.4f", location.coordinate.latitude, location.coordinate.longitude)
         var tzID: String?
 
-        if let placemark = try? await CLGeocoder().reverseGeocodeLocation(location).first {
+        let geocoder = CLGeocoder()
+        let placemark = try? await withTaskCancellationHandler {
+            try await geocoder.reverseGeocodeLocation(location).first
+        } onCancel: {
+            geocoder.cancelGeocode()
+        }
+        if let placemark {
             let localName = placemark.locality ?? placemark.name
             let admin = [placemark.administrativeArea, placemark.country]
                 .compactMap { $0 }

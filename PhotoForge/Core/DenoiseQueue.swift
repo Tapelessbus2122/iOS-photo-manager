@@ -2,6 +2,7 @@ import CoreImage
 import CoreML
 import Foundation
 import Photos
+import UIKit
 import UniformTypeIdentifiers
 
 enum JobStatus: String, Codable {
@@ -184,22 +185,57 @@ private struct PersistedDenoiseJob: Codable {
 final class ModelCache: @unchecked Sendable {
     static let shared = ModelCache()
     private var models: [String: MLModel] = [:]
+    private var accessOrder: [String] = []
+    private let maxCachedModels = 2
     private let lock = NSLock()
+    private var memoryWarningObserver: NSObjectProtocol?
+
+    private init() {
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.clear()
+        }
+    }
 
     func model(for denoiseModel: DenoiseModel, computeUnits: MLComputeUnits) throws -> MLModel {
         let key = "\(denoiseModel.rawValue)-\(computeUnits.rawValue)"
         lock.lock()
-        defer { lock.unlock() }
-        if let existing = models[key] { return existing }
+        if let existing = models[key] {
+            accessOrder.removeAll { $0 == key }
+            accessOrder.append(key)
+            lock.unlock()
+            return existing
+        }
+        lock.unlock()
+
         let loaded = try TiledDenoiser.loadModel(denoiseModel, computeUnits: computeUnits)
+
+        lock.lock()
+        if let existing = models[key] {
+            accessOrder.removeAll { $0 == key }
+            accessOrder.append(key)
+            lock.unlock()
+            return existing
+        }
+        while models.count >= maxCachedModels, let oldestKey = accessOrder.first {
+            accessOrder.removeFirst()
+            models.removeValue(forKey: oldestKey)
+        }
         models[key] = loaded
+        accessOrder.removeAll { $0 == key }
+        accessOrder.append(key)
+        lock.unlock()
         return loaded
     }
 
     func clear() {
         lock.lock()
-        defer { lock.unlock() }
         models.removeAll()
+        accessOrder.removeAll()
+        lock.unlock()
     }
 }
 
@@ -587,8 +623,10 @@ final class DenoiseQueue: ObservableObject {
         }
 
         let jobTitle = job.title
+        let progressThrottle = ProgressThrottle(minInterval: 0.15, minDelta: 0.01)
         let relay: @Sendable (Double) -> Void = { value in
             let scaled = needsRemoteDelivery ? value * 0.90 : value
+            guard progressThrottle.shouldEmit(scaled) else { return }
             Task { @MainActor [weak self] in
                 self?.updateProgress(id, scaled)
                 if let jobContext {
@@ -621,6 +659,9 @@ final class DenoiseQueue: ObservableObject {
                                             },
                                             softwareRendererProvider: {
                                                 AppRuntimeState.shared.isBackgrounded
+                                            },
+                                            pauseGate: {
+                                                AppRuntimeState.shared.shouldPauseCPUHeavyWork
                                             })
             }.value
 
@@ -634,10 +675,12 @@ final class DenoiseQueue: ObservableObject {
                 }
             case .external(let drive):
                 isTemporary = true
+                let deliveryThrottle = ProgressThrottle()
                 let deliveredName = try await deliverToExternalDrive(dngURL: output,
                                                                      baseName: job.title,
                                                                      drive: drive,
                                                                      folderPath: targetDestination.path) { fraction in
+                    guard deliveryThrottle.shouldEmit(fraction) else { return }
                     Task { @MainActor [weak self] in
                         self?.updateProgress(id, 0.90 + fraction * 0.10)
                     }
@@ -648,10 +691,12 @@ final class DenoiseQueue: ObservableObject {
                     try await jobContext.waitIfPaused(true)
                 }
                 isTemporary = true
+                let deliveryThrottle = ProgressThrottle()
                 let deliveredName = try await deliverToServer(dngURL: output,
                                                               baseName: job.title,
                                                               profile: profile,
                                                               folderPath: targetDestination.path) { fraction in
+                    guard deliveryThrottle.shouldEmit(fraction) else { return }
                     Task { @MainActor [weak self] in
                         self?.updateProgress(id, 0.90 + fraction * 0.10)
                     }
@@ -977,8 +1022,17 @@ final class DenoiseQueue: ObservableObject {
 
     // MARK: - Persistence
 
+    private static let persistenceQueue = DispatchQueue(
+        label: "com.tapelessbus.photoforge.denoise-queue.persist",
+        qos: .utility
+    )
+
     private func persistQueue() {
-        Self.savePersistedJobs(jobs, to: persistenceURL)
+        let snapshot = jobs
+        let url = persistenceURL
+        Self.persistenceQueue.async {
+            Self.savePersistedJobs(snapshot, to: url)
+        }
     }
 
     nonisolated static func savePersistedJobs(_ jobs: [DenoiseJob], to url: URL) {

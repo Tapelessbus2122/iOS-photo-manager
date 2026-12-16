@@ -1,5 +1,6 @@
 import CoreImage
 import CoreML
+import CryptoKit
 import Foundation
 import ImageIO
 import UIKit
@@ -498,6 +499,27 @@ final class WorkflowEngine: ObservableObject {
             )
         }
 
+        let library = MotorsportLibrary.shared
+        var photosByPath: [String: MotorsportPhoto] = [:]
+        photosByPath.reserveCapacity(library.photos.count)
+        for photo in library.photos {
+            photosByPath[photo.url.standardizedFileURL.path] = photo
+        }
+        let resolvedEvent = eventID.flatMap { id in library.events.first(where: { $0.id == id }) } ?? library.selectedEvent
+        let resolvedSession = sessionID.flatMap { id in resolvedEvent?.sessions.first(where: { $0.id == id }) } ?? library.selectedSession
+
+        var pendingAnnotationUpdates: [(item: RemoteItem, annotation: PhotoAnnotation)] = []
+        var overlayAnnotations: [String: PhotoAnnotation] = [:]
+        func flushPendingAnnotations() {
+            guard !pendingAnnotationUpdates.isEmpty else { return }
+            let batch = pendingAnnotationUpdates
+            pendingAnnotationUpdates.removeAll()
+            try? PhotoAnnotationStore.save(batch, in: .local)
+        }
+        defer {
+            flushPendingAnnotations()
+        }
+
         let totalInputs = max(1, inputURLs.count)
 
         if hasPerItemNodes && !inputURLs.isEmpty {
@@ -524,11 +546,13 @@ final class WorkflowEngine: ObservableObject {
                 )
 
                 var packetsByNode: [UUID: [WorkflowBranchPacket]] = [:]
-                let initialPacket = makeInitialPacket(
+                let initialPacket = await makeInitialPacket(
                     for: sourceURL,
                     sequence: overallIndex + 1,
-                    eventID: eventID,
-                    sessionID: sessionID
+                    photosByPath: photosByPath,
+                    resolvedEvent: resolvedEvent,
+                    resolvedSession: resolvedSession,
+                    overlayAnnotations: overlayAnnotations
                 )
                 for rootID in rootNodeIDs {
                     packetsByNode[rootID] = [initialPacket]
@@ -555,7 +579,9 @@ final class WorkflowEngine: ObservableObject {
                                     node: node,
                                     packet: packet,
                                     sequenceNumber: overallIndex + 1,
-                                    jobContext: jobContext
+                                    jobContext: jobContext,
+                                    overlayAnnotations: &overlayAnnotations,
+                                    pendingAnnotationUpdates: &pendingAnnotationUpdates
                                 )
                                 tempURLsToCleanup.append(contentsOf: stepTemps)
                                 checkpoint.errors.append(contentsOf: stepErrors)
@@ -602,6 +628,7 @@ final class WorkflowEngine: ObservableObject {
                     encodedCheckpoint
                 )
             }
+            flushPendingAnnotations()
         }
 
         // Run graph-level global steps (`.backup`, `.notify`) after item branches finish
@@ -657,7 +684,9 @@ final class WorkflowEngine: ObservableObject {
         node: WorkflowNode,
         packet: WorkflowBranchPacket,
         sequenceNumber: Int,
-        jobContext: JobExecutionContext?
+        jobContext: JobExecutionContext?,
+        overlayAnnotations: inout [String: PhotoAnnotation],
+        pendingAnnotationUpdates: inout [(item: RemoteItem, annotation: PhotoAnnotation)]
     ) async -> (next: WorkflowBranchPacket?, temps: [URL], errors: [String], savedCount: Int) {
         var next = packet
         var temps: [URL] = []
@@ -692,8 +721,12 @@ final class WorkflowEngine: ObservableObject {
                 let preferANE = !AppRuntimeState.shared.isBackgrounded
                 let initialUnits: MLComputeUnits = preferANE ? .cpuAndNeuralEngine : .cpuOnly
                 let srcURL = packet.workingURL
+                let cancelFlag = CancelFlag()
+                jobContext?.taskHandle.onExpire {
+                    cancelFlag.cancelled = true
+                }
 
-                try await Task.detached(priority: .userInitiated) {
+                let task = Task.detached(priority: .userInitiated) {
                     try DenoisePipeline.process(
                         url: srcURL,
                         model: cfg.model,
@@ -702,19 +735,30 @@ final class WorkflowEngine: ObservableObject {
                         settings: settings,
                         xmpData: nil,
                         progress: { _ in },
-                        isCancelled: { Task.isCancelled },
+                        isCancelled: { cancelFlag.cancelled || (jobContext?.taskHandle.isCancelled ?? false) },
                         computeUnitsProvider: {
                             (!AppRuntimeState.shared.isBackgrounded) ? .cpuAndNeuralEngine : .cpuOnly
                         },
                         softwareRendererProvider: {
                             AppRuntimeState.shared.isBackgrounded
+                        },
+                        pauseGate: {
+                            AppRuntimeState.shared.shouldPauseCPUHeavyWork
                         }
                     )
-                }.value
+                }
+                try await withTaskCancellationHandler {
+                    _ = try await task.value
+                } onCancel: {
+                    cancelFlag.cancelled = true
+                    task.cancel()
+                }
 
                 next.workingURL = denoisedURL
                 next.workingIsTemporary = true
             } catch is CancellationError {
+                return (nil, temps, errors, savedCount)
+            } catch DenoiseError.cancelled {
                 return (nil, temps, errors, savedCount)
             } catch {
                 errors.append("\(packet.sourceURL.lastPathComponent) denoise: \(error.localizedDescription)")
@@ -731,7 +775,9 @@ final class WorkflowEngine: ObservableObject {
                     size: 0,
                     modified: nil
                 )
-                if let saved = PhotoAnnotationStore.annotation(for: remoteItem, in: .local).adjustments {
+                let savedAnnotation = overlayAnnotations[packet.sourceURL.standardizedFileURL.path]
+                    ?? PhotoAnnotationStore.annotation(for: remoteItem, in: .local)
+                if let saved = savedAnnotation.adjustments {
                     merged = saved
                     if let explicitLut = cfg.lutID {
                         merged.lutID = explicitLut
@@ -768,11 +814,21 @@ final class WorkflowEngine: ObservableObject {
 
         case .export(let cfg):
             guard !isVideo else { return (next, [], [], 0) }
-            var generated: [WorkflowExportedArtifact] = []
             let lutCube = packet.adjustments.lutID.flatMap { CubeLUTRuntimeResolver.shared.preparedCube(for: $0) }
             let useCPU = AppRuntimeState.shared.isBackgrounded
+            var slots: [WorkflowExportedArtifact?] = Array(repeating: nil, count: cfg.variants.count)
 
-            for variant in cfg.variants {
+            struct NonDNGExportItem {
+                let variantIndex: Int
+                let variant: WorkflowExportVariant
+                let outName: String
+                let outURL: URL
+                let request: PhotoExportVariantRequest
+            }
+
+            var nonDNGItems: [NonDNGExportItem] = []
+
+            for (variantIndex, variant) in cfg.variants.enumerated() {
                 var tokens = packet.renameTokens
                 tokens.variantLabel = Self.sanitizedSlug(variant.label)
                 let baseStem = packet.renamedStem ?? tokens.originalStem
@@ -783,59 +839,142 @@ final class WorkflowEngine: ObservableObject {
                     .appendingPathExtension(variant.format.fileExtension)
                 temps.append(outURL)
 
-                do {
-                    try await jobContext?.waitIfPaused(false)
-                    if variant.format == .dng {
+                if variant.format == .dng {
+                    do {
+                        try await jobContext?.waitIfPaused(false)
                         if packet.workingURL.pathExtension.lowercased() == "dng" {
-                            let srcDigest = try FileDigest.sha256(packet.workingURL)
-                            try FileManager.default.copyItem(at: packet.workingURL, to: outURL)
-                            let copyDigest = try FileDigest.sha256(outURL)
-                            guard srcDigest == copyDigest else {
-                                throw RemoteError.protocolError("SHA-256 verification failed copying Linear DNG.")
-                            }
+                            let srcURL = packet.workingURL
+                            try await Task.detached(priority: .userInitiated) {
+                                try? FileManager.default.removeItem(at: outURL)
+                                let inHandle = try FileHandle(forReadingFrom: srcURL)
+                                defer { try? inHandle.close() }
+                                FileManager.default.createFile(atPath: outURL.path, contents: nil)
+                                let outHandle = try FileHandle(forWritingTo: outURL)
+                                defer { try? outHandle.close() }
+                                var srcHasher = SHA256()
+                                while let chunk = try inHandle.read(upToCount: 1_048_576), !chunk.isEmpty {
+                                    srcHasher.update(data: chunk)
+                                    try outHandle.write(contentsOf: chunk)
+                                }
+                                try outHandle.close()
+                                let srcDigest = srcHasher.finalize().map { String(format: "%02x", $0) }.joined()
+                                let copyDigest = try FileDigest.sha256(outURL)
+                                guard srcDigest == copyDigest else {
+                                    throw RemoteError.protocolError("SHA-256 verification failed copying Linear DNG.")
+                                }
+                            }.value
+                            slots[variantIndex] = WorkflowExportedArtifact(
+                                variantID: variant.id,
+                                variantLabel: variant.label,
+                                url: outURL,
+                                filename: outName,
+                                format: variant.format,
+                                isTemporary: true
+                            )
                         } else {
                             throw RemoteError.protocolError("DNG export variant requires a .dng file or a Denoise step before Export.")
                         }
-                    } else if let photoFormat = variant.format.photoExportFormat {
-                        let options = PhotoExportOptions(
-                            format: photoFormat,
-                            quality: variant.jpegQuality,
-                            resize: .original,
-                            preserveMetadata: variant.preserveMetadata
-                        )
-                        let activeWM = variant.watermarkOverride ?? packet.watermark
-                        let srcURL = packet.workingURL
-                        let adj = packet.adjustments
-                        try await Task.detached(priority: .userInitiated) {
-                            try PhotoAdjustmentRenderer.exportAdjustedImage(
-                                from: srcURL,
-                                adjustments: adj,
-                                options: options,
-                                lutCube: lutCube,
-                                overrideMaxLongEdge: variant.maxLongEdge,
-                                useCPU: useCPU,
-                                stripLocation: variant.stripLocation,
-                                imageTransform: activeWM.map { wm in { ci in WatermarkRenderer.apply(wm, to: ci) } },
-                                to: outURL
-                            )
-                        }.value
+                    } catch is CancellationError {
+                        break
+                    } catch {
+                        errors.append("\(packet.sourceURL.lastPathComponent) [\(variant.label)]: \(error.localizedDescription)")
                     }
-
-                    generated.append(WorkflowExportedArtifact(
-                        variantID: variant.id,
-                        variantLabel: variant.label,
-                        url: outURL,
-                        filename: outName,
-                        format: variant.format,
-                        isTemporary: true
+                } else if let photoFormat = variant.format.photoExportFormat {
+                    let options = PhotoExportOptions(
+                        format: photoFormat,
+                        quality: variant.jpegQuality,
+                        resize: .original,
+                        preserveMetadata: variant.preserveMetadata
+                    )
+                    let activeWM = variant.watermarkOverride ?? packet.watermark
+                    let req = PhotoExportVariantRequest(
+                        options: options,
+                        overrideMaxLongEdge: variant.maxLongEdge,
+                        stripLocation: variant.stripLocation,
+                        imageTransform: activeWM.map { wm in { ci in WatermarkRenderer.apply(wm, to: ci) } },
+                        destinationURL: outURL
+                    )
+                    nonDNGItems.append(NonDNGExportItem(
+                        variantIndex: variantIndex,
+                        variant: variant,
+                        outName: outName,
+                        outURL: outURL,
+                        request: req
                     ))
-                } catch is CancellationError {
-                    break
-                } catch {
-                    errors.append("\(packet.sourceURL.lastPathComponent) [\(variant.label)]: \(error.localizedDescription)")
                 }
             }
-            next.artifacts = generated
+
+            if nonDNGItems.count >= 2 {
+                do {
+                    try await jobContext?.waitIfPaused(false)
+                    let srcURL = packet.workingURL
+                    let adj = packet.adjustments
+                    let requests = nonDNGItems.map(\.request)
+                    let outcomes = try await Task.detached(priority: .userInitiated) {
+                        try PhotoAdjustmentRenderer.exportVariants(
+                            from: srcURL,
+                            adjustments: adj,
+                            lutCube: lutCube,
+                            useCPU: useCPU,
+                            variants: requests
+                        )
+                    }.value
+                    for (item, outcome) in zip(nonDNGItems, outcomes) {
+                        switch outcome {
+                        case .success:
+                            slots[item.variantIndex] = WorkflowExportedArtifact(
+                                variantID: item.variant.id,
+                                variantLabel: item.variant.label,
+                                url: item.outURL,
+                                filename: item.outName,
+                                format: item.variant.format,
+                                isTemporary: true
+                            )
+                        case .failure(let error):
+                            errors.append("\(packet.sourceURL.lastPathComponent) [\(item.variant.label)]: \(error.localizedDescription)")
+                        }
+                    }
+                } catch is CancellationError {
+                    // Preserve any prior artifacts
+                } catch {
+                    for item in nonDNGItems {
+                        errors.append("\(packet.sourceURL.lastPathComponent) [\(item.variant.label)]: \(error.localizedDescription)")
+                    }
+                }
+            } else if let item = nonDNGItems.first {
+                do {
+                    try await jobContext?.waitIfPaused(false)
+                    let srcURL = packet.workingURL
+                    let adj = packet.adjustments
+                    let req = item.request
+                    try await Task.detached(priority: .userInitiated) {
+                        try PhotoAdjustmentRenderer.exportAdjustedImage(
+                            from: srcURL,
+                            adjustments: adj,
+                            options: req.options,
+                            lutCube: lutCube,
+                            overrideMaxLongEdge: req.overrideMaxLongEdge,
+                            useCPU: useCPU,
+                            stripLocation: req.stripLocation,
+                            imageTransform: req.imageTransform,
+                            to: req.destinationURL
+                        )
+                    }.value
+                    slots[item.variantIndex] = WorkflowExportedArtifact(
+                        variantID: item.variant.id,
+                        variantLabel: item.variant.label,
+                        url: item.outURL,
+                        filename: item.outName,
+                        format: item.variant.format,
+                        isTemporary: true
+                    )
+                } catch is CancellationError {
+                    // Stopped by caller
+                } catch {
+                    errors.append("\(packet.sourceURL.lastPathComponent) [\(item.variant.label)]: \(error.localizedDescription)")
+                }
+            }
+            next.artifacts = slots.compactMap { $0 }
 
         case .save(let cfg):
             let candidates: [WorkflowExportedArtifact]
@@ -921,7 +1060,9 @@ final class WorkflowEngine: ObservableObject {
                     size: 0,
                     modified: nil
                 )
-                var annotation = PhotoAnnotationStore.annotation(for: item, in: .local)
+                let stdPath = packet.sourceURL.standardizedFileURL.path
+                var annotation = overlayAnnotations[stdPath]
+                    ?? PhotoAnnotationStore.annotation(for: item, in: .local)
                 if let rating = cfg.setRating {
                     annotation.rating = rating
                 }
@@ -931,7 +1072,8 @@ final class WorkflowEngine: ObservableObject {
                 if !cfg.carNumberOverride.isEmpty {
                     annotation.carNumber = cfg.carNumberOverride
                 }
-                try? PhotoAnnotationStore.save(annotation, for: item, in: .local)
+                overlayAnnotations[stdPath] = annotation
+                pendingAnnotationUpdates.append((item: item, annotation: annotation))
 
                 if cfg.writeXMPSidecar, FileManager.default.isWritableFile(atPath: packet.sourceURL.deletingLastPathComponent().path) {
                     let xmpURL = packet.sourceURL.deletingPathExtension().appendingPathExtension("xmp")
@@ -940,7 +1082,9 @@ final class WorkflowEngine: ObservableObject {
                         colorLabel: cfg.setColorLabel ?? packet.colorLabel,
                         keywords: cfg.appendKeywords + [packet.eventName, packet.sessionName, packet.renameTokens.driver, packet.renameTokens.carNumber].filter { !$0.isEmpty }
                     )
-                    try data.write(to: xmpURL, options: .atomic)
+                    try await Task.detached(priority: .utility) {
+                        try data.write(to: xmpURL, options: .atomic)
+                    }.value
                 }
             } catch {
                 errors.append("\(packet.sourceURL.lastPathComponent) XMP: \(error.localizedDescription)")
@@ -981,9 +1125,11 @@ final class WorkflowEngine: ObservableObject {
     private func makeInitialPacket(
         for url: URL,
         sequence: Int,
-        eventID: UUID?,
-        sessionID: UUID?
-    ) -> WorkflowBranchPacket {
+        photosByPath: [String: MotorsportPhoto],
+        resolvedEvent: MotorsportEvent?,
+        resolvedSession: MotorsportSession?,
+        overlayAnnotations: [String: PhotoAnnotation]
+    ) async -> WorkflowBranchPacket {
         let stem = url.deletingPathExtension().lastPathComponent
         let item = RemoteItem(
             name: url.lastPathComponent,
@@ -992,12 +1138,12 @@ final class WorkflowEngine: ObservableObject {
             size: 0,
             modified: nil
         )
-        let annotation = PhotoAnnotationStore.annotation(for: item, in: .local)
-        let exif = Self.readEXIFInfo(url: url)
-
-        let motorsportPhoto = MotorsportLibrary.shared.photos.first { $0.url.standardizedFileURL.path == url.standardizedFileURL.path }
-        let event = eventID.flatMap { id in MotorsportLibrary.shared.events.first(where: { $0.id == id }) } ?? MotorsportLibrary.shared.selectedEvent
-        let session = sessionID.flatMap { id in event?.sessions.first(where: { $0.id == id }) } ?? MotorsportLibrary.shared.selectedSession
+        let stdPath = url.standardizedFileURL.path
+        let annotation = overlayAnnotations[stdPath] ?? PhotoAnnotationStore.annotation(for: item, in: .local)
+        let motorsportPhoto = photosByPath[stdPath]
+        let exif = await Task.detached(priority: .utility) {
+            Self.readEXIFInfo(url: url)
+        }.value
 
         let rating = max(motorsportPhoto?.metadata.rating ?? 0, annotation.rating)
         let rejected = motorsportPhoto?.metadata.rejected ?? annotation.rejected
@@ -1006,8 +1152,8 @@ final class WorkflowEngine: ObservableObject {
         let carClass = motorsportPhoto?.metadata.carClass ?? ""
         let position = motorsportPhoto?.metadata.position ?? ""
         let colorLabel = motorsportPhoto?.metadata.colorLabel
-        let eventName = event?.name ?? annotation.event
-        let sessionName = session?.name ?? annotation.session
+        let eventName = resolvedEvent?.name ?? annotation.event
+        let sessionName = resolvedSession?.name ?? annotation.session
         let cameraName = exif.camera.isEmpty ? (motorsportPhoto?.camera.displayName ?? "") : exif.camera
         let iso = exif.iso > 0 ? exif.iso : Double(motorsportPhoto?.captureSettings.iso ?? 0)
 
@@ -1062,9 +1208,10 @@ final class WorkflowEngine: ObservableObject {
         return cleaned.isEmpty ? "export" : cleaned
     }
 
-    private static func readEXIFInfo(url: URL) -> (iso: Double, camera: String, date: Date?) {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+    nonisolated private static func readEXIFInfo(url: URL) -> (iso: Double, camera: String, date: Date?) {
+        let opts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, opts as CFDictionary),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, opts as CFDictionary) as? [CFString: Any] else {
             return (0, "", nil)
         }
         let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
@@ -1240,11 +1387,22 @@ final class WorkflowEngine: ObservableObject {
         }
         let rootNodeIDs = Set(orderedNodes.filter { (inDegree[$0.id] ?? 0) == 0 }.map(\.id))
 
-        let initialPacket = makeInitialPacket(
+        let library = MotorsportLibrary.shared
+        var photosByPath: [String: MotorsportPhoto] = [:]
+        photosByPath.reserveCapacity(library.photos.count)
+        for photo in library.photos {
+            photosByPath[photo.url.standardizedFileURL.path] = photo
+        }
+        let resolvedEvent = eventID.flatMap { id in library.events.first(where: { $0.id == id }) } ?? library.selectedEvent
+        let resolvedSession = sessionID.flatMap { id in resolvedEvent?.sessions.first(where: { $0.id == id }) } ?? library.selectedSession
+
+        let initialPacket = await makeInitialPacket(
             for: sampleURL,
             sequence: 1,
-            eventID: eventID,
-            sessionID: sessionID
+            photosByPath: photosByPath,
+            resolvedEvent: resolvedEvent,
+            resolvedSession: resolvedSession,
+            overlayAnnotations: [:]
         )
         var packetsByNode: [UUID: [WorkflowBranchPacket]] = [:]
         for rootID in rootNodeIDs {
@@ -1338,18 +1496,34 @@ final class WorkflowEngine: ObservableObject {
                             tempURLsToCleanup.append(denoisedURL)
                             let settings = DenoiseSettings(strength: cfg.strength, isoOverride: cfg.isoOverride)
                             let srcURL = packet.workingURL
-                            try await Task.detached(priority: .userInitiated) {
+                            let cancelFlag = CancelFlag()
+                            let task = Task.detached(priority: .userInitiated) {
                                 try DenoisePipeline.process(
                                     url: srcURL,
                                     model: cfg.model,
                                     destination: denoisedURL,
-                                    computeUnits: .cpuAndNeuralEngine,
+                                    computeUnits: AppRuntimeState.shared.isBackgrounded ? .cpuOnly : .cpuAndNeuralEngine,
                                     settings: settings,
                                     xmpData: nil,
                                     progress: { _ in },
-                                    isCancelled: { Task.isCancelled }
+                                    isCancelled: { cancelFlag.cancelled },
+                                    computeUnitsProvider: {
+                                        AppRuntimeState.shared.isBackgrounded ? .cpuOnly : .cpuAndNeuralEngine
+                                    },
+                                    softwareRendererProvider: {
+                                        AppRuntimeState.shared.isBackgrounded
+                                    },
+                                    pauseGate: {
+                                        AppRuntimeState.shared.shouldPauseCPUHeavyWork
+                                    }
                                 )
-                            }.value
+                            }
+                            try await withTaskCancellationHandler {
+                                _ = try await task.value
+                            } onCancel: {
+                                cancelFlag.cancelled = true
+                                task.cancel()
+                            }
                             next.workingURL = denoisedURL
                             next.workingIsTemporary = true
                             traces.append(WorkflowDryRunStepTrace(
@@ -1480,13 +1654,17 @@ final class WorkflowEngine: ObservableObject {
                         let suffix = cfg.variants.count > 1 ? "_\(Self.sanitizedSlug(variant.label))" : ""
                         let outName = "\(baseStem)\(suffix).\(variant.format.fileExtension)"
                         let activeWM = variant.watermarkOverride ?? packet.watermark
-                        let rendered = Self.renderDryRunPreviewImage(
-                            baseImage: workingPreview,
-                            adjustments: packet.adjustments,
-                            lutCube: lutCube,
-                            watermark: activeWM,
-                            maxLongEdge: variant.maxLongEdge
-                        )
+                        let adjustmentsCopy = packet.adjustments
+                        let maxEdgeCopy = variant.maxLongEdge
+                        let rendered = await Task.detached(priority: .userInitiated) {
+                            Self.renderDryRunPreviewImage(
+                                baseImage: workingPreview,
+                                adjustments: adjustmentsCopy,
+                                lutCube: lutCube,
+                                watermark: activeWM,
+                                maxLongEdge: maxEdgeCopy
+                            )
+                        }.value
                         generated.append(WorkflowExportedArtifact(
                             variantID: variant.id,
                             variantLabel: variant.label,
@@ -1520,13 +1698,17 @@ final class WorkflowEngine: ObservableObject {
                     if packet.artifacts.isEmpty {
                         let fallbackName = Self.resolvedSaveFilename(for: packet)
                         let lutCube = packet.adjustments.lutID.flatMap { CubeLUTRuntimeResolver.shared.preparedCube(for: $0) }
-                        let rendered = Self.renderDryRunPreviewImage(
-                            baseImage: basePreview,
-                            adjustments: packet.adjustments,
-                            lutCube: lutCube,
-                            watermark: packet.watermark,
-                            maxLongEdge: nil
-                        )
+                        let adjustmentsCopy = packet.adjustments
+                        let watermarkCopy = packet.watermark
+                        let rendered = await Task.detached(priority: .userInitiated) {
+                            Self.renderDryRunPreviewImage(
+                                baseImage: basePreview,
+                                adjustments: adjustmentsCopy,
+                                lutCube: lutCube,
+                                watermark: watermarkCopy,
+                                maxLongEdge: nil
+                            )
+                        }.value
                         variantPreviews.append(WorkflowDryRunVariantPreview(
                             variantLabel: "Original",
                             format: .dng,
@@ -1622,13 +1804,17 @@ final class WorkflowEngine: ObservableObject {
         if variantPreviews.isEmpty, let basePreview {
             let finalPacket = orderedNodes.reversed().compactMap { packetsByNode[$0.id]?.first }.first ?? initialPacket
             let lutCube = finalPacket.adjustments.lutID.flatMap { CubeLUTRuntimeResolver.shared.preparedCube(for: $0) }
-            let rendered = Self.renderDryRunPreviewImage(
-                baseImage: basePreview,
-                adjustments: finalPacket.adjustments,
-                lutCube: lutCube,
-                watermark: finalPacket.watermark,
-                maxLongEdge: nil
-            )
+            let adjustmentsCopy = finalPacket.adjustments
+            let watermarkCopy = finalPacket.watermark
+            let rendered = await Task.detached(priority: .userInitiated) {
+                Self.renderDryRunPreviewImage(
+                    baseImage: basePreview,
+                    adjustments: adjustmentsCopy,
+                    lutCube: lutCube,
+                    watermark: watermarkCopy,
+                    maxLongEdge: nil
+                )
+            }.value
             variantPreviews.append(WorkflowDryRunVariantPreview(
                 variantLabel: "Preview",
                 format: .jpeg,
@@ -1649,7 +1835,7 @@ final class WorkflowEngine: ObservableObject {
         )
     }
 
-    private static func renderDryRunPreviewImage(
+    nonisolated private static func renderDryRunPreviewImage(
         baseImage: UIImage?,
         adjustments: PhotoAdjustments,
         lutCube: PreparedColorCube?,

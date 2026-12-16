@@ -2225,6 +2225,24 @@ final class MotorsportLibrary: ObservableObject {
         try? persist()
     }
 
+    func applySyncedSessionMetadataBatch(
+        _ updates: [(eventID: UUID, sessionID: UUID, filename: String, metadata: MotorsportPhotoMetadata)]
+    ) {
+        guard !updates.isEmpty else { return }
+        var changed = false
+        for update in updates {
+            guard let eventIndex = events.firstIndex(where: { $0.id == update.eventID }),
+                  let sessionIndex = events[eventIndex].sessions.firstIndex(where: { $0.id == update.sessionID }) else {
+                continue
+            }
+            events[eventIndex].sessions[sessionIndex].annotations[update.filename] = update.metadata
+            changed = true
+        }
+        if changed {
+            try? persist()
+        }
+    }
+
     func renamePreview(template: String, photoIDs: Set<String>) throws -> [MotorsportRenamePreview] {
         guard let event = selectedEvent, let session = selectedSession else {
             throw MotorsportFileError.noEventOrSession

@@ -286,14 +286,15 @@ final class RecentlyDeletedStore: ObservableObject {
         originalRelativePath: String,
         eventID: UUID? = nil,
         sessionID: UUID? = nil,
-        sourceDeviceID: String = DeviceIdentityStore.currentDeviceID
+        sourceDeviceID: String = DeviceIdentityStore.currentDeviceID,
+        precomputedSHA256: String? = nil
     ) throws -> RecentlyDeletedEntry {
         try FileManager.default.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
         let entryID = UUID()
         let trashedName = "\(entryID.uuidString)-\(fileURL.lastPathComponent)"
         let trashURL = rootDirectory.appendingPathComponent(trashedName)
         let size = (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?.int64Value ?? 0
-        let digest = try? FileDigest.sha256(fileURL)
+        let digest = precomputedSHA256 ?? (try? FileDigest.sha256(fileURL))
 
         if FileManager.default.fileExists(atPath: fileURL.path) {
             try FileManager.default.moveItem(at: fileURL, to: trashURL)

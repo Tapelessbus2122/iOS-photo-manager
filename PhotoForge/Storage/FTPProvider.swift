@@ -69,6 +69,10 @@ final class FTPProvider: RemoteProvider, @unchecked Sendable {
         try await ready().list(path: path)
     }
 
+    func fileSize(at path: String) async throws -> Int64? {
+        try await ready().size(path: path)
+    }
+
     func download(path: String, to localURL: URL, progress: @escaping @Sendable (Double) -> Void) async throws {
         try await ready().download(path: path, to: localURL, progress: progress)
     }

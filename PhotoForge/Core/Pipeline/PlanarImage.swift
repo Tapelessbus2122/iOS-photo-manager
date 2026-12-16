@@ -32,7 +32,10 @@ final class MappedFloatBuffer {
         }
         close(fd)
         pointer = raw.bindMemory(to: Float.self, capacity: count)
-        memset(pointer, 0, byteCount)
+    }
+
+    func adviseSequentialRead() {
+        _ = Darwin.madvise(UnsafeMutableRawPointer(pointer), byteCount, MADV_SEQUENTIAL)
     }
 
     deinit {
@@ -58,48 +61,103 @@ final class PlanarImage {
         self.weights = try MappedFloatBuffer(count: width * height)
     }
 
+    func adviseSequentialRead() {
+        values.adviseSequentialRead()
+        weights.adviseSequentialRead()
+    }
+
     func add(tile: UnsafePointer<Float>, weights tileWeights: UnsafePointer<Float>,
              originX: Int, originY: Int, validWidth: Int, validHeight: Int, tileSize: Int) {
+        guard validWidth > 0, validHeight > 0 else { return }
         let plane = planeSize
         let valuesPointer = values.pointer
         let weightsPointer = weights.pointer
+        let length = vDSP_Length(validWidth)
+        let tilePlane = tileSize * tileSize
+
         for channel in 0..<3 {
+            let channelDestBase = channel * plane
+            let channelSrcBase = channel * tilePlane
             for row in 0..<validHeight {
-                let destination = channel * plane + (originY + row) * width + originX
-                let source = channel * tileSize * tileSize + row * tileSize
-                for column in 0..<validWidth {
-                    valuesPointer[destination + column] += tile[source + column] * tileWeights[row * tileSize + column]
-                }
+                let destination = channelDestBase + (originY + row) * width + originX
+                let source = channelSrcBase + row * tileSize
+                let weightOffset = row * tileSize
+                vDSP_vma(
+                    tile + source, 1,
+                    tileWeights + weightOffset, 1,
+                    valuesPointer + destination, 1,
+                    valuesPointer + destination, 1,
+                    length
+                )
             }
         }
         for row in 0..<validHeight {
             let destination = (originY + row) * width + originX
-            for column in 0..<validWidth {
-                weightsPointer[destination + column] += tileWeights[row * tileSize + column]
-            }
+            let weightOffset = row * tileSize
+            vDSP_vadd(
+                weightsPointer + destination, 1,
+                tileWeights + weightOffset, 1,
+                weightsPointer + destination, 1,
+                length
+            )
         }
     }
 
     /// Normalised, clipped 16-bit row in interleaved RGB.
     func readRow(_ y: Int, into buffer: UnsafeMutablePointer<UInt16>) {
+        var invWeights = [Float](repeating: 0, count: width)
+        var channelScratch = [Float](repeating: 0, count: width)
+        readRow(y, into: buffer, invWeights: &invWeights, channelScratch: &channelScratch)
+    }
+
+    func readRow(_ y: Int,
+                 into buffer: UnsafeMutablePointer<UInt16>,
+                 invWeights: inout [Float],
+                 channelScratch: inout [Float]) {
+        guard width > 0 else { return }
+        if invWeights.count < width {
+            invWeights = [Float](repeating: 0, count: width)
+        }
+        if channelScratch.count < width {
+            channelScratch = [Float](repeating: 0, count: width)
+        }
+
         let plane = planeSize
-        let weightRow = weights.pointer + y * width
-        let red = values.pointer + y * width
-        let green = values.pointer + plane + y * width
-        let blue = values.pointer + 2 * plane + y * width
+        let rowOffset = y * width
+        let weightRow = weights.pointer + rowOffset
+        let valuesPointer = values.pointer
+        let count = vDSP_Length(width)
 
         for x in 0..<width {
             let weight = weightRow[x]
-            let scale: Float = weight > 1e-6 ? 1 / weight : 0
-            buffer[x * 3 + 0] = quantise(red[x] * scale)
-            buffer[x * 3 + 1] = quantise(green[x] * scale)
-            buffer[x * 3 + 2] = quantise(blue[x] * scale)
+            invWeights[x] = weight > 1e-6 ? 1.0 / weight : 0.0
         }
-    }
 
-    private func quantise(_ value: Float) -> UInt16 {
-        let clipped = min(max(value, 0), 1)
-        return UInt16((clipped * 65_535).rounded())
+        var zero: Float = 0
+        var one: Float = 1
+        var scale: Float = 65_535.0
+        var half: Float = 0.5
+
+        invWeights.withUnsafeBufferPointer { invPtr in
+            channelScratch.withUnsafeMutableBufferPointer { scratchBuf in
+                let invBase = invPtr.baseAddress!
+                let scratchPtr = scratchBuf.baseAddress!
+                for channel in 0..<3 {
+                    let channelRow = valuesPointer + channel * plane + rowOffset
+                    vDSP_vmul(channelRow, 1, invBase, 1, scratchPtr, 1, count)
+                    var sum: Float = 0
+                    vDSP_sve(scratchPtr, 1, &sum, count)
+                    if !sum.isFinite {
+                        for x in 0..<width where !scratchPtr[x].isFinite {
+                            scratchPtr[x] = 0
+                        }
+                    }
+                    vDSP_vclip(scratchPtr, 1, &zero, &one, scratchPtr, 1, count)
+                    vDSP_vsmsa(scratchPtr, 1, &scale, &half, scratchPtr, 1, count)
+                    vDSP_vfixu16(scratchPtr, 1, buffer + channel, 3, count)
+                }
+            }
+        }
     }
 
     /// Average luminance, used to keep the preview honest.
