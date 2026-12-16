@@ -171,16 +171,12 @@ final class ShootHealthMonitor: ObservableObject {
             snapshot.lastSuccessfulCheck = now()
             snapshot.lastCatalogRevision = catalog.revision
             let newIDs = Set(catalog.entries.map(\.photoID))
-            if snapshot.knownOriginalIDs.isEmpty {
-                snapshot.knownOriginalIDs = newIDs
+            let hadSuccessfulBaseline = snapshot.lastSuccessfulCheck != nil
+            if !hadSuccessfulBaseline || !newIDs.isSubset(of: snapshot.knownOriginalIDs) {
                 snapshot.quietSince = now()
-            } else if !newIDs.isSubset(of: snapshot.knownOriginalIDs) {
-                snapshot.knownOriginalIDs = newIDs
-                snapshot.quietSince = now()
-            } else {
-                snapshot.knownOriginalIDs = newIDs
-                evaluateInactivity(snapshot: &snapshot, profile: profile)
             }
+            snapshot.knownOriginalIDs = newIDs
+            evaluateInactivity(snapshot: &snapshot, profile: profile)
             snapshots[profile.id] = snapshot
             coordinator.resumeInterrupted(serverID: profile.id)
             notifier.notify(ShootHealthAlertIssue(

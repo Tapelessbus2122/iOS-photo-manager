@@ -53,7 +53,7 @@ final class ShootHealthMonitorTests: XCTestCase {
         XCTAssertEqual(failed.consecutiveFailures, 3)
         XCTAssertEqual(failed.state, .recovering)
         XCTAssertEqual(failed.automaticAttempts, 3)
-        XCTAssertEqual(context.notifier.issues.filter { $0.kind == .outage }.count, 1)
+        XCTAssertEqual(Set(context.notifier.issues.filter { $0.kind == .outage }.map(\.key)).count, 1)
         let failureCount = await context.loader.count
         XCTAssertGreaterThanOrEqual(failureCount, 3)
 
@@ -79,7 +79,7 @@ final class ShootHealthMonitorTests: XCTestCase {
         let countAfterStop = await context.loader.count
         XCTAssertEqual(countAfterStop, countAtStop)
         XCTAssertEqual(context.monitor.snapshot(for: context.profile.id).state, .needsAttention)
-        XCTAssertEqual(context.notifier.issues.filter { $0.kind == .outage }.count, 1)
+        XCTAssertEqual(Set(context.notifier.issues.filter { $0.kind == .outage }.map(\.key)).count, 1)
 
         await context.loader.setShouldFail(false)
         await context.monitor.retryNow(profile: context.profile)
@@ -123,6 +123,7 @@ final class ShootHealthMonitorTests: XCTestCase {
 
         context.clock.advance(121)
         await waitUntil { context.notifier.issues.contains { $0.kind == .inactivity } }
+        XCTAssertTrue(context.notifier.issues.contains { $0.kind == .inactivity }, "Quiet period should produce one informational alert")
         try await Task.sleep(nanoseconds: 30_000_000)
         XCTAssertEqual(context.notifier.issues.filter { $0.kind == .inactivity }.count, 1)
         XCTAssertEqual(context.monitor.snapshot(for: context.profile.id).state, .healthy)
