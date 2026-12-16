@@ -58,11 +58,11 @@ final class ShootHealthNotificationManager: ShootHealthNotifying {
 
     init(
         preferences: ShootHealthPreferenceStore = .shared,
-        journal: ShootHealthAlertJournal = ShootHealthAlertJournal(),
+        journal: ShootHealthAlertJournal? = nil,
         center: UNUserNotificationCenter = .current()
     ) {
         self.preferences = preferences
-        self.journal = journal
+        self.journal = journal ?? ShootHealthAlertJournal()
         self.center = center
     }
 

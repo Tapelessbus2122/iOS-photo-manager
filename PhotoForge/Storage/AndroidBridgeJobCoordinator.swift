@@ -219,13 +219,10 @@ final class AndroidBridgeJobCoordinator: ObservableObject {
         }
         if let firstFailure = result.failures.first {
             let message = result.importedCount == 0 ? firstFailure : "Some originals could not be downloaded: \(firstFailure)"
-            let lower = message.lowercased()
-            if lower.contains("size verification")
-                || lower.contains("not found")
-                || lower.contains("permission")
-                || lower.contains("authentication")
-                || lower.contains("unsupported") {
-                return .needsAttention(message)
+            if case .attention(let attention) = ShootHealthErrorClassifier.classify(
+                RemoteError.protocolError(message)
+            ) {
+                return .needsAttention(attention)
             }
             return .interrupted
         }

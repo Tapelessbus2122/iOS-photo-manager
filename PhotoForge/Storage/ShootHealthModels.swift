@@ -114,6 +114,14 @@ enum ShootHealthErrorClassifier {
                 if transientCodes.contains(where: { upper.contains("(\($0))") || upper.contains(" \($0) ") }) {
                     return .transient(message)
                 }
+                let lower = message.lowercased()
+                let transientMarkers = [
+                    "connection", "network", "timed out", "timeout", "offline",
+                    "unreachable", "reset", "socket", "eof", "closed"
+                ]
+                if transientMarkers.contains(where: { lower.contains($0) }) {
+                    return .transient(message)
+                }
                 if upper.contains("530") || upper.contains("AUTH") || upper.contains("TLS") || upper.contains("PERMISSION") {
                     return .attention(message)
                 }
