@@ -536,7 +536,7 @@ final class JobManager: ObservableObject {
                     }
                 }
                 let captured = await outcomeBox.get()
-                await self.completeJob(
+                self.completeJob(
                     jobID: jobID,
                     outcome: result.expired ? .interrupted : (captured ?? (result.succeeded ? .finished() : .failed("Background task did not complete.")))
                 )
@@ -545,7 +545,7 @@ final class JobManager: ObservableObject {
                 self.handles[jobID] = handle
                 let ctx = self.makeExecutionContext(jobID: jobID, handle: handle)
                 let outcome = await executor(ctx)
-                await self.completeJob(jobID: jobID, outcome: outcome)
+                self.completeJob(jobID: jobID, outcome: outcome)
             }
         }
 

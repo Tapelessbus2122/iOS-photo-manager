@@ -123,30 +123,40 @@ final class SystemBackgroundTaskBridge: BackgroundTaskRunning, @unchecked Sendab
             continuedTask.progress.totalUnitCount = 1000
             continuedTask.progress.completedUnitCount = 0
 
-            let throttleLock = NSLock()
-            var lastReportTime: CFAbsoluteTime = 0
-            var lastUnits: Int64 = -1
-            var lastSubtitle = subtitle
+            final class BGReportThrottle: @unchecked Sendable {
+                private let lock = NSLock()
+                private var lastReportTime: CFAbsoluteTime = 0
+                private var lastUnits: Int64 = -1
+                private var lastSubtitle: String
+
+                init(subtitle: String) {
+                    self.lastSubtitle = subtitle
+                }
+
+                func shouldEmit(units: Int64, subtitle: String, now: CFAbsoluteTime) -> Bool {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    let subtitleChanged = (subtitle != lastSubtitle)
+                    let emit = (units >= 1000 && lastUnits < 1000)
+                        || subtitleChanged
+                        || lastReportTime == 0
+                        || ((now - lastReportTime) >= 0.5 && units != lastUnits)
+                    if emit {
+                        lastReportTime = now
+                        lastUnits = units
+                        lastSubtitle = subtitle
+                    }
+                    return emit
+                }
+            }
+            let reportThrottle = BGReportThrottle(subtitle: subtitle)
 
             let handle = BackgroundTaskHandle { fraction, newSubtitle in
                 let units = max(1, Int64((min(max(fraction, 0), 1) * 1000).rounded()))
                 let resolvedSubtitle = newSubtitle.isEmpty ? "Running…" : newSubtitle
                 let now = CFAbsoluteTimeGetCurrent()
 
-                throttleLock.lock()
-                let subtitleChanged = (resolvedSubtitle != lastSubtitle)
-                let shouldSend = (units >= 1000 && lastUnits < 1000)
-                    || subtitleChanged
-                    || lastReportTime == 0
-                    || ((now - lastReportTime) >= 0.5 && units != lastUnits)
-                if shouldSend {
-                    lastReportTime = now
-                    lastUnits = units
-                    lastSubtitle = resolvedSubtitle
-                }
-                throttleLock.unlock()
-
-                guard shouldSend else { return }
+                guard reportThrottle.shouldEmit(units: units, subtitle: resolvedSubtitle, now: now) else { return }
                 continuedTask.progress.completedUnitCount = units
                 continuedTask.updateTitle(title, subtitle: resolvedSubtitle)
             }

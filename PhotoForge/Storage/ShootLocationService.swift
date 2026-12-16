@@ -106,18 +106,33 @@ final class ShootLocationHelper: NSObject, ObservableObject, CLLocationManagerDe
         }
     }
 
+    private func requestAuthorizationStatus() async throws -> CLAuthorizationStatus {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<CLAuthorizationStatus, Error>) in
+            if Task.isCancelled {
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            authorizationContinuation = continuation
+            locationManager.requestWhenInUseAuthorization()
+        }
+    }
+
+    private func requestSingleLocation() async throws -> CLLocation {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<CLLocation, Error>) in
+            if Task.isCancelled {
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            locationContinuation = continuation
+            locationManager.requestLocation()
+        }
+    }
+
     private func performCurrentLocationRequest() async throws -> ShootLocationSelection {
         var status = locationManager.authorizationStatus
         if status == .notDetermined {
             status = try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { continuation in
-                    if Task.isCancelled {
-                        continuation.resume(throwing: CancellationError())
-                        return
-                    }
-                    authorizationContinuation = continuation
-                    locationManager.requestWhenInUseAuthorization()
-                }
+                try await self.requestAuthorizationStatus()
             } onCancel: {
                 Task { @MainActor [weak self] in
                     if let cont = self?.authorizationContinuation {
@@ -131,15 +146,8 @@ final class ShootLocationHelper: NSObject, ObservableObject, CLLocationManagerDe
             throw ShootLocationError.locationPermissionDenied
         }
 
-        let location = try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                if Task.isCancelled {
-                    continuation.resume(throwing: CancellationError())
-                    return
-                }
-                locationContinuation = continuation
-                locationManager.requestLocation()
-            }
+        let location: CLLocation = try await withTaskCancellationHandler {
+            try await self.requestSingleLocation()
         } onCancel: {
             Task { @MainActor [weak self] in
                 self?.locationManager.stopUpdatingLocation()
@@ -155,7 +163,7 @@ final class ShootLocationHelper: NSObject, ObservableObject, CLLocationManagerDe
         var tzID: String?
 
         let geocoder = CLGeocoder()
-        let placemark = try? await withTaskCancellationHandler {
+        let placemark: CLPlacemark? = try? await withTaskCancellationHandler {
             try await geocoder.reverseGeocodeLocation(location).first
         } onCancel: {
             geocoder.cancelGeocode()
