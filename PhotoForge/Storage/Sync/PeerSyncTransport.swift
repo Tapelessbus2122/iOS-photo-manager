@@ -71,11 +71,11 @@ final class PeerSyncTransport: ObservableObject {
 
     private var listener: NWListener?
     private var browser: NWBrowser?
-    private static let networkQueue = DispatchQueue(label: "com.tapelessbus.photoforge.p2p-sync")
+    nonisolated private static let networkQueue = DispatchQueue(label: "com.tapelessbus.photoforge.p2p-sync")
 
     private init() {}
 
-    static func makePeerToPeerTCPParameters() -> NWParameters {
+    nonisolated static func makePeerToPeerTCPParameters() -> NWParameters {
         let params = NWParameters.tcp
         params.includePeerToPeer = true
         return params
@@ -477,7 +477,7 @@ final class PeerSyncTransport: ObservableObject {
 
     // MARK: - Binary Chunked Photo Streaming
 
-    static let streamChunkSize = 512 * 1024
+    nonisolated static let streamChunkSize = 512 * 1024
 
     nonisolated private func sendPhotoObjectStreamed(
         relativePath: String,
