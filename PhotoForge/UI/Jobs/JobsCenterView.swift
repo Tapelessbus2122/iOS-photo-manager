@@ -118,7 +118,7 @@ struct JobsCenterView: View {
                         .font(.system(size: 12, design: .rounded))
                         .foregroundStyle(Theme.textSecondary)
                 } else {
-                    ForEach(profiles) { profile in
+                    ForEach(profiles, id: \.id) { profile in
                         let snapshot = shootHealth.snapshot(for: profile.id)
                         VStack(alignment: .leading, spacing: 7) {
                             HStack {
