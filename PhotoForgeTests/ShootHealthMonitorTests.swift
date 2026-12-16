@@ -179,7 +179,7 @@ final class ShootHealthMonitorTests: XCTestCase {
         let manager = JobManager(
             store: BackgroundJobStore(storageURL: FileManager.default.temporaryDirectory.appendingPathComponent("shoot-health-jobs-\(UUID().uuidString).json")),
             defaults: monitorDefaults,
-            taskRunner: AndroidBridgeMockBackgroundTaskRunner(),
+            taskRunner: SystemBackgroundTaskBridge.shared,
             conditionMonitor: ConditionMonitor(startMonitoring: false),
             notifyOnCompletion: false
         )
