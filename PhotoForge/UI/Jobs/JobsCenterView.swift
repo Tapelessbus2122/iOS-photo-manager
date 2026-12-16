@@ -157,8 +157,8 @@ struct JobsCenterView: View {
                 .font(.system(size: 10, design: .rounded))
                 .foregroundStyle(Theme.textSecondary)
                 HStack {
-                    if let next = snapshot.nextAttemptAt {
-                        Text("Retry \(next.formatted(date: .omitted, time: .standard))")
+                    if let retryDate = snapshot.nextAttemptAt {
+                        (Text("Retry ") + Text(retryDate, style: .time))
                             .font(.system(size: 10, design: .rounded))
                             .foregroundStyle(Theme.textSecondary)
                     }
