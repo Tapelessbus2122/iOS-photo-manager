@@ -154,6 +154,13 @@ final class TransferHistoryStore: ObservableObject {
         return addedOrUpdated
     }
 
+    var lastVerifiedBackupDate: Date? {
+        entries
+            .filter { $0.sha256Verified && !$0.cancelled && $0.filesFailed == 0 }
+            .map(\.finishedAt)
+            .max()
+    }
+
     func lastVerifiedBackupDate(matchingSourceContains query: String) -> Date? {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
