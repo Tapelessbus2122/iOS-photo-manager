@@ -381,7 +381,7 @@ final class AndroidBridgeJobCoordinatorTests: XCTestCase {
                 kind: .androidBridge,
                 title: "Test scheduler blocker",
                 payload: blockerPayload
-            ) {
+            ) { _ in
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 10_000_000)
                 }
