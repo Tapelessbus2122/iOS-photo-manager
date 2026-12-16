@@ -144,8 +144,8 @@ final class AndroidBridgeJobCoordinator: ObservableObject {
             let store = try PhotoBridgeReceiptStore()
             switch payload.operation {
             case .downloadOriginals(let references):
-                return await download(
-                    references,
+                return try await download(
+                    references: references,
                     profile: profile,
                     provider: provider,
                     store: store,
