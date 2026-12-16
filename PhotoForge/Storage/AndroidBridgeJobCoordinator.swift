@@ -7,8 +7,8 @@ final class AndroidBridgeJobCoordinator: ObservableObject {
     private let jobManager: JobManager
     private var registered = false
 
-    init(jobManager: JobManager = .shared) {
-        self.jobManager = jobManager
+    init(jobManager: JobManager? = nil) {
+        self.jobManager = jobManager ?? .shared
         registerIfNeeded()
     }
 
@@ -214,7 +214,7 @@ final class AndroidBridgeJobCoordinator: ObservableObject {
         if result.cancelled {
             return context.taskHandle.isExpired ? .interrupted : .cancelled
         }
-        if let receiptError = result.receiptError {
+        if result.receiptError != nil {
             _ = enqueueReceiptSync(profile: profile)
         }
         if let firstFailure = result.failures.first {

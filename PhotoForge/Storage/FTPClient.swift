@@ -97,7 +97,6 @@ final class FTPClient {
             socket.close()
         }
         control = nil
-        control = nil
         session?.invalidateAndCancel()
         session = nil
     }

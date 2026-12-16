@@ -150,6 +150,30 @@ final class ShootHealthMonitorTests: XCTestCase {
     }
 
     @MainActor
+    func testHealthyServerStaysHealthyDuringPollAndSuppressedRefresh() async throws {
+        let context = try makeContext()
+        await context.loader.setShouldFail(false)
+        context.monitor.setApplicationActive(true)
+        await waitUntil {
+            context.monitor.snapshot(for: context.profile.id).lastSuccessfulCheck != nil
+                && context.monitor.snapshot(for: context.profile.id).state == .healthy
+        }
+
+        // Routine polls while healthy and suppressed refreshes (e.g. during an active import)
+        // must keep the server healthy rather than flickering or sticking on .checking.
+        context.refresher.setImporting(true, for: context.profile.id)
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(context.monitor.snapshot(for: context.profile.id).state, .healthy)
+
+        // Manual retry while suppressed must also restore .healthy instead of getting stuck in .checking.
+        await context.monitor.retryNow(profile: context.profile)
+        XCTAssertEqual(context.monitor.snapshot(for: context.profile.id).state, .healthy)
+
+        context.refresher.setImporting(false, for: context.profile.id)
+        context.monitor.setApplicationActive(false)
+    }
+
+    @MainActor
     private func makeContext() throws -> (
         monitor: ShootHealthMonitor,
         profile: ServerProfile,
@@ -157,7 +181,8 @@ final class ShootHealthMonitorTests: XCTestCase {
         notifier: ShootHealthNotifierSpy,
         clock: ShootHealthClock,
         preferences: ShootHealthPreferenceStore,
-        previewPreferences: AndroidPreviewPreferences
+        previewPreferences: AndroidPreviewPreferences,
+        refresher: AndroidPreviewAutoRefreshController
     ) {
         let suite = "shoot-health-tests-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -197,20 +222,20 @@ final class ShootHealthMonitorTests: XCTestCase {
             profilesProvider: { [profile] },
             sleep: { interval in
                 clock.advance(interval)
-                try await Task.sleep(nanoseconds: 1_000_000)
+                try await Task.sleep(nanoseconds: 5_000_000)
             }
         )
-        return (monitor, profile, loader, notifier, clock, preferences, previewPreferences)
+        return (monitor, profile, loader, notifier, clock, preferences, previewPreferences, refresher)
     }
 
     @MainActor
     private func waitUntil(
         _ predicate: @escaping @MainActor () -> Bool,
-        attempts: Int = 200
+        attempts: Int = 500
     ) async {
         for _ in 0..<attempts {
             if predicate() { return }
-            try? await Task.sleep(nanoseconds: 5_000_000)
+            try? await Task.sleep(nanoseconds: 1_000_000)
         }
     }
 }
