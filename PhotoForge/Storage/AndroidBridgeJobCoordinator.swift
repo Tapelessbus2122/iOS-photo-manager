@@ -173,7 +173,7 @@ final class AndroidBridgeJobCoordinator: ObservableObject {
         provider: RemoteProvider,
         store: PhotoBridgeReceiptStore,
         context: JobExecutionContext
-    ) async -> BackgroundJobOutcome {
+    ) async throws -> BackgroundJobOutcome {
         // Filter again on every execution/resume. importPhotos deliberately does not
         // skip receipted inputs, so replaying the original selection would duplicate.
         let catalog = try await AndroidPreviewHub.loadCatalog(provider: provider)
