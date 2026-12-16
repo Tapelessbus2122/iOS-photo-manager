@@ -363,7 +363,7 @@ final class FTPClient {
 
 private actor FTPAsyncLock {
     private var isLocked = false
-    private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
 
     func acquire() async throws {
         try Task.checkCancellation()
@@ -379,7 +379,6 @@ private actor FTPAsyncLock {
         } onCancel: {
             Task { await self.cancelWaiter(id: id) }
         }
-        try Task.checkCancellation()
     }
 
     private func cancelWaiter(id: UUID) {

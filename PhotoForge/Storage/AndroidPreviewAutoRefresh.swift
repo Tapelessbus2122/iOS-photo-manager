@@ -29,6 +29,7 @@ final class AndroidPreviewAutoRefreshController: ObservableObject {
     private let now: () -> Date
 
     private var isApplicationActive = false
+    private var isHealthRecoveryManaged = false
     private var automaticTask: Task<Void, Never>?
     private var preferenceObserver: AnyCancellable?
     private var inFlight: Set<UUID> = []
@@ -68,6 +69,14 @@ final class AndroidPreviewAutoRefreshController: ObservableObject {
         reconcileAutomaticLoop()
     }
 
+    /// Shoot Health owns scheduled checks when recovery is enabled, preventing
+    /// the legacy preview loop from consuming the same recovery attempt.
+    func setHealthRecoveryManaged(_ managed: Bool) {
+        guard isHealthRecoveryManaged != managed else { return }
+        isHealthRecoveryManaged = managed
+        reconcileAutomaticLoop()
+    }
+
     func setImporting(_ importing: Bool, for profileID: UUID) {
         if importing {
             importingServers.insert(profileID)
@@ -79,10 +88,14 @@ final class AndroidPreviewAutoRefreshController: ObservableObject {
     /// Refreshes one companion. Manual calls bypass retry backoff but never
     /// overlap another catalog read or an active original import.
     @discardableResult
-    func refresh(profile: ServerProfile, manual: Bool = true) async -> AndroidPreviewRefreshOutcome {
+    func refresh(
+        profile: ServerProfile,
+        manual: Bool = true,
+        respectRetryBackoff: Bool = true
+    ) async -> AndroidPreviewRefreshOutcome {
         let id = profile.id
         guard !inFlight.contains(id), !importingServers.contains(id) else { return .suppressed }
-        if !manual, let retryDate = retryAfter[id], retryDate > now() { return .suppressed }
+        if !manual, respectRetryBackoff, let retryDate = retryAfter[id], retryDate > now() { return .suppressed }
 
         inFlight.insert(id)
         refreshingServers.insert(id)
@@ -123,7 +136,8 @@ final class AndroidPreviewAutoRefreshController: ObservableObject {
     private func reconcileAutomaticLoop() {
         automaticTask?.cancel()
         automaticTask = nil
-        guard isApplicationActive, preferences.isEnabled, !preferences.manualRefreshOnly else { return }
+        guard isApplicationActive, preferences.isEnabled, !preferences.manualRefreshOnly,
+              !isHealthRecoveryManaged else { return }
 
         automaticTask = Task { @MainActor [weak self] in
             guard let self else { return }

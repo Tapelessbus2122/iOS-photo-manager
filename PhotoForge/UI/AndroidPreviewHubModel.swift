@@ -112,6 +112,16 @@ final class AndroidPreviewHubModel: ObservableObject {
         return result
     }
 
+    var receiptNeedsRetry: Bool {
+        relevantJobs.contains { record in
+            guard case .androidBridge(let payload) = record.payload,
+                  payload.operation == .publishReceipt else { return false }
+            return record.state == .interrupted
+                || record.state == .needsAttention
+                || record.state == .failed
+        }
+    }
+
     var lastUpdated: Date? {
         refresher.catalog(for: profile)?.updatedAt
     }
@@ -216,8 +226,8 @@ final class AndroidPreviewHubModel: ObservableObject {
     }
 
     func retryReceiptSync() async {
-        guard !isImporting, summary?.receiptError != nil else { return }
-        if let id = coordinator.enqueueReceiptSync(profile: profile) {
+        guard !isImporting, receiptNeedsRetry || summary?.receiptError != nil else { return }
+        if let id = coordinator.retryReceiptSync(profile: profile) {
             isSummaryDismissed = false
             if !importJobIDs.contains(id) { importJobIDs.append(id) }
             statusText = "Publishing Android receipt…"

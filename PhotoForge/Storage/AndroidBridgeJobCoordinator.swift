@@ -69,6 +69,21 @@ final class AndroidBridgeJobCoordinator: ObservableObject {
     }
 
     @discardableResult
+    func retryReceiptSync(profile: ServerProfile) -> UUID? {
+        if let interrupted = jobManager.records.first(where: { record in
+            guard case .androidBridge(let payload) = record.payload,
+                  payload.serverID == profile.id,
+                  payload.operation == .publishReceipt,
+                  record.state == .interrupted else { return false }
+            return true
+        }) {
+            jobManager.retry(jobID: interrupted.id)
+            return interrupted.id
+        }
+        return enqueueReceiptSync(profile: profile)
+    }
+
+    @discardableResult
     func enqueueReceiptSync(profile: ServerProfile) -> UUID? {
         let hasPendingReceipt = jobManager.records.contains { record in
             guard case .androidBridge(let payload) = record.payload else { return false }

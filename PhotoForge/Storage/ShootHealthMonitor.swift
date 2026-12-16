@@ -102,10 +102,12 @@ final class ShootHealthMonitor: ObservableObject {
     private func reconcile() {
         healthTask?.cancel()
         healthTask = nil
-        guard isApplicationActive,
-              previewPreferences.isEnabled,
-              !previewPreferences.manualRefreshOnly,
-              preferences.preferences.autoRecoveryEnabled else {
+        let shouldSchedule = isApplicationActive
+            && previewPreferences.isEnabled
+            && !previewPreferences.manualRefreshOnly
+            && preferences.preferences.autoRecoveryEnabled
+        refresher.setHealthRecoveryManaged(shouldSchedule)
+        guard shouldSchedule else {
             snapshots.removeAll()
             healthTask = nil
             return
@@ -127,7 +129,7 @@ final class ShootHealthMonitor: ObservableObject {
             }
             for profile in profiles where !Task.isCancelled {
                 var snapshot = snapshot(for: profile.id)
-                if snapshot.isDismissedByUser || inFlight.contains(profile.id) { continue }
+                if snapshot.isDismissedByUser || snapshot.state == .needsAttention || inFlight.contains(profile.id) { continue }
                 if let next = snapshot.nextAttemptAt, next > now() { continue }
                 if snapshot.automaticAttempts >= preferences.preferences.maximumAutomaticAttempts { continue }
                 if refresher.refreshingServers.contains(profile.id) { continue }
@@ -136,7 +138,11 @@ final class ShootHealthMonitor: ObservableObject {
                     snapshots[profile.id] = snapshot
                 }
                 inFlight.insert(profile.id)
-                let outcome = await refresher.refresh(profile: profile, manual: false)
+                let outcome = await refresher.refresh(
+                    profile: profile,
+                    manual: false,
+                    respectRetryBackoff: false
+                )
                 inFlight.remove(profile.id)
                 await process(outcome, profile: profile)
             }
@@ -192,6 +198,7 @@ final class ShootHealthMonitor: ObservableObject {
                 var snapshot = snapshot(for: profile.id)
                 snapshot.state = .needsAttention
                 snapshot.lastError = message
+                snapshot.automaticAttempts = preferences.preferences.maximumAutomaticAttempts
                 snapshot.nextAttemptAt = nil
                 snapshots[profile.id] = snapshot
                 emitOutage(profile: profile, message: message, snapshot: snapshot)

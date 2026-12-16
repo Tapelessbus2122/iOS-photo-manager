@@ -97,6 +97,13 @@ struct AndroidPreviewHubView: View {
                         Text("Originals \(model.completedImports) of \(model.importTotal)")
                             .font(.caption)
                     }
+                    if model.receiptNeedsRetry {
+                        Button("Retry Receipt Sync") {
+                            Task { await model.retryReceiptSync() }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .disabled(model.isImporting)
+                    }
                     if let statusText = model.statusText {
                         Text(statusText)
                             .font(.caption)

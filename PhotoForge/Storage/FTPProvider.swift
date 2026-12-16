@@ -99,21 +99,19 @@ private actor FTPProviderReplacementLock {
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
     func withLock<T>(_ operation: () async throws -> T) async rethrows -> T {
-        if !isLocked {
-            isLocked = true
-            defer { release() }
-            return try operation()
+        while isLocked {
+            await withCheckedContinuation { continuation in
+                waiters.append(continuation)
+            }
         }
-        await withCheckedContinuation { continuation in
-            waiters.append(continuation)
-        }
-        return try await withLock(operation)
+        isLocked = true
+        defer { release() }
+        return try await operation()
     }
 
     private func release() {
-        if waiters.isEmpty {
-            isLocked = false
-        } else {
+        isLocked = false
+        if !waiters.isEmpty {
             waiters.removeFirst().resume()
         }
     }
