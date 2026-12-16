@@ -29,13 +29,17 @@ actor RemoteThumbnailCache {
     }
 
     private init() {
-        let cache = self.memoryCache
+        final class WeakCacheRef: @unchecked Sendable {
+            weak var cache: NSCache<NSString, UIImage>?
+            init(_ cache: NSCache<NSString, UIImage>) { self.cache = cache }
+        }
+        let cacheRef = WeakCacheRef(self.memoryCache)
         self.memoryWarningObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
             queue: nil
         ) { _ in
-            cache.removeAllObjects()
+            cacheRef.cache?.removeAllObjects()
         }
     }
 

@@ -227,11 +227,7 @@ final class ThumbnailDiskCache: @unchecked Sendable {
 
         let task = Task<UIImage?, Never>(priority: .utility) { [weak self, entry] in
             defer {
-                self?.stateLock.lock()
-                if self?.inFlightDecodes[cacheKey] === entry {
-                    self?.inFlightDecodes.removeValue(forKey: cacheKey)
-                }
-                self?.stateLock.unlock()
+                self?.clearInFlightDecode(for: cacheKey, entry: entry)
             }
             guard let self else { return nil }
             return await self.runOnBoundedQueue {
@@ -242,6 +238,14 @@ final class ThumbnailDiskCache: @unchecked Sendable {
         entry.task = task
         stateLock.unlock()
         return (entry, true)
+    }
+
+    private func clearInFlightDecode(for cacheKey: String, entry: InFlightDecode) {
+        stateLock.lock()
+        if inFlightDecodes[cacheKey] === entry {
+            inFlightDecodes.removeValue(forKey: cacheKey)
+        }
+        stateLock.unlock()
     }
 
     private func runOnBoundedQueue(_ work: @escaping @Sendable () -> UIImage?) async -> UIImage? {
@@ -339,9 +343,14 @@ final class ThumbnailDiskCache: @unchecked Sendable {
     private func makeCacheKey(for url: URL, maxPixel: Int) -> String {
         let stdPath = url.standardizedFileURL.path
         var st = Darwin.stat()
+        var hasStat = Darwin.lstat(stdPath, &st) == 0
+        if hasStat && (st.st_mode & S_IFMT) == S_IFLNK {
+            let resolvedPath = url.resolvingSymlinksInPath().path
+            hasStat = Darwin.lstat(resolvedPath, &st) == 0
+        }
         let size: Int64
         let modMillis: Int64
-        if Darwin.stat(stdPath, &st) == 0 {
+        if hasStat {
             size = Int64(st.st_size)
             modMillis = Int64(st.st_mtimespec.tv_sec) * 1000 + Int64(st.st_mtimespec.tv_nsec / 1_000_000)
         } else {

@@ -54,9 +54,13 @@ actor AndroidPreviewCache {
         cacheDirectory = directoryURL ?? defaultDirectory
         memoryCache.countLimit = 200
         memoryCache.totalCostLimit = 64 * 1_024 * 1_024
-        let cache = self.memoryCache
-        memoryWarningToken = MemoryWarningToken { [weak cache] in
-            cache?.removeAllObjects()
+        final class WeakCacheRef: @unchecked Sendable {
+            weak var cache: NSCache<NSString, UIImage>?
+            init(_ cache: NSCache<NSString, UIImage>) { self.cache = cache }
+        }
+        let cacheRef = WeakCacheRef(self.memoryCache)
+        memoryWarningToken = MemoryWarningToken {
+            cacheRef.cache?.removeAllObjects()
         }
     }
 

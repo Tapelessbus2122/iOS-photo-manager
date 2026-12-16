@@ -1362,7 +1362,7 @@ final class WorkflowEngine: ObservableObject {
         var warnings: [String] = []
         var denoiseSkipped = false
 
-        let basePreview = await Thumbnails.load(url: sampleURL, maxPixel: 1200)
+        let basePreview = await ThumbnailDiskCache.shared.loadAsync(url: sampleURL, maxPixel: 1200)
 
         guard let orderedNodes = WorkflowGraphValidator.topologicalOrder(nodes: workflow.nodes, edges: workflow.edges) else {
             warnings.append("Workflow “\(workflow.name)” contains a cycle and cannot run.")
@@ -1642,7 +1642,7 @@ final class WorkflowEngine: ObservableObject {
                     if packet.workingURL.standardizedFileURL == sampleURL.standardizedFileURL {
                         workingPreview = basePreview
                     } else {
-                        workingPreview = await Thumbnails.load(url: packet.workingURL, maxPixel: 1200) ?? basePreview
+                        workingPreview = await ThumbnailDiskCache.shared.loadAsync(url: packet.workingURL, maxPixel: 1200) ?? basePreview
                     }
                     let lutCube = packet.adjustments.lutID.flatMap { CubeLUTRuntimeResolver.shared.preparedCube(for: $0) }
                     var generated: [WorkflowExportedArtifact] = []

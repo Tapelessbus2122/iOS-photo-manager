@@ -186,7 +186,7 @@ final class TiledDenoiser {
                 }
                 if isCancelled() { throw DenoiseError.cancelled }
 
-                try autoreleasepool {
+                autoreleasepool {
                     let left = columnIndex * step
                     let rect = CGRect(x: left, y: ciY, width: tile, height: tile)
                     let patch = clampImage.cropped(to: rect)
