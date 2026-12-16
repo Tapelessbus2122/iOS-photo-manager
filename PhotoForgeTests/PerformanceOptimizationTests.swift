@@ -568,7 +568,7 @@ final class PerformanceOptimizationTests: XCTestCase {
             1,
             nil
         ))
-        CGImageDestinationAddImage(dest, cgImage, [kCGImageDestinationLossyCompressionFactor: 0.9] as CFDictionary)
+        CGImageDestinationAddImage(dest, cgImage, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
         XCTAssertTrue(CGImageDestinationFinalize(dest))
     }
 
