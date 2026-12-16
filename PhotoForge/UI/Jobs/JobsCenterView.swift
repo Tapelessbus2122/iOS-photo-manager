@@ -118,56 +118,63 @@ struct JobsCenterView: View {
                         .font(.system(size: 12, design: .rounded))
                         .foregroundStyle(Theme.textSecondary)
                 } else {
-                    ForEach(profiles, id: \.id) { profile in
-                        let snapshot = shootHealth.snapshot(for: profile.id)
-                        VStack(alignment: .leading, spacing: 7) {
-                            HStack {
-                                Text(profile.displayName)
-                                    .font(.system(size: 13, weight: .semibold, design: .rounded))
-                                Spacer()
-                                Pill(text: healthTitle(snapshot.state), tone: snapshot.state == .healthy ? Theme.success : Theme.accent)
-                            }
-                            if let error = snapshot.lastError {
-                                Text(error)
-                                    .font(.system(size: 11, design: .rounded))
-                                    .foregroundStyle(.orange)
-                            }
-                            HStack(spacing: 10) {
-                                Label("\(pendingOriginalCount(profile.id)) pending", systemImage: "arrow.down.circle")
-                                Label("\(receiptStore?.records(serverID: profile.id, root: "/").count ?? 0) in Inbox", systemImage: "checkmark.circle")
-                                if let verified = TransferHistoryStore.shared.lastVerifiedBackupDate {
-                                    Label("Verified \(verified.formatted(date: .abbreviated, time: .shortened))", systemImage: "checkmark.shield")
-                                } else {
-                                    Label("No verified backup yet", systemImage: "shield")
-                                }
-                            }
-                            .font(.system(size: 10, design: .rounded))
-                            .foregroundStyle(Theme.textSecondary)
-                            HStack {
-                                if let next = snapshot.nextAttemptAt {
-                                    Text("Retry \(next.formatted(date: .omitted, time: .standard))")
-                                        .font(.system(size: 10, design: .rounded))
-                                        .foregroundStyle(Theme.textSecondary)
-                                }
-                                Spacer()
-                                Button(snapshot.isDismissedByUser ? "Resume" : "Pause") {
-                                    shootHealth.setDismissed(!snapshot.isDismissedByUser, serverID: profile.id)
-                                }
-                                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                                Button("Retry Now") {
-                                    Task { await shootHealth.retryNow(profile: profile) }
-                                }
-                                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                                .foregroundStyle(Theme.accent)
-                            }
-                        }
-                        if profile.id != profiles.last?.id { Divider().background(Theme.divider) }
+                    ForEach(profiles.map(\.id), id: \.self) { serverID in
+                        shootHealthProfileRow(serverID: serverID, isLast: serverID == profiles.last?.id)
                     }
                 }
                 Text("Downloaded originals are not automatically backed up. Verified backup requires SHA-256 verification with zero failures.")
                     .font(.system(size: 10, design: .rounded))
                     .foregroundStyle(Theme.textSecondary)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func shootHealthProfileRow(serverID: UUID, isLast: Bool) -> some View {
+        if let profile = ServerStore.shared.profiles.first(where: { $0.id == serverID }) {
+            let snapshot = shootHealth.snapshot(for: serverID)
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    Text(profile.displayName)
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    Spacer()
+                    Pill(text: healthTitle(snapshot.state), tone: snapshot.state == .healthy ? Theme.success : Theme.accent)
+                }
+                if let error = snapshot.lastError {
+                    Text(error)
+                        .font(.system(size: 11, design: .rounded))
+                        .foregroundStyle(.orange)
+                }
+                HStack(spacing: 10) {
+                    Label("\(pendingOriginalCount(serverID)) pending", systemImage: "arrow.down.circle")
+                    Label("\(receiptStore?.records(serverID: serverID, root: "/").count ?? 0) in Inbox", systemImage: "checkmark.circle")
+                    if let verified = TransferHistoryStore.shared.lastVerifiedBackupDate {
+                        Label("Verified \(verified.formatted(date: .abbreviated, time: .shortened))", systemImage: "checkmark.shield")
+                    } else {
+                        Label("No verified backup yet", systemImage: "shield")
+                    }
+                }
+                .font(.system(size: 10, design: .rounded))
+                .foregroundStyle(Theme.textSecondary)
+                HStack {
+                    if let next = snapshot.nextAttemptAt {
+                        Text("Retry \(next.formatted(date: .omitted, time: .standard))")
+                            .font(.system(size: 10, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    Spacer()
+                    Button(snapshot.isDismissedByUser ? "Resume" : "Pause") {
+                        shootHealth.setDismissed(!snapshot.isDismissedByUser, serverID: serverID)
+                    }
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    Button("Retry Now") {
+                        Task { await shootHealth.retryNow(profile: profile) }
+                    }
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Theme.accent)
+                }
+            }
+            if !isLast { Divider().background(Theme.divider) }
         }
     }
 
