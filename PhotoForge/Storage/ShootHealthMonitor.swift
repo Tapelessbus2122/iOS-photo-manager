@@ -168,10 +168,10 @@ final class ShootHealthMonitor: ObservableObject {
             snapshot.automaticAttempts = 0
             snapshot.lastError = nil
             snapshot.nextAttemptAt = nil
+            let hadSuccessfulBaseline = snapshot.lastSuccessfulCheck != nil
             snapshot.lastSuccessfulCheck = now()
             snapshot.lastCatalogRevision = catalog.revision
             let newIDs = Set(catalog.entries.map(\.photoID))
-            let hadSuccessfulBaseline = snapshot.lastSuccessfulCheck != nil
             if !hadSuccessfulBaseline || !newIDs.isSubset(of: snapshot.knownOriginalIDs) {
                 snapshot.quietSince = now()
             }
