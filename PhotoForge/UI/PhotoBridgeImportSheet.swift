@@ -94,6 +94,8 @@ final class PhotoBridgeImportModel: ObservableObject {
     }
 
     private func performScan() async {
+        AndroidPreviewAutoRefreshController.shared.setImporting(true, for: profile.id)
+        defer { AndroidPreviewAutoRefreshController.shared.setImporting(false, for: profile.id) }
         do {
             let store = try PhotoBridgeReceiptStore()
             try await provider.connect()
@@ -129,6 +131,8 @@ final class PhotoBridgeImportModel: ObservableObject {
 
     private func performImport() async {
         guard let store else { return }
+        AndroidPreviewAutoRefreshController.shared.setImporting(true, for: profile.id)
+        defer { AndroidPreviewAutoRefreshController.shared.setImporting(false, for: profile.id) }
         let count = pending.count
         let result = await PhotoBridgeImporter.importPhotos(
             pending,

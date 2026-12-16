@@ -78,18 +78,32 @@ final class FTPClient {
 
     func disconnect() async {
         try? await withExclusiveAccess {
-            if control != nil {
-                _ = try? await command("QUIT", expecting: 200...299)
-            }
-            control?.close()
-            control = nil
-            session?.invalidateAndCancel()
-            session = nil
+            disconnectUnlocked()
         }
     }
 
+    /// Single-flight recovery for Shoot Health. The caller's operation gate must
+    /// not overlap another request while this socket/session is replaced.
+    func reconnect() async throws {
+        try await withExclusiveAccess {
+            disconnectUnlocked()
+            try Task.checkCancellation()
+            try await connectUnlocked()
+        }
+    }
+
+    private func disconnectUnlocked() {
+        if let socket = control {
+            socket.close()
+        }
+        control = nil
+        control = nil
+        session?.invalidateAndCancel()
+        session = nil
+    }
+
     private func withExclusiveAccess<T>(_ operation: () async throws -> T) async throws -> T {
-        await operationLock.acquire()
+        try await operationLock.acquire()
         do {
             let result = try await operation()
             await operationLock.release()
@@ -129,7 +143,11 @@ final class FTPClient {
         try await sendLine(line)
         let reply = try await readReply()
         guard expecting.contains(reply.0) else {
-            throw RemoteError.protocolError("\(line.components(separatedBy: " ").first ?? "FTP") failed (\(reply.0)): \(reply.1)")
+            throw FTPResponseError(
+                code: reply.0,
+                response: reply.1,
+                operation: line.components(separatedBy: " ").first ?? "FTP"
+            )
         }
         return reply
     }
@@ -345,23 +363,34 @@ final class FTPClient {
 
 private actor FTPAsyncLock {
     private var isLocked = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
 
-    func acquire() async {
-        guard isLocked else {
+    func acquire() async throws {
+        try Task.checkCancellation()
+        if !isLocked {
             isLocked = true
             return
         }
-        await withCheckedContinuation { continuation in
-            waiters.append(continuation)
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                waiters[id] = continuation
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: id) }
         }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        waiters.removeValue(forKey: id)?.resume(throwing: CancellationError())
     }
 
     func release() {
         if waiters.isEmpty {
             isLocked = false
-        } else {
-            waiters.removeFirst().resume()
+        } else if let first = waiters.first {
+            waiters.removeValue(forKey: first.key)
+            first.value.resume()
         }
     }
 }
@@ -382,8 +411,34 @@ final class FTPSocket {
 
     func start(timeout: TimeInterval = 25) async throws {
         guard !started else { return }
-        started = true
         task.resume()
+        started = true
+        do {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    while self.task.state != .running && self.task.state != .completed && self.task.state != .canceling {
+                        try Task.checkCancellation()
+                        try await Task.sleep(nanoseconds: 50_000_000)
+                    }
+                    if self.task.state == .completed || self.task.state == .canceling {
+                        throw RemoteError.connection("The FTP connection closed before login.")
+                    }
+                }
+                group.addTask {
+                    try await Task.sleep(nanoseconds: UInt64(max(0.01, timeout) * 1_000_000_000))
+                    self.close()
+                    throw RemoteError.connection("Connection to the FTP server timed out.")
+                }
+                guard let _ = try await group.next() else {
+                    throw RemoteError.connection("Could not start the FTP connection.")
+                }
+                group.cancelAll()
+            }
+        } catch {
+            close()
+            started = false
+            throw error
+        }
     }
 
     func upgradeToTLS() {

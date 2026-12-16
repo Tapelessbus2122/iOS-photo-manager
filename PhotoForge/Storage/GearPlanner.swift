@@ -136,6 +136,9 @@ struct GearSpecs: Codable, Hashable, Sendable {
     var batteryType: String
     var capacityMAh: Int?
     var energyCapacityWh: Double?
+    /// Guaranteed deliverable output after the power bank's internal voltage conversion.
+    /// Unlike energyCapacityWh, this is not the nominal energy stored in the cells.
+    var ratedOutputWh: Double?
     var voltageV: Double?
     var maxOutputWatts: Int?
 
@@ -182,6 +185,7 @@ struct GearSpecs: Codable, Hashable, Sendable {
         batteryType: String = "",
         capacityMAh: Int? = nil,
         energyCapacityWh: Double? = nil,
+        ratedOutputWh: Double? = nil,
         voltageV: Double? = nil,
         maxOutputWatts: Int? = nil,
         maxLoadKg: Double? = nil,
@@ -219,6 +223,7 @@ struct GearSpecs: Codable, Hashable, Sendable {
         self.batteryType = batteryType
         self.capacityMAh = capacityMAh
         self.energyCapacityWh = energyCapacityWh
+        self.ratedOutputWh = ratedOutputWh
         self.voltageV = voltageV
         self.maxOutputWatts = maxOutputWatts
         self.maxLoadKg = maxLoadKg
@@ -259,6 +264,7 @@ struct GearSpecs: Codable, Hashable, Sendable {
         batteryType = try c.decodeIfPresent(String.self, forKey: .batteryType) ?? ""
         capacityMAh = try c.decodeIfPresent(Int.self, forKey: .capacityMAh)
         energyCapacityWh = try c.decodeIfPresent(Double.self, forKey: .energyCapacityWh)
+        ratedOutputWh = try c.decodeIfPresent(Double.self, forKey: .ratedOutputWh)
         voltageV = try c.decodeIfPresent(Double.self, forKey: .voltageV)
         maxOutputWatts = try c.decodeIfPresent(Int.self, forKey: .maxOutputWatts)
         maxLoadKg = try c.decodeIfPresent(Double.self, forKey: .maxLoadKg)
@@ -302,6 +308,7 @@ struct GearSpecs: Codable, Hashable, Sendable {
             && batteryType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && capacityMAh == nil
             && energyCapacityWh == nil
+            && ratedOutputWh == nil
             && voltageV == nil
             && maxOutputWatts == nil
             && maxLoadKg == nil
@@ -432,6 +439,9 @@ struct GearSpecs: Codable, Hashable, Sendable {
             }
             if let energyCapacityWh, energyCapacityWh > 0 {
                 chips.append("\(Self.formatDecimal(energyCapacityWh, maxFractionDigits: 1)) Wh")
+            }
+            if let ratedOutputWh, ratedOutputWh > 0 {
+                chips.append("\(Self.formatDecimal(ratedOutputWh, maxFractionDigits: 1)) Wh rated output")
             }
             if let maxOutputWatts, maxOutputWatts > 0 {
                 chips.append("\(maxOutputWatts) W")
@@ -578,6 +588,7 @@ struct GearSpecs: Codable, Hashable, Sendable {
             append("Battery Model / Fit", batteryType, key: "batteryType")
             append("Capacity", capacityMAh.map { "\($0) mAh" }, key: "mah")
             append("Energy Capacity", energyCapacityWh.map { "\(Self.formatDecimal($0, maxFractionDigits: 1)) Wh" }, key: "wh")
+            append("Rated Output", ratedOutputWh.map { "\(Self.formatDecimal($0, maxFractionDigits: 1)) Wh" }, key: "ratedOutputWh")
             append("Voltage", voltageV.map { "\(Self.formatDecimal($0, maxFractionDigits: 2)) V" }, key: "voltage")
             append("Max Output", maxOutputWatts.map { "\($0) W" }, key: "watts")
 

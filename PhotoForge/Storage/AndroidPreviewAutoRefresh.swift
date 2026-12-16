@@ -1,6 +1,13 @@
 import Combine
 import Foundation
 
+enum AndroidPreviewRefreshOutcome {
+    case success(AndroidPreviewCatalog)
+    case failure(Error)
+    case suppressed
+    case cancelled
+}
+
 /// Foreground-only catalog refresh for explicitly enabled Android companions.
 /// Image downloads remain the responsibility of AndroidPreviewCache and are
 /// driven by visible UI, never by this polling loop.
@@ -22,6 +29,7 @@ final class AndroidPreviewAutoRefreshController: ObservableObject {
     private let now: () -> Date
 
     private var isApplicationActive = false
+    private var isHealthRecoveryManaged = false
     private var automaticTask: Task<Void, Never>?
     private var preferenceObserver: AnyCancellable?
     private var inFlight: Set<UUID> = []
@@ -61,6 +69,14 @@ final class AndroidPreviewAutoRefreshController: ObservableObject {
         reconcileAutomaticLoop()
     }
 
+    /// Shoot Health owns scheduled checks when recovery is enabled, preventing
+    /// the legacy preview loop from consuming the same recovery attempt.
+    func setHealthRecoveryManaged(_ managed: Bool) {
+        guard isHealthRecoveryManaged != managed else { return }
+        isHealthRecoveryManaged = managed
+        reconcileAutomaticLoop()
+    }
+
     func setImporting(_ importing: Bool, for profileID: UUID) {
         if importing {
             importingServers.insert(profileID)
@@ -71,10 +87,15 @@ final class AndroidPreviewAutoRefreshController: ObservableObject {
 
     /// Refreshes one companion. Manual calls bypass retry backoff but never
     /// overlap another catalog read or an active original import.
-    func refresh(profile: ServerProfile, manual: Bool = true) async {
+    @discardableResult
+    func refresh(
+        profile: ServerProfile,
+        manual: Bool = true,
+        respectRetryBackoff: Bool = true
+    ) async -> AndroidPreviewRefreshOutcome {
         let id = profile.id
-        guard !inFlight.contains(id), !importingServers.contains(id) else { return }
-        if !manual, let retryDate = retryAfter[id], retryDate > now() { return }
+        guard !inFlight.contains(id), !importingServers.contains(id) else { return .suppressed }
+        if !manual, respectRetryBackoff, let retryDate = retryAfter[id], retryDate > now() { return .suppressed }
 
         inFlight.insert(id)
         refreshingServers.insert(id)
@@ -85,17 +106,19 @@ final class AndroidPreviewAutoRefreshController: ObservableObject {
 
         do {
             let catalog = try await loader(profile)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return .cancelled }
             if catalogs[id]?.revision != catalog.revision {
                 catalogs[id] = catalog
             }
             errors.removeValue(forKey: id)
             retryAfter.removeValue(forKey: id)
+            return .success(catalog)
         } catch is CancellationError {
-            return
+            return .cancelled
         } catch {
             errors[id] = error.localizedDescription
             retryAfter[id] = now().addingTimeInterval(retryDelay)
+            return .failure(error)
         }
     }
 
@@ -113,7 +136,8 @@ final class AndroidPreviewAutoRefreshController: ObservableObject {
     private func reconcileAutomaticLoop() {
         automaticTask?.cancel()
         automaticTask = nil
-        guard isApplicationActive, preferences.isEnabled, !preferences.manualRefreshOnly else { return }
+        guard isApplicationActive, preferences.isEnabled, !preferences.manualRefreshOnly,
+              !isHealthRecoveryManaged else { return }
 
         automaticTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -132,6 +156,13 @@ final class AndroidPreviewAutoRefreshController: ObservableObject {
     private static func downloadCatalog(for profile: ServerProfile) async throws -> AndroidPreviewCatalog {
         let provider = ServerStore.shared.provider(for: profile)
         try await provider.connect()
-        return try await AndroidPreviewHub.loadCatalog(provider: provider)
+        do {
+            return try await AndroidPreviewHub.loadCatalog(provider: provider)
+        } catch {
+            guard let ftp = provider as? FTPProvider else { throw error }
+            try Task.checkCancellation()
+            try await ftp.reconnect()
+            return try await AndroidPreviewHub.loadCatalog(provider: provider)
+        }
     }
 }

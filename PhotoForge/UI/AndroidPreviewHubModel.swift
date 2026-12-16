@@ -5,46 +5,125 @@ final class AndroidPreviewHubModel: ObservableObject {
     let profile: ServerProfile
 
     @Published private(set) var entries: [AndroidPreviewEntry] = []
-    @Published private(set) var isImporting = false
-    @Published private(set) var completedImports = 0
-    @Published private(set) var importTotal = 0
-    @Published private(set) var importProgress = 0.0
     @Published private(set) var statusText: String?
-    @Published private(set) var summary: PhotoBridgeImportSummary?
     @Published var selection: Set<String> = []
     @Published var searchText = ""
+    @Published private(set) var importJobIDs: [UUID] = []
+    @Published private var isSummaryDismissed = false
 
-    private let provider: RemoteProvider
     private let refresher: AndroidPreviewAutoRefreshController
     private let preferences: AndroidPreviewPreferences
+    private let coordinator: AndroidBridgeJobCoordinator
+    private let jobs: JobManager
     private var receiptStore: PhotoBridgeReceiptStore?
 
     init(
         profile: ServerProfile,
         provider: RemoteProvider? = nil,
         refresher: AndroidPreviewAutoRefreshController = .shared,
-        preferences: AndroidPreviewPreferences = .shared
+        preferences: AndroidPreviewPreferences = .shared,
+        coordinator: AndroidBridgeJobCoordinator = .shared,
+        jobs: JobManager = .shared
     ) {
         self.profile = profile
-        self.provider = provider ?? ServerStore.shared.provider(for: profile)
         self.refresher = refresher
         self.preferences = preferences
+        self.coordinator = coordinator
+        self.jobs = jobs
         self.receiptStore = try? PhotoBridgeReceiptStore()
         self.entries = refresher.catalog(for: profile)?.entries ?? []
+        // Kept for source compatibility with existing previews/tests that inject a provider.
+        _ = provider
     }
 
-    var isRefreshing: Bool {
-        refresher.refreshingServers.contains(profile.id)
+    private var trackedJobs: [BackgroundJobRecord] {
+        importJobIDs.compactMap { jobs.record(for: $0) }
     }
 
-    var refreshError: String? {
-        refresher.errors[profile.id]
+    private var originalJobs: [BackgroundJobRecord] {
+        trackedJobs.filter {
+            if case .androidBridge(let payload) = $0.payload,
+               case .downloadOriginals = payload.operation { return true }
+            return false
+        }
+    }
+
+    private var relevantJobs: [BackgroundJobRecord] {
+        guard let earliest = originalJobs.map(\.createdAt).min() else { return trackedJobs }
+        let trackedIDs = Set(trackedJobs.map(\.id))
+        let receiptJobs = jobs.records.filter { record in
+            guard !trackedIDs.contains(record.id),
+                  case .androidBridge(let payload) = record.payload,
+                  payload.serverID == profile.id,
+                  payload.operation == .publishReceipt,
+                  record.createdAt >= earliest else { return false }
+            return true
+        }
+        return trackedJobs + receiptJobs
+    }
+
+    var isRefreshing: Bool { refresher.refreshingServers.contains(profile.id) }
+    var refreshError: String? { refresher.errors[profile.id] }
+
+    var isImporting: Bool {
+        relevantJobs.contains { $0.state.isActive || $0.state == .queued }
+    }
+
+    var completedImports: Int {
+        originalJobs.reduce(0) {
+            $0 + ($1.state == .finished ? $1.totalItems : $1.completedItems)
+        }
+    }
+
+    var importTotal: Int {
+        originalJobs.reduce(0) { $0 + $1.totalItems }
+    }
+
+    var importProgress: Double {
+        let active = originalJobs.filter { $0.state.isActive || $0.state == .queued }
+        guard let job = active.first else { return 0 }
+        return job.progress
+    }
+
+    var summary: PhotoBridgeImportSummary? {
+        guard !isSummaryDismissed else { return nil }
+        let jobs = relevantJobs
+        guard !jobs.isEmpty, jobs.allSatisfy(\.state.isTerminal) else { return nil }
+        var result = PhotoBridgeImportSummary()
+        result.importedCount = completedImports
+        result.cancelled = jobs.contains { $0.state == .cancelled }
+        result.failures = jobs.compactMap {
+            $0.errorMessage ?? $0.needsAttentionMessage
+        }
+        let receiptJobs = jobs.filter {
+            if case .androidBridge(let payload) = $0.payload {
+                return payload.operation == .publishReceipt
+            }
+            return false
+        }
+        if let latestReceipt = receiptJobs.max(by: { $0.createdAt < $1.createdAt }) {
+            result.receiptSynced = latestReceipt.state == .finished
+            if latestReceipt.state != .finished {
+                result.receiptError = latestReceipt.errorMessage
+                    ?? latestReceipt.needsAttentionMessage
+                    ?? "Receipt publication was interrupted. Retry when the Android server is available."
+            }
+        }
+        return result
+    }
+
+    var receiptNeedsRetry: Bool {
+        relevantJobs.contains { record in
+            guard case .androidBridge(let payload) = record.payload,
+                  payload.operation == .publishReceipt else { return false }
+            return record.state == .interrupted
+                || record.state == .needsAttention
+                || record.state == .failed
+        }
     }
 
     var lastUpdated: Date? {
-        refresher.catalog(for: profile).map {
-            Date(timeIntervalSince1970: Double($0.updatedAtMilliseconds) / 1000)
-        }
+        refresher.catalog(for: profile)?.updatedAt
     }
 
     var filteredEntries: [AndroidPreviewEntry] {
@@ -67,13 +146,17 @@ final class AndroidPreviewHubModel: ObservableObject {
         entries.filter { selection.contains($0.id) }
     }
 
+    var downloadedOriginalCount: Int {
+        receiptStore?.records(serverID: profile.id, root: "/").count ?? 0
+    }
+
     func start() async {
         preferences.setServerEnabled(true, profile.id)
-        await refresher.refresh(profile: profile, manual: true)
+        _ = await refresher.refresh(profile: profile, manual: true)
     }
 
     func refresh() async {
-        await refresher.refresh(profile: profile, manual: true)
+        _ = await refresher.refresh(profile: profile, manual: true)
     }
 
     func apply(catalog: AndroidPreviewCatalog?) {
@@ -83,8 +166,7 @@ final class AndroidPreviewHubModel: ObservableObject {
             if leftDate != rightDate { return leftDate > rightDate }
             return lhs.original.path.localizedStandardCompare(rhs.original.path) == .orderedAscending
         }
-        let validIDs = Set(entries.map(\.id))
-        selection.formIntersection(validIDs)
+        selection.formIntersection(Set(entries.map(\.id)))
     }
 
     func annotation(for entry: AndroidPreviewEntry) -> PhotoAnnotation {
@@ -107,7 +189,10 @@ final class AndroidPreviewHubModel: ObservableObject {
     }
 
     func dismissSummary() {
-        summary = nil
+        isSummaryDismissed = true
+        if let failed = originalJobs.first(where: { $0.state == .failed || $0.state == .needsAttention }) {
+            statusText = failed.errorMessage ?? failed.needsAttentionMessage
+        }
     }
 
     func toggleRejected(for entry: AndroidPreviewEntry) {
@@ -141,76 +226,31 @@ final class AndroidPreviewHubModel: ObservableObject {
     }
 
     func retryReceiptSync() async {
-        guard !isImporting,
-              var updated = summary,
-              updated.receiptError != nil,
-              let receiptStore else { return }
-
-        isImporting = true
-        statusText = "Publishing Android receipt…"
-        refresher.setImporting(true, for: profile.id)
-        defer {
-            refresher.setImporting(false, for: profile.id)
-            isImporting = false
-        }
-
-        do {
-            try await PhotoBridgeImporter.synchronizeReceipt(
-                provider: provider,
-                store: receiptStore,
-                serverID: profile.id
-            )
-            updated.receiptSynced = true
-            updated.receiptError = nil
-            summary = updated
-            statusText = "Android receipt published."
-        } catch {
-            updated.receiptSynced = false
-            updated.receiptError = error.localizedDescription
-            summary = updated
-            statusText = "Receipt sync failed. Your local originals are preserved; retry when the Android server is available."
+        guard !isImporting, receiptNeedsRetry || summary?.receiptError != nil else { return }
+        if let id = coordinator.retryReceiptSync(profile: profile) {
+            isSummaryDismissed = false
+            if !importJobIDs.contains(id) { importJobIDs.append(id) }
+            statusText = "Publishing Android receipt…"
         }
     }
 
     private func download(_ requested: [AndroidPreviewEntry]) async {
-        guard !isImporting, !requested.isEmpty, let receiptStore else { return }
-        isImporting = true
-        completedImports = 0
-        importTotal = requested.count
-        importProgress = 0
-        summary = nil
-        statusText = "Downloading \(requested.count) original\(requested.count == 1 ? "" : "s")…"
-        refresher.setImporting(true, for: profile.id)
-        defer {
-            refresher.setImporting(false, for: profile.id)
-            isImporting = false
-            importProgress = 0
-        }
-
-        let result = await PhotoBridgeImporter.importPhotos(
-            requested.map(\.original),
-            provider: provider,
-            serverID: profile.id,
-            store: receiptStore,
-            progress: { [weak self] index, _, name, fraction in
-                Task { @MainActor [weak self] in
-                    guard let self, isImporting else { return }
-                    completedImports = index - 1
-                    importProgress = fraction
-                    statusText = "Downloading \(index) of \(importTotal): \(name)"
-                }
-            }
+        guard !isImporting, !requested.isEmpty else { return }
+        let result = coordinator.enqueueOriginals(
+            profile: profile,
+            references: requested.map { PhotoBridgeOriginalReference(item: $0.original) }
         )
-        completedImports = result.importedCount
-        summary = result
-        if result.failures.isEmpty && !result.cancelled {
-            selection.removeAll()
-        }
-        statusText = result.cancelled
-            ? "Original download cancelled."
-            : "Downloaded \(result.importedCount) original\(result.importedCount == 1 ? "" : "s") to Inbox."
-        if let receiptError = result.receiptError {
-            statusText = (statusText ?? "") + " Receipt sync needs retry: \(receiptError)"
+        isSummaryDismissed = false
+        importJobIDs.append(contentsOf: result.jobIDs.filter { !importJobIDs.contains($0) })
+        if result.jobIDs.isEmpty {
+            statusText = result.skippedOriginals > 0
+                ? "Those originals are already downloaded or queued."
+                : "No originals were selected."
+        } else {
+            statusText = "Queued \(result.jobIDs.count) original download job\(result.jobIDs.count == 1 ? "" : "s")."
+            if result.skippedOriginals > 0 {
+                selection.removeAll()
+            }
         }
     }
 }
