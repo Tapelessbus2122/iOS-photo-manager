@@ -16,15 +16,23 @@ private final class ShootHealthNotifierSpy: ShootHealthNotifying {
 
 private actor ShootHealthLoader {
     private(set) var shouldFail = true
+    private(set) var attentionFailure = false
     private(set) var count = 0
 
     func setShouldFail(_ value: Bool) {
         shouldFail = value
     }
 
+    func setAttentionFailure(_ value: Bool) {
+        attentionFailure = value
+    }
+
     func load(profile: ServerProfile) async throws -> AndroidPreviewCatalog {
         count += 1
-        if shouldFail { throw RemoteError.connection("connection reset") }
+        if shouldFail {
+            if attentionFailure { throw AndroidPreviewCatalogError.invalidHeader }
+            throw RemoteError.connection("connection reset")
+        }
         return AndroidPreviewCatalog(
             revision: "1",
             updatedAtMilliseconds: 1_000,
@@ -91,6 +99,21 @@ final class ShootHealthMonitorTests: XCTestCase {
     }
 
     @MainActor
+    func testAttentionFailureStopsScheduledRecovery() async throws {
+        let context = try makeContext()
+        await context.loader.setAttentionFailure(true)
+        context.monitor.setApplicationActive(true)
+        await waitUntil {
+            context.monitor.snapshot(for: context.profile.id).state == .needsAttention
+        }
+        let failedCount = await context.loader.count
+        try await Task.sleep(nanoseconds: 30_000_000)
+        let countAfterWait = await context.loader.count
+        XCTAssertEqual(countAfterWait, failedCount)
+        context.monitor.setApplicationActive(false)
+    }
+
+    @MainActor
     func testInactivityAlertUsesOriginalIDsAndDoesNotRepeat() async throws {
         let context = try makeContext()
         await context.loader.setShouldFail(false)
@@ -148,7 +171,7 @@ final class ShootHealthMonitorTests: XCTestCase {
         let refresher = AndroidPreviewAutoRefreshController(
             preferences: previewPreferences,
             automaticInterval: 0.005,
-            retryDelay: 0,
+            retryDelay: 60,
             profilesProvider: { [profile] },
             loader: { profile in try await loader.load(profile: profile) }
         )
@@ -171,7 +194,10 @@ final class ShootHealthMonitorTests: XCTestCase {
             notifier: notifier,
             now: { clock.date },
             profilesProvider: { [profile] },
-            sleep: { _ in try await Task.sleep(nanoseconds: 1_000_000) }
+            sleep: { interval in
+                clock.advance(interval)
+                try await Task.sleep(nanoseconds: 1_000_000)
+            }
         )
         return (monitor, profile, loader, notifier, clock, preferences, previewPreferences)
     }
