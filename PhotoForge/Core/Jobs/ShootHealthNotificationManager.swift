@@ -30,7 +30,7 @@ final class ShootHealthAlertJournal {
 
     func remove(where predicate: (String) -> Bool) {
         let before = keys.count
-        keys.removeAll(where: predicate)
+        keys = keys.filter { !predicate($0) }
         if keys.count != before { persist() }
     }
 
