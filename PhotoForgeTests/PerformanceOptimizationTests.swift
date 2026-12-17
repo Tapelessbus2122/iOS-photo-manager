@@ -636,43 +636,41 @@ final class PerformanceOptimizationTests: XCTestCase {
     func testPhotoImageAnalyzerSelectiveOverlays() async throws {
         let image = try makeContrastAndClippingTestImage(width: 120, height: 90)
 
-        let histogramOnly = try XCTUnwrap(
-            await PhotoImageAnalyzer.analyze(
-                image,
-                maxDimension: 120,
-                includeClipping: false,
-                includeFocusPeaking: false
-            )
+        let histogramOnlyResult = await PhotoImageAnalyzer.analyze(
+            image,
+            maxDimension: 120,
+            includeClipping: false,
+            includeFocusPeaking: false
         )
+        let histogramOnly = try XCTUnwrap(histogramOnlyResult)
         XCTAssertFalse(histogramOnly.histogram.luminance.isEmpty)
         XCTAssertGreaterThan(histogramOnly.histogram.highlightClipPercent, 0)
         XCTAssertGreaterThan(histogramOnly.histogram.shadowClipPercent, 0)
         XCTAssertNil(histogramOnly.clippingOverlay)
         XCTAssertNil(histogramOnly.focusPeakingOverlay)
 
-        let clippingOnly = try XCTUnwrap(
-            await PhotoImageAnalyzer.analyze(
-                image,
-                maxDimension: 120,
-                includeClipping: true,
-                includeFocusPeaking: false
-            )
+        let clippingOnlyResult = await PhotoImageAnalyzer.analyze(
+            image,
+            maxDimension: 120,
+            includeClipping: true,
+            includeFocusPeaking: false
         )
+        let clippingOnly = try XCTUnwrap(clippingOnlyResult)
         XCTAssertNotNil(clippingOnly.clippingOverlay)
         XCTAssertNil(clippingOnly.focusPeakingOverlay)
 
-        let peakingOnly = try XCTUnwrap(
-            await PhotoImageAnalyzer.analyze(
-                image,
-                maxDimension: 120,
-                includeClipping: false,
-                includeFocusPeaking: true
-            )
+        let peakingOnlyResult = await PhotoImageAnalyzer.analyze(
+            image,
+            maxDimension: 120,
+            includeClipping: false,
+            includeFocusPeaking: true
         )
+        let peakingOnly = try XCTUnwrap(peakingOnlyResult)
         XCTAssertNil(peakingOnly.clippingOverlay)
         XCTAssertNotNil(peakingOnly.focusPeakingOverlay)
 
-        let both = try XCTUnwrap(await PhotoImageAnalyzer.analyze(image, maxDimension: 120))
+        let bothResult = await PhotoImageAnalyzer.analyze(image, maxDimension: 120)
+        let both = try XCTUnwrap(bothResult)
         XCTAssertNotNil(both.clippingOverlay)
         XCTAssertNotNil(both.focusPeakingOverlay)
     }
@@ -703,7 +701,8 @@ final class PerformanceOptimizationTests: XCTestCase {
         let cgImage = try XCTUnwrap(ctx.makeImage())
         let upright = UIImage(cgImage: cgImage, scale: 1, orientation: .up)
 
-        let result = try XCTUnwrap(await PhotoFocusSharpnessAnalyzer.analyze(upright))
+        let focusResult = await PhotoFocusSharpnessAnalyzer.analyze(upright)
+        let result = try XCTUnwrap(focusResult)
         XCTAssertGreaterThan(result.rawVariance, 0)
         XCTAssertGreaterThan(result.sharpnessScore, 0)
 
