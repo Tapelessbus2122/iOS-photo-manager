@@ -45,6 +45,7 @@ private enum DatabaseSeriesFilter: Identifiable {
     case ugreenPower
     case nitecorePower
     case shargePower
+    case xiaomiPower
     case djiPower
     case sonyPower
 
@@ -57,6 +58,12 @@ private enum DatabaseSeriesFilter: Identifiable {
     case ipadAir
     case ipadStandard
     case ipadMini
+
+    // Accessories sub-filters
+    case smallRigAccessories
+    case cameraCages
+    case actionCages
+    case teleconverters
 
     var id: String {
         switch self {
@@ -92,6 +99,7 @@ private enum DatabaseSeriesFilter: Identifiable {
         case .ugreenPower: return "ugreenPower"
         case .nitecorePower: return "nitecorePower"
         case .shargePower: return "shargePower"
+        case .xiaomiPower: return "xiaomiPower"
         case .djiPower: return "djiPower"
         case .sonyPower: return "sonyPower"
         case .pgytechReaders: return "pgytechReaders"
@@ -100,6 +108,10 @@ private enum DatabaseSeriesFilter: Identifiable {
         case .ipadAir: return "ipadAir"
         case .ipadStandard: return "ipadStandard"
         case .ipadMini: return "ipadMini"
+        case .smallRigAccessories: return "smallRigAccessories"
+        case .cameraCages: return "cameraCages"
+        case .actionCages: return "actionCages"
+        case .teleconverters: return "teleconverters"
         }
     }
 
@@ -137,6 +149,7 @@ private enum DatabaseSeriesFilter: Identifiable {
         case .ugreenPower: return "UGREEN"
         case .nitecorePower: return "Nitecore"
         case .shargePower: return "Sharge"
+        case .xiaomiPower: return "Xiaomi"
         case .djiPower: return "DJI"
         case .sonyPower: return "Sony"
         case .pgytechReaders: return "PGYTECH"
@@ -145,6 +158,10 @@ private enum DatabaseSeriesFilter: Identifiable {
         case .ipadAir: return "iPad Air"
         case .ipadStandard: return "iPad"
         case .ipadMini: return "iPad mini"
+        case .smallRigAccessories: return "SmallRig"
+        case .cameraCages: return "Camera Cages"
+        case .actionCages: return "Action Cages"
+        case .teleconverters: return "Teleconverters"
         }
     }
 
@@ -163,12 +180,14 @@ private enum DatabaseSeriesFilter: Identifiable {
         case .power:
             return [
                 .all, .powerBanks, .cameraBatteries, .chargers,
-                .ankerPower, .ugreenPower, .nitecorePower, .shargePower, .djiPower, .sonyPower
+                .ankerPower, .ugreenPower, .nitecorePower, .shargePower, .xiaomiPower, .djiPower, .sonyPower
             ]
         case .storage:
             return [.all, .pgytechReaders, .sonyReaders]
         case .tablets:
             return [.all, .ipadPro, .ipadAir, .ipadStandard, .ipadMini]
+        case .accessories:
+            return [.all, .smallRigAccessories, .cameraCages, .actionCages, .teleconverters]
         default:
             return []
         }
@@ -241,6 +260,8 @@ private enum DatabaseSeriesFilter: Identifiable {
             return entry.brand == "Nitecore"
         case .shargePower:
             return entry.brand == "Sharge"
+        case .xiaomiPower:
+            return entry.brand == "Xiaomi"
         case .djiPower:
             return entry.brand == "DJI"
         case .sonyPower:
@@ -257,6 +278,14 @@ private enum DatabaseSeriesFilter: Identifiable {
             return entry.series == "iPad"
         case .ipadMini:
             return entry.series == "iPad mini"
+        case .smallRigAccessories:
+            return entry.brand == "SmallRig"
+        case .cameraCages:
+            return entry.series == "Camera Cage"
+        case .actionCages:
+            return entry.series == "Action Camera Cage"
+        case .teleconverters:
+            return entry.series == "Teleconverter"
         }
     }
 }
@@ -389,7 +418,7 @@ struct GearDatabaseSectionView: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(Theme.textSecondary)
-                TextField("Search Sony, DJI, Anker, Tamron, Sigma, SanDisk, Lexar…", text: $searchText)
+                TextField("Search Sony, SmallRig, Xiaomi, DJI, Anker, Sigma, Lexar…", text: $searchText)
                     .font(.system(size: 13, design: .rounded))
                 if !searchText.isEmpty {
                     Button {

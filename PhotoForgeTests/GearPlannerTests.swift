@@ -522,8 +522,8 @@ final class GearPlannerTests: XCTestCase {
             entries.count,
             SonyGearDatabase.allEntries.count + ThirdPartyGearDatabase.allEntries.count + ExtendedGearDatabase.allEntries.count
         )
-        XCTAssertEqual(ExtendedGearDatabase.allEntries.count, 77)
-        XCTAssertEqual(entries.count, 423)
+        XCTAssertEqual(ExtendedGearDatabase.allEntries.count, 110)
+        XCTAssertEqual(entries.count, 456)
         XCTAssertEqual(BuiltInGearDatabase.byID.count, entries.count)
         XCTAssertEqual(Set(entries.map(\.id)).count, entries.count)
 
@@ -612,15 +612,37 @@ final class GearPlannerTests: XCTestCase {
         XCTAssertEqual(byModelCode["LEX-CFEA4G-2T"]?.specs.capacityDisplay, "2 TB")
         XCTAssertEqual(byModelCode["LEX-CFEB4G-4T"]?.specs.capacityDisplay, "4 TB")
 
-        // 6. Extended Gear Database: Power banks, DJI Osmo Action 1–6, and additional memory cards
-        XCTAssertEqual(ExtendedGearDatabase.powerBanks.count, 23)
+        // 6. Extended Gear Database: Power banks, DJI Osmo Action 1–6, memory cards, and SmallRig cages
+        XCTAssertEqual(ExtendedGearDatabase.powerBanks.count, 34)
         for bank in ExtendedGearDatabase.powerBanks {
             XCTAssertEqual(bank.category, .power)
             XCTAssertEqual(bank.specs.powerKind, .powerBank)
             XCTAssertGreaterThan(bank.specs.energyCapacityWh ?? 0, 0)
             XCTAssertGreaterThan(bank.specs.maxOutputWatts ?? 0, 0)
         }
-        XCTAssertEqual(Set(ExtendedGearDatabase.powerBanks.map(\.brand)), Set(["Anker", "UGREEN", "Nitecore", "Sharge", "Baseus", "INIU"]))
+        XCTAssertEqual(
+            Set(ExtendedGearDatabase.powerBanks.map(\.brand)),
+            Set(["Anker", "UGREEN", "Nitecore", "Sharge", "Baseus", "INIU", "Xiaomi"])
+        )
+
+        let xiaomiBanks = ExtendedGearDatabase.powerBanks.filter { $0.brand == "Xiaomi" }
+        XCTAssertEqual(xiaomiBanks.count, 11)
+        for bank in xiaomiBanks {
+            XCTAssertGreaterThan(bank.weightGrams ?? 0, 0)
+            XCTAssertGreaterThan(bank.specs.capacityMAh ?? 0, 0)
+            XCTAssertGreaterThan(bank.specs.energyCapacityWh ?? 0, 0)
+            XCTAssertGreaterThan(bank.specs.maxOutputWatts ?? 0, 0)
+            XCTAssertGreaterThanOrEqual(bank.specs.releaseYear ?? 0, 2020)
+        }
+        for modelCode in [
+            "XIA-P03MI", "XIA-PB2165", "XIA-PB1165MI", "XIA-PB200SZM",
+            "XIA-PB2030MI", "XIA-PB1030ZM", "XIA-P16ZM", "XIA-PB3018ZM",
+            "XIA-PB0520MI", "XIA-BHR0913GL", "XIA-WPB1007Z"
+        ] {
+            XCTAssertEqual(byModelCode[modelCode]?.brand, "Xiaomi", "Missing Xiaomi power bank \(modelCode)")
+            XCTAssertEqual(byModelCode[modelCode]?.specs.powerKind, .powerBank)
+        }
+        XCTAssertEqual(byModelCode["XIA-PB3018ZM"]?.specs.energyCapacityWh, 111.0)
 
         XCTAssertEqual(ExtendedGearDatabase.djiOsmoActionGear.count, 10)
         for modelCode in ["DJI-OA1", "DJI-OA2", "DJI-OA3", "DJI-OA4", "DJI-OA5P", "DJI-OA6", "DJI-OA-CASE2"] {
@@ -631,6 +653,38 @@ final class GearPlannerTests: XCTestCase {
         for brand in ["SanDisk", "ProGrade Digital", "Angelbird", "Samsung", "Kingston"] {
             XCTAssertTrue(ExtendedGearDatabase.additionalMemoryCards.contains { $0.brand == brand }, "Missing memory card brand \(brand)")
         }
+
+        let cages = ExtendedGearDatabase.smallRigCages
+        XCTAssertEqual(cages.count, 22)
+        for cage in cages {
+            XCTAssertEqual(cage.brand, "SmallRig")
+            XCTAssertEqual(cage.category, .accessories)
+            XCTAssertTrue(["Camera Cage", "Action Camera Cage"].contains(cage.series))
+            XCTAssertGreaterThan(cage.weightGrams ?? 0, 0)
+            XCTAssertFalse(cage.specs.material.isEmpty)
+            XCTAssertFalse(cage.specs.interfaceType.isEmpty)
+            XCTAssertTrue(cage.specs.mountSystem.isEmpty)
+            XCTAssertTrue(cage.specs.customSpecs.contains { $0.label == "Fits" && !$0.value.isEmpty })
+        }
+        for modelCode in [
+            "SR-3667C", "SR-4481", "SR-4308", "SR-3639", "SR-5187",
+            "SR-4533", "SR-2918", "SR-4422", "SR-3081B", "SR-4770",
+            "SR-4183B", "SR-5587", "SR-4256", "SR-4336", "SR-CCS2493",
+            "SR-2310C", "SR-4867", "SR-3538B", "SR-5888", "SR-6640",
+            "SR-4119C", "SR-3711"
+        ] {
+            XCTAssertEqual(byModelCode[modelCode]?.category, .accessories, "Missing SmallRig cage \(modelCode)")
+            XCTAssertEqual(byModelCode[modelCode]?.brand, "SmallRig")
+        }
+        let a7vCage = try XCTUnwrap(byModelCode["SR-3667C"])
+        XCTAssertTrue(a7vCage.specs.summaryChips(for: .accessories).contains("Fits: Sony α7 V / α7R V / α7 IV / α7S III / α1 / α7R IV"))
+        let cageRowLabels = a7vCage.specs.detailedRows(for: .accessories).map(\.label)
+        XCTAssertTrue(cageRowLabels.contains("Interface"))
+        XCTAssertTrue(cageRowLabels.contains("Material"))
+        XCTAssertTrue(cageRowLabels.contains("Fits"))
+        XCTAssertTrue(a7vCage.specs.searchableText.contains("α7R V"))
+        XCTAssertTrue(a7vCage.specs.searchableText.contains("Aluminum Alloy"))
+        XCTAssertEqual(a7vCage.specs.customSpecs.first?.id, SonyGearDatabase.deterministicUUID(seed: "ext.cage.smallrig-3667c.fits"))
 
         let m5Pro = try XCTUnwrap(byModelCode["IPAD-PRO-13-M5"])
         let tabletChips = m5Pro.specs.summaryChips(for: .tablets)
