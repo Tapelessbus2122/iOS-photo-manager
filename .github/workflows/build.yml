@@ -19,7 +19,7 @@ permissions:
   actions: read
 
 env:
-  VERSION: "1.18.0"
+  VERSION: "1.18.1"
 
 jobs:
   check:
@@ -291,11 +291,12 @@ jobs:
 
             **Install:** the IPA is not code signed. Sideload it with AltStore, Sideloadly or Xcode using your own Apple ID, or sign it with your team before installing. In LiveContainer, turn on "Fix File Picker" (and leave "(Legacy) Fix File Picker" off) in PhotoForge's settings so external drives can be added.
 
-            **What's new in v1.18.0**
-            - App-wide performance and power optimizations across background jobs, networking, Catalog Sync, Core ML denoising, `.cube` LUTs, storage/indexing, culling, image analysis, and SwiftUI rendering (idle polling & connection shutdown on background, throttled UI progress updates, vectorized tile blending with instant strength reblend, faster `.cube` LUT parsing/caching, `F_NOCACHE` streaming SHA-256 hashing, bounded concurrent burst/EXIF analysis, selective histogram/clipping/focus-peaking overlays, coalesced annotation persistence, and off-MainActor embedded-first preview decoding).
-            - Shoot Health monitor & safe Android camera bridge auto-recovery (health status tracking, alert journal, retry scheduling, and routine-check stability).
-            - Checklist-aware energy and battery planner.
-            - Includes v1.17.3's optional Android preview hub and causal cross-device sync for workflows, Gear Locker, checklists, templates, and battery state.
+            **What's new in v1.18.1**
+            - Expanded the Built-In Gear Database to 456 items:
+              - Added 11 Xiaomi power banks (`212W HyperCharge 25,000mAh`, `165W 20,000mAh` & `10,000mAh` with integrated cable, `Mi 50W 20,000mAh`, `33W 20,000mAh` Integrated Cable, `33W 10,000mAh` Pocket Edition Pro, `10,000mAh 22.5W Lite`, `18W 30,000mAh` 111 Wh, `Ultra Slim 5,000mAh 20W`, `UltraThin Magnetic 5,000mAh 15W`, and `33W Magnetic 10,000mAh` Integrated Cable) with Watt-hour, wattage, airline-limit, and Power & Charge Tracker support.
+              - Added 22 SmallRig camera cages covering Sony Alpha full-frame (`α7 V / α7R V / α7 IV / α7S III / α1`, `α1 II / α9 III`, `α7 III / α7R III / α9`, `α7C II / α7CR`, `α7C`), Sony Cinema Line & Vlog (`FX3 / FX3A / FX30`, `FX2`, `ZV-E1`), Sony APS-C (`α6700`, `α6600`, `α6400 / α6500 / α6300 / α6100`, `ZV-E10 II`, `ZV-E10`), and DJI Osmo Action (`Action 6`, `Action 5 Pro / 4 / 3`, `Action 2`) with camera-fit specs, mounting interfaces, and material details.
+            - Added one-tap **Xiaomi** power filter and **SmallRig**, **Camera Cages**, **Action Cages**, and **Teleconverters** accessories filter pills in the Gear Database view.
+            - Includes v1.18.0's app-wide performance and power optimizations, Shoot Health monitor, and checklist-aware energy planner.
 
             **Contents**
             - Batch RAW → 16-bit linear DNG denoise using TreeNetDenoise, Light, SuperLight and Heavy (Core ML, on-device)
@@ -360,5 +361,6 @@ jobs:
             - Android FTP timestamp compatibility: MLSD modify values with whole or fractional seconds are accepted in UTC, enabling reliable import identity and cleanup receipts
             - Optional Android preview hub (auto/manual preview refresh and direct Inbox download of selected originals or 4★+ keepers with receipt-sync retry) and causal cross-device sync for workflows, Gear Locker items, checklists, templates, and battery state
             - Shoot Health monitor with safe Android bridge auto-recovery, checklist-aware energy and battery planner, and app-wide performance and power optimizations across background jobs, networking, Catalog Sync, Core ML denoising, LUTs, culling, analysis, and SwiftUI rendering
+            - Expanded Built-In Gear Database to 456 items (+11 Xiaomi power banks, +22 SmallRig Sony/DJI camera cages, and Xiaomi/SmallRig quick-filter pills)
 
 
