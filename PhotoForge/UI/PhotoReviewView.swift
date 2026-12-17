@@ -111,6 +111,71 @@ final class PhotoAnnotationObserver: ObservableObject {
     }
 }
 
+private final class AnnotationPersistenceCoordinator: @unchecked Sendable {
+    private let fileURL: URL
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "PhotoForge.PhotoAnnotationStore.persist", qos: .utility)
+    private var pendingSnapshot: [String: PhotoAnnotation]?
+    private var pendingWorkItem: DispatchWorkItem?
+
+    init(fileURL: URL) {
+        self.fileURL = fileURL
+    }
+
+    func enqueue(_ snapshot: [String: PhotoAnnotation]) {
+        lock.lock()
+        pendingSnapshot = snapshot
+        pendingWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.writePendingSnapshot()
+        }
+        pendingWorkItem = item
+        lock.unlock()
+        queue.asyncAfter(deadline: .now() + 0.35, execute: item)
+    }
+
+    func flush() {
+        cancelPendingWorkItem()
+        queue.sync {
+            if let snapshot = takePendingSnapshot() {
+                Self.write(snapshot, to: fileURL)
+            }
+        }
+    }
+
+    private func cancelPendingWorkItem() {
+        lock.lock()
+        pendingWorkItem?.cancel()
+        pendingWorkItem = nil
+        lock.unlock()
+    }
+
+    private func takePendingSnapshot() -> [String: PhotoAnnotation]? {
+        lock.lock()
+        defer { lock.unlock() }
+        pendingWorkItem = nil
+        let snapshot = pendingSnapshot
+        pendingSnapshot = nil
+        return snapshot
+    }
+
+    private func writePendingSnapshot() {
+        guard let snapshot = takePendingSnapshot() else { return }
+        Self.write(snapshot, to: fileURL)
+    }
+
+    private static func write(_ snapshot: [String: PhotoAnnotation], to fileURL: URL) {
+        do {
+            let directory = fileURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(snapshot)
+            try data.write(to: fileURL, options: .atomic)
+        } catch {
+            // Best-effort persistence on background queue
+        }
+    }
+}
+
 @MainActor
 enum PhotoAnnotationStore {
     private static let fileURL = FileManager.default
@@ -118,6 +183,7 @@ enum PhotoAnnotationStore {
         .appendingPathComponent("PhotoForge", isDirectory: true)
         .appendingPathComponent("photo-catalog.json")
 
+    private static let persistence = AnnotationPersistenceCoordinator(fileURL: fileURL)
     private static var annotations: [String: PhotoAnnotation] = loadAll()
 
     static func annotation(for item: RemoteItem, in location: StorageLocation) -> PhotoAnnotation {
@@ -166,8 +232,8 @@ enum PhotoAnnotationStore {
             }
         }
         if changed > 0 {
-            try persist(updated)
             annotations = updated
+            persistence.enqueue(updated)
             PhotoAnnotationObserver.shared.notifyChanged()
         }
         return changed
@@ -198,8 +264,8 @@ enum PhotoAnnotationStore {
                 changedKeys.append(k)
             }
         }
-        try persist(updated)
         annotations = updated
+        persistence.enqueue(updated)
         PhotoAnnotationObserver.shared.notifyChanged()
 
         if !suppressSync && !changedKeys.isEmpty {
@@ -218,8 +284,8 @@ enum PhotoAnnotationStore {
             updated.removeValue(forKey: key(for: item, in: location))
         }
         guard updated.count != annotations.count else { return }
-        try persist(updated)
         annotations = updated
+        persistence.enqueue(updated)
         PhotoAnnotationObserver.shared.notifyChanged()
     }
 
@@ -241,8 +307,8 @@ enum PhotoAnnotationStore {
             updated[key] = annotation
         }
         guard !moved.isEmpty else { return }
-        try persist(updated)
         annotations = updated
+        persistence.enqueue(updated)
         PhotoAnnotationObserver.shared.notifyChanged()
     }
 
@@ -257,16 +323,13 @@ enum PhotoAnnotationStore {
         var updated = annotations
         updated.removeValue(forKey: oldKey)
         updated[key(for: newItem, in: location)] = annotation
-        try persist(updated)
         annotations = updated
+        persistence.enqueue(updated)
         PhotoAnnotationObserver.shared.notifyChanged()
     }
 
-    private static func persist(_ annotations: [String: PhotoAnnotation]) throws {
-        let directory = fileURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let data = try JSONEncoder().encode(annotations)
-        try data.write(to: fileURL, options: .atomic)
+    static func flushPendingPersistence() {
+        persistence.flush()
     }
 
     private static func key(for item: RemoteItem, in location: StorageLocation) -> String {
@@ -421,11 +484,19 @@ private final class GPXParser: NSObject, XMLParserDelegate {
         points.append(GPXTrackPoint(time: pointTime, latitude: latitude, longitude: longitude))
     }
 
+    private static let isoFormatterLock = NSLock()
+    private static let fractionalISOFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+    private static let standardISOFormatter = ISO8601DateFormatter()
+
     private static func parseDate(_ text: String) -> Date? {
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: text) { return date }
-        return ISO8601DateFormatter().date(from: text)
+        isoFormatterLock.lock()
+        defer { isoFormatterLock.unlock() }
+        if let date = fractionalISOFormatter.date(from: text) { return date }
+        return standardISOFormatter.date(from: text)
     }
 }
 
@@ -718,16 +789,16 @@ private struct FilmstripThumbnailCell: View {
         switch location {
         case .local:
             guard let url = try? LocalStore.localURL(path: item.path, in: .local) else { return }
-            thumbnail = await Task.detached(priority: .utility) {
-                Thumbnails.load(url: url, maxPixel: 160)
-            }.value
+            let loaded = await ThumbnailDiskCache.shared.loadAsync(url: url, maxPixel: 160)
+            guard !Task.isCancelled else { return }
+            thumbnail = loaded
         case .external(let drive):
             guard (try? ExternalDriveStore.shared.beginAccess(drive)) != nil else { return }
             defer { ExternalDriveStore.shared.endAccess(drive) }
             guard let url = try? LocalStore.localURL(path: item.path, in: .external(drive)) else { return }
-            thumbnail = await Task.detached(priority: .utility) {
-                Thumbnails.load(url: url, maxPixel: 160)
-            }.value
+            let loaded = await ThumbnailDiskCache.shared.loadAsync(url: url, maxPixel: 160)
+            guard !Task.isCancelled else { return }
+            thumbnail = loaded
         case .server(let profile):
             thumbnail = await RemoteThumbnailCache.shared.thumbnail(for: item, on: profile, maxPixel: 160)
         }
@@ -759,6 +830,8 @@ struct PhotoReviewView: View {
     @State private var adjustments = PhotoAdjustments()
     @State private var isHoldingOriginal = false
     @State private var renderAdjustTask: Task<Void, Never>?
+    @State private var analysisTask: Task<Void, Never>?
+    @State private var focusTask: Task<Void, Never>?
 
     @State private var inspectorTab: ReviewInspectorTab = .cull
     @State private var showInspector = true
@@ -987,6 +1060,11 @@ struct PhotoReviewView: View {
         .onDisappear {
             hasDisappeared = true
             renderAdjustTask?.cancel()
+            analysisTask?.cancel()
+            analysisTask = nil
+            focusTask?.cancel()
+            focusTask = nil
+            isAnalyzing = false
             cleanupTemporaryURLIfNeeded()
         }
     }
@@ -1678,9 +1756,10 @@ struct PhotoReviewView: View {
     @MainActor
     private func refreshFocusAnalysis(for image: UIImage) {
         let expectedID = item.id
-        Task {
+        focusTask?.cancel()
+        focusTask = Task {
             let result = await PhotoFocusSharpnessAnalyzer.analyze(image)
-            guard !hasDisappeared, item.id == expectedID else { return }
+            guard !Task.isCancelled, !hasDisappeared, item.id == expectedID else { return }
             focusResult = result
             if let result {
                 loupePoint = result.normalizedFocusPoint
@@ -1695,6 +1774,9 @@ struct PhotoReviewView: View {
         let snapshot = adjustments
         renderAdjustTask?.cancel()
         if snapshot.isIdentity {
+            analysisTask?.cancel()
+            analysisTask = nil
+            isAnalyzing = false
             displayedImage = baseImage
             analysis = nil
             ensureAnalysisIfNeeded()
@@ -1710,6 +1792,9 @@ struct PhotoReviewView: View {
             }.value
             guard !Task.isCancelled, !hasDisappeared else { return }
             if let rendered {
+                analysisTask?.cancel()
+                analysisTask = nil
+                isAnalyzing = false
                 displayedImage = rendered
                 analysis = nil
                 ensureAnalysisIfNeeded()
@@ -1720,11 +1805,21 @@ struct PhotoReviewView: View {
     @MainActor
     private func ensureAnalysisIfNeeded() {
         guard showHistogram || showClipping || showFocusPeaking else { return }
-        guard analysis == nil, !isAnalyzing, let previewImage = activeCanvasImage else { return }
+        let needsClipping = showClipping && analysis?.clippingOverlay == nil
+        let needsFocus = showFocusPeaking && analysis?.focusPeakingOverlay == nil
+        if analysis != nil && !needsClipping && !needsFocus { return }
+        guard let previewImage = activeCanvasImage else { return }
+        analysisTask?.cancel()
         isAnalyzing = true
-        Task {
-            let result = await PhotoImageAnalyzer.analyze(previewImage)
-            guard !hasDisappeared else { return }
+        let includeClipping = showClipping
+        let includeFocusPeaking = showFocusPeaking
+        analysisTask = Task {
+            let result = await PhotoImageAnalyzer.analyze(
+                previewImage,
+                includeClipping: includeClipping,
+                includeFocusPeaking: includeFocusPeaking
+            )
+            guard !Task.isCancelled, !hasDisappeared else { return }
             analysis = result
             isAnalyzing = false
         }
@@ -1732,6 +1827,12 @@ struct PhotoReviewView: View {
 
     @MainActor
     private func loadPreview() async {
+        renderAdjustTask?.cancel()
+        analysisTask?.cancel()
+        analysisTask = nil
+        focusTask?.cancel()
+        focusTask = nil
+        isAnalyzing = false
         isLoading = true
         analysis = nil
         focusResult = nil
@@ -1746,7 +1847,10 @@ struct PhotoReviewView: View {
                 _ = try ExternalDriveStore.shared.beginAccess(drive)
                 defer { ExternalDriveStore.shared.endAccess(drive) }
                 url = try LocalStore.localURL(path: item.path, in: location)
-                let loaded = try makePreview(url: url)
+                let loaded = try await Task.detached(priority: .userInitiated) {
+                    try Self.makePreview(url: url)
+                }.value
+                guard !Task.isCancelled, !hasDisappeared else { return }
                 baseImage = loaded.0
                 displayedImage = loaded.0
                 metadata = loaded.1
@@ -1770,7 +1874,11 @@ struct PhotoReviewView: View {
                 try await provider.download(path: item.path, to: downloaded) { _ in }
                 url = downloaded
             }
-            let loaded = try makePreview(url: url)
+            guard !Task.isCancelled, !hasDisappeared else { return }
+            let loaded = try await Task.detached(priority: .userInitiated) {
+                try Self.makePreview(url: url)
+            }.value
+            guard !Task.isCancelled, !hasDisappeared else { return }
             baseImage = loaded.0
             displayedImage = loaded.0
             metadata = loaded.1
@@ -1784,23 +1892,39 @@ struct PhotoReviewView: View {
                 ensureAnalysisIfNeeded()
             }
         } catch {
+            guard !Task.isCancelled else { return }
             errorText = error.localizedDescription
         }
     }
 
-    private func makePreview(url: URL) throws -> (UIImage, [(String, String)], Date?, CLLocationCoordinate2D?) {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+    nonisolated private static func makePreview(url: URL) throws -> (UIImage, [(String, String)], Date?, CLLocationCoordinate2D?) {
+        let noCache = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, noCache) else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
+        let embeddedOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 1800
+            kCGImageSourceThumbnailMaxPixelSize: 1800,
+            kCGImageSourceShouldCache: false
         ]
-        guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+        var resolvedThumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, embeddedOptions as CFDictionary)
+        if let candidate = resolvedThumbnail, max(candidate.width, candidate.height) < 1000 {
+            resolvedThumbnail = nil
+        }
+        if resolvedThumbnail == nil {
+            let fullOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 1800,
+                kCGImageSourceShouldCache: false
+            ]
+            resolvedThumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, fullOptions as CFDictionary)
+        }
+        guard let thumbnail = resolvedThumbnail else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] ?? [:]
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, noCache) as? [CFString: Any] ?? [:]
         let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
         let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
         let gps = properties[kCGImagePropertyGPSDictionary] as? [CFString: Any] ?? [:]
@@ -1849,12 +1973,30 @@ struct PhotoReviewView: View {
         captureCoordinate = exifCoordinate ?? gpxMatch?.point.coordinate
     }
 
-    private static func captureDate(from value: String?, subsecond: String?) -> Date? {
+    private final class ReviewCaptureDateFormatterBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private let formatter: DateFormatter = {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
+            return formatter
+        }()
+
+        nonisolated init() {}
+
+        nonisolated func parse(_ value: String, timeZone: TimeZone) -> Date? {
+            lock.lock()
+            defer { lock.unlock() }
+            formatter.timeZone = timeZone
+            return formatter.date(from: value)
+        }
+    }
+
+    nonisolated private static let captureDateFormatters = ReviewCaptureDateFormatterBox()
+
+    nonisolated private static func captureDate(from value: String?, subsecond: String?) -> Date? {
         guard let value else { return nil }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
-        guard let date = formatter.date(from: value) else { return nil }
+        guard let date = captureDateFormatters.parse(value, timeZone: TimeZone.current) else { return nil }
         guard let subsecond, let fraction = Double("0.\(subsecond)") else { return date }
         return date.addingTimeInterval(fraction)
     }
@@ -2154,6 +2296,7 @@ private struct ZoomablePhotoView: View {
     @State private var savedOffset: CGSize = .zero
     @State private var analysis: PhotoAnalysisResult?
     @State private var isAnalyzing = false
+    @State private var analysisTask: Task<Void, Never>?
     @State private var didApplyInitialFocusZoom = false
 
     init(image: UIImage,
@@ -2285,6 +2428,11 @@ private struct ZoomablePhotoView: View {
         .onChange(of: showHistogram) { _, _ in ensureAnalysisIfNeeded() }
         .onChange(of: showClipping) { _, _ in ensureAnalysisIfNeeded() }
         .onChange(of: showFocusPeaking) { _, _ in ensureAnalysisIfNeeded() }
+        .onDisappear {
+            analysisTask?.cancel()
+            analysisTask = nil
+            isAnalyzing = false
+        }
     }
 
     private func applyInitialFocusZoomIfNeeded(in containerSize: CGSize) {
@@ -2316,11 +2464,21 @@ private struct ZoomablePhotoView: View {
     @MainActor
     private func ensureAnalysisIfNeeded() {
         guard showHistogram || showClipping || showFocusPeaking else { return }
-        guard analysis == nil, !isAnalyzing else { return }
+        let needsClipping = showClipping && analysis?.clippingOverlay == nil
+        let needsFocus = showFocusPeaking && analysis?.focusPeakingOverlay == nil
+        if analysis != nil && !needsClipping && !needsFocus { return }
+        analysisTask?.cancel()
         isAnalyzing = true
         let sourceImage = image
-        Task {
-            let result = await PhotoImageAnalyzer.analyze(sourceImage)
+        let includeClipping = showClipping
+        let includeFocusPeaking = showFocusPeaking
+        analysisTask = Task {
+            let result = await PhotoImageAnalyzer.analyze(
+                sourceImage,
+                includeClipping: includeClipping,
+                includeFocusPeaking: includeFocusPeaking
+            )
+            guard !Task.isCancelled else { return }
             analysis = result
             isAnalyzing = false
         }

@@ -72,7 +72,7 @@ final class JobNotificationManager {
 final class JobLiveActivityController {
     static let shared = JobLiveActivityController()
 
-    static var hasWidgetExtension: Bool {
+    static let hasWidgetExtension: Bool = {
         guard let plugInsURL = Bundle.main.builtInPlugInsURL,
               let contents = try? FileManager.default.contentsOfDirectory(
                 at: plugInsURL,
@@ -82,11 +82,12 @@ final class JobLiveActivityController {
             return false
         }
         return contents.contains { $0.pathExtension.lowercased() == "appex" }
-    }
+    }()
 
     #if canImport(ActivityKit)
     private var activeActivity: Activity<PhotoForgeJobActivityAttributes>?
     private var trackedJobID: UUID?
+    private var lastActivityState: PhotoForgeJobActivityAttributes.ContentState?
     #endif
 
     func sync(
@@ -94,7 +95,8 @@ final class JobLiveActivityController {
         settings: JobGuardRailSettings,
         lastBackupSummary: String? = nil,
         lastBackupAt: Date? = nil,
-        lastSyncAt: Date? = nil
+        lastSyncAt: Date? = nil,
+        reloadWidgetTimelines: Bool = true
     ) {
         let running = records.filter { $0.state == .running || $0.state == .paused }
         let queued = records.filter { $0.state == .queued }
@@ -113,7 +115,7 @@ final class JobLiveActivityController {
             lastBackupAt: lastBackupAt,
             lastSyncAt: lastSyncAt
         )
-        JobWidgetSnapshotStore.write(snapshot)
+        JobWidgetSnapshotStore.write(snapshot, reloadTimelines: reloadWidgetTimelines)
 
         #if canImport(ActivityKit)
         guard Self.hasWidgetExtension,
@@ -140,6 +142,10 @@ final class JobLiveActivityController {
         )
 
         if let existing = activeActivity, trackedJobID == primary.id {
+            if let previous = lastActivityState, Self.isEquivalentActivityState(previous, state) {
+                return
+            }
+            lastActivityState = state
             let content = ActivityContent(state: state, staleDate: nil)
             Task { await existing.update(content) }
         } else {
@@ -156,10 +162,27 @@ final class JobLiveActivityController {
             ) {
                 activeActivity = created
                 trackedJobID = primary.id
+                lastActivityState = state
             }
         }
         #endif
     }
+
+    #if canImport(ActivityKit)
+    private static func isEquivalentActivityState(
+        _ lhs: PhotoForgeJobActivityAttributes.ContentState,
+        _ rhs: PhotoForgeJobActivityAttributes.ContentState
+    ) -> Bool {
+        lhs.jobTitle == rhs.jobTitle
+            && lhs.subtitle == rhs.subtitle
+            && lhs.kindRaw == rhs.kindRaw
+            && Int((lhs.progress * 100).rounded()) == Int((rhs.progress * 100).rounded())
+            && lhs.statusRaw == rhs.statusRaw
+            && lhs.activeCount == rhs.activeCount
+            && lhs.isPaused == rhs.isPaused
+            && lhs.pauseReason == rhs.pauseReason
+    }
+    #endif
 
     private func endActivityIfNeeded() {
         #if canImport(ActivityKit)
@@ -167,6 +190,7 @@ final class JobLiveActivityController {
         activeActivity = nil
         trackedJobID = nil
         let finalState = existing.content.state
+        lastActivityState = nil
         Task {
             await existing.end(ActivityContent(state: finalState, staleDate: nil), dismissalPolicy: .immediate)
         }

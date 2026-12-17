@@ -4,13 +4,36 @@ import Foundation
 import UIKit
 
 enum WatermarkAssetStore {
-    static var directoryURL: URL {
+    private static let cachedDirectoryURL: URL = {
         let root = FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("PhotoForge", isDirectory: true)
             .appendingPathComponent("Watermarks", isDirectory: true)
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         return root
+    }()
+
+    private static let logoCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 16
+        cache.totalCostLimit = 32 * 1024 * 1024
+        _ = memoryWarningObserver
+        return cache
+    }()
+
+    private static let memoryWarningObserver: NSObjectProtocol = {
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            logoCache.removeAllObjects()
+            WatermarkRenderer.invalidateOverlayCache()
+        }
+    }()
+
+    static var directoryURL: URL {
+        cachedDirectoryURL
     }
 
     static func listLogos() -> [String] {
@@ -34,6 +57,33 @@ enum WatermarkAssetStore {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
+    static func cachedLogo(named filename: String) -> UIImage? {
+        guard !filename.isEmpty else { return nil }
+        let safe = (filename as NSString).lastPathComponent
+        let key = safe as NSString
+        if let cached = logoCache.object(forKey: key) {
+            return cached
+        }
+        guard let url = logoURL(named: safe),
+              let image = UIImage(contentsOfFile: url.path) else {
+            return nil
+        }
+        let cost = image.cgImage.map { $0.bytesPerRow * $0.height }
+            ?? Int(image.size.width * image.size.height * image.scale * image.scale * 4)
+        logoCache.setObject(image, forKey: key, cost: max(1, cost))
+        return image
+    }
+
+    static func invalidateCache(named filename: String? = nil) {
+        if let filename {
+            let safe = (filename as NSString).lastPathComponent
+            logoCache.removeObject(forKey: safe as NSString)
+        } else {
+            logoCache.removeAllObjects()
+        }
+        WatermarkRenderer.invalidateOverlayCache()
+    }
+
     @discardableResult
     static func importLogo(from sourceURL: URL, preferredName: String? = nil) throws -> String {
         let accessed = sourceURL.startAccessingSecurityScopedResource()
@@ -42,22 +92,40 @@ enum WatermarkAssetStore {
         let safeBase = ((preferredName?.isEmpty == false ? preferredName! : sourceURL.lastPathComponent) as NSString).lastPathComponent
         let dest = LocalStore.unique(directoryURL.appendingPathComponent(safeBase))
         try FileManager.default.copyItem(at: sourceURL, to: dest)
+        invalidateCache(named: dest.lastPathComponent)
         return dest.lastPathComponent
     }
 
     static func deleteLogo(named filename: String) {
         guard let url = logoURL(named: filename) else { return }
         try? FileManager.default.removeItem(at: url)
+        invalidateCache(named: filename)
     }
 }
 
 enum WatermarkRenderer {
+    private final class CachedOverlay: NSObject {
+        let cgImage: CGImage
+        init(_ cgImage: CGImage) {
+            self.cgImage = cgImage
+        }
+    }
+
+    private static let overlayCache: NSCache<NSString, CachedOverlay> = {
+        let cache = NSCache<NSString, CachedOverlay>()
+        cache.countLimit = 32
+        cache.totalCostLimit = 32 * 1024 * 1024
+        return cache
+    }()
+
+    static func invalidateOverlayCache() {
+        overlayCache.removeAllObjects()
+    }
+
     static func apply(_ config: WorkflowWatermarkConfig, to image: CIImage) -> CIImage {
         let trimmedText = config.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let logoImage: UIImage? = config.logoAssetName.flatMap { name in
-            guard let url = WatermarkAssetStore.logoURL(named: name) else { return nil }
-            return UIImage(contentsOfFile: url.path)
-        }
+        let logoName = config.logoAssetName
+        let logoImage: UIImage? = logoName.flatMap { WatermarkAssetStore.cachedLogo(named: $0) }
         guard !trimmedText.isEmpty || logoImage != nil else {
             return image
         }
@@ -72,7 +140,12 @@ enum WatermarkRenderer {
         let marginFraction = CGFloat(min(max(config.marginPercent, 0.5), 15)) / 100.0
         let margin = min(width, height) * marginFraction
 
-        let overlayImage = renderOverlayCGImage(
+        let overlayKey = "\(trimmedText)|\(logoName ?? "")|\(Int(width.rounded()))x\(Int(height.rounded()))|\(Int((scaleFraction * 1000).rounded()))|\(config.useLightText ? 1 : 0)|\(config.dropShadow ? 1 : 0)|\(Int((opacity * 1000).rounded()))" as NSString
+
+        let overlayImage: CGImage?
+        if let cached = overlayCache.object(forKey: overlayKey) {
+            overlayImage = cached.cgImage
+        } else if let rendered = renderOverlayCGImage(
             text: trimmedText,
             logo: logoImage,
             targetWidth: width,
@@ -81,7 +154,14 @@ enum WatermarkRenderer {
             useLightText: config.useLightText,
             dropShadow: config.dropShadow,
             opacity: opacity
-        )
+        ) {
+            let cost = max(1, rendered.bytesPerRow * rendered.height)
+            overlayCache.setObject(CachedOverlay(rendered), forKey: overlayKey, cost: cost)
+            overlayImage = rendered
+        } else {
+            overlayImage = nil
+        }
+
         guard let overlayImage else { return image }
 
         let overlayCI = CIImage(cgImage: overlayImage)

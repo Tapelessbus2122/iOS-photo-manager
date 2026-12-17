@@ -81,6 +81,7 @@ final class SystemBackgroundTaskBridge: BackgroundTaskRunning, @unchecked Sendab
 
     private let registryLock = NSLock()
     private var registeredIdentifiers = Set<String>()
+    private let taskQueue = DispatchQueue(label: "com.tapelessbus.photoforge.bgjob", qos: .userInitiated)
 
     func runContinuedTask(
         jobID: UUID,
@@ -110,8 +111,7 @@ final class SystemBackgroundTaskBridge: BackgroundTaskRunning, @unchecked Sendab
 
         let outcomeGate = BGOutcomeGate()
 
-        let queue = DispatchQueue(label: "com.tapelessbus.photoforge.bgjob.\(jobID.uuidString)", qos: .userInitiated)
-        let registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: queue) { task in
+        let registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: taskQueue) { task in
             guard let continuedTask = task as? BGContinuedProcessingTask else {
                 task.setTaskCompleted(success: false)
                 outcomeGate.finish((false, false))
@@ -123,10 +123,42 @@ final class SystemBackgroundTaskBridge: BackgroundTaskRunning, @unchecked Sendab
             continuedTask.progress.totalUnitCount = 1000
             continuedTask.progress.completedUnitCount = 0
 
+            final class BGReportThrottle: @unchecked Sendable {
+                private let lock = NSLock()
+                private var lastReportTime: CFAbsoluteTime = 0
+                private var lastUnits: Int64 = -1
+                private var lastSubtitle: String
+
+                init(subtitle: String) {
+                    self.lastSubtitle = subtitle
+                }
+
+                func shouldEmit(units: Int64, subtitle: String, now: CFAbsoluteTime) -> Bool {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    let subtitleChanged = (subtitle != lastSubtitle)
+                    let emit = (units >= 1000 && lastUnits < 1000)
+                        || subtitleChanged
+                        || lastReportTime == 0
+                        || ((now - lastReportTime) >= 0.5 && units != lastUnits)
+                    if emit {
+                        lastReportTime = now
+                        lastUnits = units
+                        lastSubtitle = subtitle
+                    }
+                    return emit
+                }
+            }
+            let reportThrottle = BGReportThrottle(subtitle: subtitle)
+
             let handle = BackgroundTaskHandle { fraction, newSubtitle in
-                let units = Int64((min(max(fraction, 0), 1) * 1000).rounded())
-                continuedTask.progress.completedUnitCount = max(1, units)
-                continuedTask.updateTitle(title, subtitle: newSubtitle.isEmpty ? "Running…" : newSubtitle)
+                let units = max(1, Int64((min(max(fraction, 0), 1) * 1000).rounded()))
+                let resolvedSubtitle = newSubtitle.isEmpty ? "Running…" : newSubtitle
+                let now = CFAbsoluteTimeGetCurrent()
+
+                guard reportThrottle.shouldEmit(units: units, subtitle: resolvedSubtitle, now: now) else { return }
+                continuedTask.progress.completedUnitCount = units
+                continuedTask.updateTitle(title, subtitle: resolvedSubtitle)
             }
 
             continuedTask.expirationHandler = {

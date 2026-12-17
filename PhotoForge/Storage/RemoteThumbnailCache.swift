@@ -6,47 +6,110 @@ import UIKit
 actor RemoteThumbnailCache {
     static let shared = RemoteThumbnailCache()
 
-    private let memoryCache = NSCache<NSString, UIImage>()
+    private let memoryCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 200
+        cache.totalCostLimit = 48 * 1024 * 1024
+        return cache
+    }()
     private let maxConcurrentDownloads = 2
     private let maxAutoDownloadBytes: Int64 = 120 * 1024 * 1024
+    private let maxDiskCacheBytes: Int64 = 200 * 1024 * 1024
 
     private var activeDownloads = 0
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    private var waiterOrder: [UUID] = []
     private var inFlight: [String: Task<UIImage?, Never>] = [:]
+    private var diskWritesSinceEviction = 0
+    private var memoryWarningObserver: NSObjectProtocol?
 
     private var cacheDirectory: URL {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         return base.appendingPathComponent("RemoteThumbnails", isDirectory: true)
     }
 
+    private init() {
+        final class WeakCacheRef: @unchecked Sendable {
+            weak var cache: NSCache<NSString, UIImage>?
+            init(_ cache: NSCache<NSString, UIImage>) { self.cache = cache }
+        }
+        let cacheRef = WeakCacheRef(self.memoryCache)
+        self.memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            cacheRef.cache?.removeAllObjects()
+        }
+    }
+
     func thumbnail(for item: RemoteItem,
                    on profile: ServerProfile,
                    maxPixel: CGFloat = 360) async -> UIImage? {
         guard !item.isDirectory else { return nil }
-        let key = cacheKey(for: item, profileID: profile.id, maxPixel: maxPixel)
+        let reqBucket = max(64, Int(maxPixel.rounded()))
+        let canonicalBucket = reqBucket <= 360 ? 360 : reqBucket
+        let memKey = cacheKey(for: item, profileID: profile.id, maxPixel: reqBucket)
+        let diskKey = cacheKey(for: item, profileID: profile.id, maxPixel: canonicalBucket)
 
-        if let cached = memoryCache.object(forKey: key as NSString) {
+        if let cached = memoryCache.object(forKey: memKey as NSString) {
             return cached
         }
-        if let diskImage = loadFromDisk(key: key) {
-            memoryCache.setObject(diskImage, forKey: key as NSString)
-            return diskImage
+
+        let diskURL = self.diskURL(for: diskKey)
+        if let diskLoaded = await Task.detached(priority: .utility, operation: { () -> (UIImage, Int)? in
+            let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            guard let source = CGImageSourceCreateWithURL(diskURL as CFURL, sourceOpts as CFDictionary) else {
+                return nil
+            }
+            if reqBucket < canonicalBucket {
+                let downOpts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: reqBucket,
+                    kCGImageSourceShouldCache: false,
+                    kCGImageSourceShouldCacheImmediately: true,
+                ]
+                if let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, downOpts as CFDictionary) {
+                    return (UIImage(cgImage: cg), max(1, cg.bytesPerRow * cg.height))
+                }
+            }
+            let decodeOpts: [CFString: Any] = [
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: true,
+            ]
+            guard let cg = CGImageSourceCreateImageAtIndex(source, 0, decodeOpts as CFDictionary) else {
+                return nil
+            }
+            return (UIImage(cgImage: cg), max(1, cg.bytesPerRow * cg.height))
+        }).value {
+            memoryCache.setObject(diskLoaded.0, forKey: memKey as NSString, cost: diskLoaded.1)
+            return diskLoaded.0
         }
+
         if item.size > maxAutoDownloadBytes {
             return nil
         }
 
-        if let existing = inFlight[key] {
+        let inFlightKey = "\(diskKey)#\(reqBucket)"
+        if let existing = inFlight[inFlightKey] {
             return await existing.value
         }
 
         let task = Task<UIImage?, Never> { [weak self] in
             guard let self else { return nil }
-            return await self.fetchAndCache(item: item, profile: profile, maxPixel: maxPixel, key: key)
+            return await self.fetchAndCache(
+                item: item,
+                profile: profile,
+                requestedPixel: CGFloat(reqBucket),
+                canonicalPixel: CGFloat(canonicalBucket),
+                memKey: memKey,
+                diskKey: diskKey
+            )
         }
-        inFlight[key] = task
+        inFlight[inFlightKey] = task
         let result = await task.value
-        inFlight.removeValue(forKey: key)
+        inFlight.removeValue(forKey: inFlightKey)
         return result
     }
 
@@ -56,14 +119,19 @@ actor RemoteThumbnailCache {
         }
         inFlight.removeAll()
         memoryCache.removeAllObjects()
-        try? FileManager.default.removeItem(at: cacheDirectory)
+        let dir = cacheDirectory
+        Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: dir)
+        }
     }
 
     private func fetchAndCache(item: RemoteItem,
                                profile: ServerProfile,
-                               maxPixel: CGFloat,
-                               key: String) async -> UIImage? {
-        await acquireSlot()
+                               requestedPixel: CGFloat,
+                               canonicalPixel: CGFloat,
+                               memKey: String,
+                               diskKey: String) async -> UIImage? {
+        guard await acquireSlot() else { return nil }
         defer { releaseSlot() }
         guard !Task.isCancelled else { return nil }
 
@@ -79,25 +147,58 @@ actor RemoteThumbnailCache {
             try await provider.download(path: item.path, to: temporary) { _ in }
             guard !Task.isCancelled else { return nil }
 
-            let rendered = await Task.detached(priority: .utility) { () -> (UIImage, Data?)? in
-                guard let source = CGImageSourceCreateWithURL(temporary as CFURL, nil) else { return nil }
-                let options: [CFString: Any] = [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+            let diskFileURL = self.diskURL(for: diskKey)
+            let diskDir = cacheDirectory
+            let rendered = await Task.detached(priority: .utility) { () -> (UIImage, Int, Bool)? in
+                let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+                guard let source = CGImageSourceCreateWithURL(temporary as CFURL, sourceOpts as CFDictionary) else { return nil }
+                let fastOpts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
                     kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+                    kCGImageSourceThumbnailMaxPixelSize: canonicalPixel,
+                    kCGImageSourceShouldCache: false,
+                    kCGImageSourceShouldCacheImmediately: true,
                 ]
-                guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-                    return nil
+                var cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, fastOpts as CFDictionary)
+                if cgImage == nil {
+                    let fullOpts: [CFString: Any] = [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceThumbnailMaxPixelSize: canonicalPixel,
+                        kCGImageSourceShouldCache: false,
+                        kCGImageSourceShouldCacheImmediately: true,
+                    ]
+                    cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, fullOpts as CFDictionary)
                 }
-                let image = UIImage(cgImage: cgImage)
-                let jpeg = image.jpegData(compressionQuality: 0.78)
-                return (image, jpeg)
+                guard let canonicalCG = cgImage else { return nil }
+                let canonicalImage = UIImage(cgImage: canonicalCG)
+                var wroteDisk = false
+                if let jpeg = canonicalImage.jpegData(compressionQuality: 0.78) {
+                    try? FileManager.default.createDirectory(at: diskDir, withIntermediateDirectories: true)
+                    try? jpeg.write(to: diskFileURL, options: .atomic)
+                    wroteDisk = true
+                }
+
+                if requestedPixel < canonicalPixel,
+                   let diskSrc = CGImageSourceCreateWithURL(diskFileURL as CFURL, sourceOpts as CFDictionary) {
+                    let subOpts: [CFString: Any] = [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceThumbnailMaxPixelSize: requestedPixel,
+                        kCGImageSourceShouldCache: false,
+                        kCGImageSourceShouldCacheImmediately: true,
+                    ]
+                    if let smallerCG = CGImageSourceCreateThumbnailAtIndex(diskSrc, 0, subOpts as CFDictionary) {
+                        return (UIImage(cgImage: smallerCG), max(1, smallerCG.bytesPerRow * smallerCG.height), wroteDisk)
+                    }
+                }
+                return (canonicalImage, max(1, canonicalCG.bytesPerRow * canonicalCG.height), wroteDisk)
             }.value
 
-            guard let (image, jpeg) = rendered else { return nil }
-            memoryCache.setObject(image, forKey: key as NSString)
-            if let jpeg {
-                saveToDisk(data: jpeg, key: key)
+            guard let (image, cost, wroteDisk) = rendered else { return nil }
+            memoryCache.setObject(image, forKey: memKey as NSString, cost: cost)
+            if wroteDisk {
+                recordDiskWriteAndEvictIfNeeded()
             }
             return image
         } catch {
@@ -105,42 +206,93 @@ actor RemoteThumbnailCache {
         }
     }
 
-    private func acquireSlot() async {
+    private func recordDiskWriteAndEvictIfNeeded() {
+        diskWritesSinceEviction += 1
+        guard diskWritesSinceEviction >= 20 else { return }
+        diskWritesSinceEviction = 0
+        let dir = cacheDirectory
+        let cap = maxDiskCacheBytes
+        Task.detached(priority: .utility) {
+            Self.evictDiskLRU(directory: dir, maxBytes: cap)
+        }
+    }
+
+    private static func evictDiskLRU(directory: URL, maxBytes: Int64) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        var entries: [(url: URL, size: Int64, mtime: Date)] = []
+        var total: Int64 = 0
+        for url in urls where !url.hasDirectoryPath {
+            let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = Int64(vals?.fileSize ?? 0)
+            let mtime = vals?.contentModificationDate ?? .distantPast
+            entries.append((url, size, mtime))
+            total += size
+        }
+        guard total > maxBytes else { return }
+        let target = Int64(Double(maxBytes) * 0.85)
+        entries.sort { $0.mtime < $1.mtime }
+        for entry in entries {
+            guard total > target else { break }
+            if (try? fm.removeItem(at: entry.url)) != nil {
+                total -= entry.size
+            }
+        }
+    }
+
+    private func acquireSlot() async -> Bool {
+        guard !Task.isCancelled else { return false }
         while activeDownloads >= maxConcurrentDownloads {
-            await withCheckedContinuation { continuation in
-                waiters.append(continuation)
+            let waiterID = UUID()
+            let granted = await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    if Task.isCancelled {
+                        continuation.resume(returning: false)
+                        return
+                    }
+                    waiters[waiterID] = continuation
+                    waiterOrder.append(waiterID)
+                }
+            } onCancel: {
+                Task { await self.cancelWaiter(id: waiterID) }
+            }
+            if !granted || Task.isCancelled {
+                return false
             }
         }
         activeDownloads += 1
+        return true
+    }
+
+    private func cancelWaiter(id: UUID) {
+        waiterOrder.removeAll { $0 == id }
+        waiters.removeValue(forKey: id)?.resume(returning: false)
     }
 
     private func releaseSlot() {
         activeDownloads = max(0, activeDownloads - 1)
-        if !waiters.isEmpty {
-            waiters.removeFirst().resume()
+        while !waiterOrder.isEmpty {
+            let nextID = waiterOrder.removeFirst()
+            if let cont = waiters.removeValue(forKey: nextID) {
+                cont.resume(returning: true)
+                return
+            }
         }
     }
 
-    private func cacheKey(for item: RemoteItem, profileID: UUID, maxPixel: CGFloat) -> String {
+    private func cacheKey(for item: RemoteItem, profileID: UUID, maxPixel: Int) -> String {
         let modifiedEpoch = Int(item.modified?.timeIntervalSince1970 ?? 0)
-        let raw = "\(profileID.uuidString)|\(item.path)|\(item.size)|\(modifiedEpoch)|\(Int(maxPixel))"
+        let raw = "\(profileID.uuidString)|\(item.path)|\(item.size)|\(modifiedEpoch)|\(maxPixel)"
         let digest = SHA256.hash(data: Data(raw.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
     private func diskURL(for key: String) -> URL {
         cacheDirectory.appendingPathComponent("\(key).jpg")
-    }
-
-    private func loadFromDisk(key: String) -> UIImage? {
-        let url = diskURL(for: key)
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return UIImage(data: data)
-    }
-
-    private func saveToDisk(data: Data, key: String) {
-        let directory = cacheDirectory
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try? data.write(to: diskURL(for: key), options: .atomic)
     }
 }

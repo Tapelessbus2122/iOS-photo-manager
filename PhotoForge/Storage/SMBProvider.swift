@@ -101,8 +101,12 @@ final class SMBProvider: RemoteProvider, @unchecked Sendable {
         guard let share else { throw RemoteError.notFound(path) }
         let manager = try await shareManager(for: share)
         try? FileManager.default.removeItem(at: localURL)
+        let throttle = ProgressThrottle()
         try await manager.downloadItem(atPath: inner, to: localURL) { received, total in
-            progress(total > 0 ? min(1, Double(received) / Double(total)) : 0)
+            let fraction = total > 0 ? min(1, Double(received) / Double(total)) : 0
+            if throttle.shouldEmit(fraction) {
+                progress(fraction)
+            }
             return true
         }
         progress(1)
@@ -133,8 +137,12 @@ final class SMBProvider: RemoteProvider, @unchecked Sendable {
         guard let share else { throw RemoteError.connection("choose a share first") }
         let manager = try await shareManager(for: share)
         let total = (try? FileManager.default.attributesOfItem(atPath: localURL.path)[.size] as? NSNumber)?.doubleValue ?? 0
+        let throttle = ProgressThrottle()
         try await manager.uploadItem(at: localURL, toPath: inner) { written in
-            progress(total > 0 ? min(1, Double(written) / total) : 0)
+            let fraction = total > 0 ? min(1, Double(written) / total) : 0
+            if throttle.shouldEmit(fraction) {
+                progress(fraction)
+            }
             return true
         }
         progress(1)
@@ -153,6 +161,7 @@ final class SMBProvider: RemoteProvider, @unchecked Sendable {
         defer { try? handle.close() }
         try handle.seek(toOffset: UInt64(offset))
 
+        let throttle = ProgressThrottle()
         var currentOffset = offset
         let chunkSize = 512 * 1024
         while true {
@@ -161,7 +170,10 @@ final class SMBProvider: RemoteProvider, @unchecked Sendable {
             try await manager.append(data: chunk, toPath: inner, offset: currentOffset) { _ in true }
             currentOffset += Int64(chunk.count)
             if total > 0 {
-                progress(min(1, Double(currentOffset) / total))
+                let fraction = min(1, Double(currentOffset) / total)
+                if throttle.shouldEmit(fraction) {
+                    progress(fraction)
+                }
             }
         }
         progress(1)

@@ -62,16 +62,22 @@ enum JobWidgetSnapshotStore {
         return "group.\(baseBundleID)"
     }
 
-    private static var containerSnapshotURL: URL? {
+    private static let cachedContainerSnapshotURL: URL? = {
         guard let groupID = resolvedAppGroupIdentifier,
               let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID) else {
             return nil
         }
         return container.appendingPathComponent("widget-snapshot.json")
-    }
+    }()
+
+    private static let stateLock = NSLock()
+    private static let writeQueue = DispatchQueue(label: "com.tapelessbus.photoforge.widget-snapshot", qos: .utility)
+    private static var pendingSnapshot: JobWidgetSnapshot?
+    private static var pendingReloadTimelines = false
+    private static var isWriteScheduled = false
 
     static func read() -> JobWidgetSnapshot? {
-        guard let url = containerSnapshotURL,
+        guard let url = cachedContainerSnapshotURL,
               let data = try? Data(contentsOf: url) else {
             return nil
         }
@@ -80,16 +86,55 @@ enum JobWidgetSnapshotStore {
         return try? decoder.decode(JobWidgetSnapshot.self, from: data)
     }
 
-    static func write(_ snapshot: JobWidgetSnapshot) {
-        if let url = containerSnapshotURL {
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            if let data = try? encoder.encode(snapshot) {
-                try? data.write(to: url, options: .atomic)
-            }
+    static func write(_ snapshot: JobWidgetSnapshot, reloadTimelines: Bool = true) {
+        let shouldSchedule: Bool
+        stateLock.lock()
+        pendingSnapshot = snapshot
+        if reloadTimelines {
+            pendingReloadTimelines = true
         }
-        #if canImport(WidgetKit)
-        WidgetCenter.shared.reloadAllTimelines()
-        #endif
+        if !isWriteScheduled {
+            isWriteScheduled = true
+            shouldSchedule = true
+        } else {
+            shouldSchedule = false
+        }
+        stateLock.unlock()
+
+        guard shouldSchedule else { return }
+        writeQueue.async {
+            flushPendingWrite()
+        }
+    }
+
+    private static func flushPendingWrite() {
+        while true {
+            let nextSnapshot: JobWidgetSnapshot?
+            let shouldReload: Bool
+            stateLock.lock()
+            nextSnapshot = pendingSnapshot
+            shouldReload = pendingReloadTimelines
+            pendingSnapshot = nil
+            pendingReloadTimelines = false
+            if nextSnapshot == nil {
+                isWriteScheduled = false
+                stateLock.unlock()
+                return
+            }
+            stateLock.unlock()
+
+            if let snapshot = nextSnapshot, let url = cachedContainerSnapshotURL {
+                let encoder = JSONEncoder()
+                encoder.dateEncodingStrategy = .iso8601
+                if let data = try? encoder.encode(snapshot) {
+                    try? data.write(to: url, options: .atomic)
+                }
+            }
+            #if canImport(WidgetKit)
+            if shouldReload {
+                WidgetCenter.shared.reloadAllTimelines()
+            }
+            #endif
+        }
     }
 }

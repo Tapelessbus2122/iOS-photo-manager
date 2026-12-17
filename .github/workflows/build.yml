@@ -19,7 +19,7 @@ permissions:
   actions: read
 
 env:
-  VERSION: "1.17.3"
+  VERSION: "1.18.0"
 
 jobs:
   check:
@@ -291,13 +291,11 @@ jobs:
 
             **Install:** the IPA is not code signed. Sideload it with AltStore, Sideloadly or Xcode using your own Apple ID, or sign it with your team before installing. In LiveContainer, turn on "Fix File Picker" (and leave "(Legacy) Fix File Picker" off) in PhotoForge's settings so external drives can be added.
 
-            **What's new in v1.17.3**
-            - Optional Android preview hub: receive photos on Android, extract embedded JPEG thumbnails/review images, and browse lightweight previews on iPhone/iPad without downloading every RAW original.
-            - Automatic preview refresh while PhotoForge is open, plus a Manual Refresh Only setting; no continuous background-update promise.
-            - Download selected originals or 4★+ keepers through the existing size-verified, collision-safe Inbox importer, with a working receipt-sync retry path.
-            - Sync workflows, Gear Locker items, packing checklists, custom templates/catalog entries, and battery state across devices with causal conflict resolution and persistent deletion tombstones.
-            - Built-in gear catalog edits, resets, deletions, and restores now synchronize consistently.
-            - Includes v1.17.2's clearer NIOSSH/SFTP connection diagnostics.
+            **What's new in v1.18.0**
+            - App-wide performance and power optimizations across background jobs, networking, Catalog Sync, Core ML denoising, `.cube` LUTs, storage/indexing, culling, image analysis, and SwiftUI rendering (idle polling & connection shutdown on background, throttled UI progress updates, vectorized tile blending with instant strength reblend, faster `.cube` LUT parsing/caching, `F_NOCACHE` streaming SHA-256 hashing, bounded concurrent burst/EXIF analysis, selective histogram/clipping/focus-peaking overlays, coalesced annotation persistence, and off-MainActor embedded-first preview decoding).
+            - Shoot Health monitor & safe Android camera bridge auto-recovery (health status tracking, alert journal, retry scheduling, and routine-check stability).
+            - Checklist-aware energy and battery planner.
+            - Includes v1.17.3's optional Android preview hub and causal cross-device sync for workflows, Gear Locker, checklists, templates, and battery state.
 
             **Contents**
             - Batch RAW → 16-bit linear DNG denoise using TreeNetDenoise, Light, SuperLight and Heavy (Core ML, on-device)
@@ -360,5 +358,7 @@ jobs:
             - Workflow Power-Ups: conditional branching edges (rating, RAW-only, ISO, reject filters), live 1-photo Dry-Run Preview (zero disk writes, before/after toggle & step trace), and shareable `.pfworkflow` import/export with Open-In support
             - Android Camera Bridge: recursively import new/changed photos from the lightweight Android FTP receiver into Files → Inbox, with hidden-partial filtering, size verification, collision-safe destinations, persistent duplicate detection, and retryable import receipts for conservative Android cleanup
             - Android FTP timestamp compatibility: MLSD modify values with whole or fractional seconds are accepted in UTC, enabling reliable import identity and cleanup receipts
+            - Optional Android preview hub (auto/manual preview refresh and direct Inbox download of selected originals or 4★+ keepers with receipt-sync retry) and causal cross-device sync for workflows, Gear Locker items, checklists, templates, and battery state
+            - Shoot Health monitor with safe Android bridge auto-recovery, checklist-aware energy and battery planner, and app-wide performance and power optimizations across background jobs, networking, Catalog Sync, Core ML denoising, LUTs, culling, analysis, and SwiftUI rendering
 
 

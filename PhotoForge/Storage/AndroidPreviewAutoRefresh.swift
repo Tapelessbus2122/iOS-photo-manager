@@ -137,15 +137,22 @@ final class AndroidPreviewAutoRefreshController: ObservableObject {
         automaticTask?.cancel()
         automaticTask = nil
         guard isApplicationActive, preferences.isEnabled, !preferences.manualRefreshOnly,
-              !isHealthRecoveryManaged else { return }
+              !isHealthRecoveryManaged, !preferences.enabledServerIDs.isEmpty else { return }
 
         automaticTask = Task { @MainActor [weak self] in
             guard let self else { return }
             while !Task.isCancelled, isApplicationActive,
-                  preferences.isEnabled, !preferences.manualRefreshOnly {
+                  preferences.isEnabled, !preferences.manualRefreshOnly,
+                  !preferences.enabledServerIDs.isEmpty {
                 await refreshEligibleServers()
+                let effectiveInterval: TimeInterval
+                if automaticInterval >= 1.0 && ProcessInfo.processInfo.isLowPowerModeEnabled {
+                    effectiveInterval = automaticInterval * 2.0
+                } else {
+                    effectiveInterval = automaticInterval
+                }
                 do {
-                    try await Task.sleep(nanoseconds: UInt64(max(0.01, automaticInterval) * 1_000_000_000))
+                    try await Task.sleep(nanoseconds: UInt64(max(0.01, effectiveInterval) * 1_000_000_000))
                 } catch {
                     return
                 }

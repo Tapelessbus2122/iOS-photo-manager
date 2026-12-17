@@ -57,11 +57,11 @@ final class ShootHealthNotificationManager: ShootHealthNotifying {
     private let center: UNUserNotificationCenter
 
     init(
-        preferences: ShootHealthPreferenceStore = .shared,
+        preferences: ShootHealthPreferenceStore? = nil,
         journal: ShootHealthAlertJournal? = nil,
         center: UNUserNotificationCenter = .current()
     ) {
-        self.preferences = preferences
+        self.preferences = preferences ?? .shared
         self.journal = journal ?? ShootHealthAlertJournal()
         self.center = center
     }
@@ -69,6 +69,7 @@ final class ShootHealthNotificationManager: ShootHealthNotifying {
     func notify(_ issue: ShootHealthAlertIssue) {
         guard preferences.preferences.alertsEnabled else { return }
         if issue.kind == .recovered {
+            guard journal.contains(issue.key) else { return }
             journal.remove { $0 == issue.key }
             center.removeDeliveredNotifications(withIdentifiers: ["photoforge-health-\(issue.key)"])
             return

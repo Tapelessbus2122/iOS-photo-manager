@@ -45,10 +45,19 @@ enum RawDecoderError: LocalizedError {
 }
 
 enum RawDecoder {
+    private static let exifDateLock = NSLock()
+    private static let exifDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        return formatter
+    }()
+
     /// Neutral settings: leave the decode as close to scene-referred data as
     /// Apple allows, with all of Core Image's look controls disabled.
     static func makeFilter(url: URL) throws -> CIRAWFilter {
-        let filter = CIRAWFilter(imageURL: url) ?? (try? Data(contentsOf: url)).flatMap { CIRAWFilter(imageData: $0) }
+        let filter = CIRAWFilter(imageURL: url)
+            ?? (try? Data(contentsOf: url, options: .mappedIfSafe)).flatMap { CIRAWFilter(imageData: $0) }
         guard let filter else { throw RawDecoderError.unreadable(url) }
         filter.isDraftModeEnabled = false
         filter.isLensCorrectionEnabled = false
@@ -73,8 +82,9 @@ enum RawDecoder {
             throw RawDecoderError.noImage(url)
         }
 
-        let props = (try? CGImageSourceCreateWithURL(url as CFURL, nil)).flatMap {
-            CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any]
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        let props = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary).flatMap {
+            CGImageSourceCopyPropertiesAtIndex($0, 0, sourceOptions as CFDictionary) as? [CFString: Any]
         } ?? [:]
 
         let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
@@ -88,9 +98,14 @@ enum RawDecoder {
         let model = (tiff[kCGImagePropertyTIFFModel] as? String) ?? "Unknown"
         let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value ?? 1
         let date = exif[kCGImagePropertyExifDateTimeOriginal] as? String
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
-        let captureDate = date.flatMap { formatter.date(from: $0) }
+        let captureDate: Date?
+        if let date {
+            exifDateLock.lock()
+            captureDate = exifDateFormatter.date(from: date)
+            exifDateLock.unlock()
+        } else {
+            captureDate = nil
+        }
 
         let exposureTime = (exif[kCGImagePropertyExifExposureTime] as? NSNumber)?.doubleValue
         let fNumber = (exif[kCGImagePropertyExifFNumber] as? NSNumber)?.doubleValue
@@ -139,6 +154,18 @@ enum RawDecoder {
             gpsAltitude: gpsAltitude
         )
     }
+
+    static let srgbSpace: CGColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+    static let sharedGPUContext: CIContext = makeContext(softwareRenderer: false)
+
+    static let sharedCPUContext: CIContext = makeContext(softwareRenderer: true)
+
+    static let linearToSRGBDisplayContext: CIContext = CIContext(options: [
+        .workingColorSpace: linearSpace,
+        .outputColorSpace: srgbSpace,
+        .cacheIntermediates: false,
+    ])
 
     /// Linear Rec.2020 working space, half float, no intermediate caching so
     /// large tiles do not pile up in memory.

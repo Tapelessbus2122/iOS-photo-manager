@@ -231,14 +231,12 @@ private struct DrivePhotoThumbnail: View {
             _ = try ExternalDriveStore.shared.beginAccess(drive)
             defer { ExternalDriveStore.shared.endAccess(drive) }
             let url = try LocalStore.localURL(path: item.path, in: .external(drive))
-            let image = try await Task.detached(priority: .utility) {
-                guard let thumbnail = Thumbnails.load(url: url, maxPixel: 360) else {
-                    throw CocoaError(.fileReadCorruptFile)
-                }
-                return thumbnail
-            }.value
+            let thumbnail = await ThumbnailDiskCache.shared.loadAsync(url: url, maxPixel: 360)
             guard !Task.isCancelled else { return }
-            self.image = image
+            guard let thumbnail else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            self.image = thumbnail
             errorText = nil
         } catch {
             guard !Task.isCancelled else { return }

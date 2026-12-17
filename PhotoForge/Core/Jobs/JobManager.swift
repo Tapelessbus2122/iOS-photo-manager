@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftUI
 
@@ -78,7 +79,9 @@ final class JobManager: ObservableObject {
             if let data = try? JSONEncoder().encode(guardRails) {
                 defaults.set(data, forKey: DefaultsKeys.guardRails)
             }
-            refreshLiveActivity()
+            syncCPUHeavyPauseFlag()
+            notifyPauseWaiters()
+            refreshLiveActivity(reloadWidgetTimelines: false)
         }
     }
 
@@ -92,6 +95,10 @@ final class JobManager: ObservableObject {
     private var payloadResumers: [BackgroundJobKind: BackgroundJobPayloadResumer] = [:]
     private var runningTasks: [UUID: Task<Void, Never>] = [:]
     private var handles: [UUID: BackgroundTaskHandle] = [:]
+    private var lastProgressPublishAt: [UUID: CFAbsoluteTime] = [:]
+    private var lastLiveActivitySyncAt: CFAbsoluteTime = 0
+    private var pauseWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private var conditionCancellables: Set<AnyCancellable> = []
 
     init(
         store: BackgroundJobStore = BackgroundJobStore(),
@@ -121,7 +128,34 @@ final class JobManager: ObservableObject {
         }
 
         self.records = store.reconcileInterruptedOnLaunch()
-        refreshLiveActivity()
+        syncCPUHeavyPauseFlag()
+        conditionMonitor.$snapshot
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncCPUHeavyPauseFlag()
+                    self?.notifyPauseWaiters()
+                }
+            }
+            .store(in: &conditionCancellables)
+        conditionMonitor.$isBackgrounded
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncCPUHeavyPauseFlag()
+                    self?.notifyPauseWaiters()
+                }
+            }
+            .store(in: &conditionCancellables)
+        refreshLiveActivity(reloadWidgetTimelines: false)
+    }
+
+    private func syncCPUHeavyPauseFlag() {
+        let shouldPause = JobGuardRailEvaluator.pauseReason(
+            for: .denoise,
+            snapshot: conditionMonitor.snapshot,
+            settings: guardRails,
+            isBackgrounded: conditionMonitor.isBackgrounded
+        ) != nil
+        AppRuntimeState.shared.shouldPauseCPUHeavyWork = shouldPause
     }
 
     // MARK: - Derived Collections
@@ -213,28 +247,59 @@ final class JobManager: ObservableObject {
         checkpointData: Data? = nil
     ) {
         guard let index = records.firstIndex(where: { $0.id == jobID }) else { return }
-        records[index].progress = min(max(fraction, 0), 1)
+        let existing = records[index]
+        let clamped = min(max(fraction, 0), 1)
+
+        var updated = existing
+        updated.progress = clamped
         if let completedItems {
-            records[index].completedItems = completedItems
+            updated.completedItems = completedItems
         }
         if let totalItems {
-            records[index].totalItems = totalItems
+            updated.totalItems = totalItems
         }
         if let subtitle {
-            records[index].subtitle = subtitle
+            updated.subtitle = subtitle
         }
         if let cpuFallbackActive {
-            records[index].isBackgroundComputeFallbackActive = cpuFallbackActive
+            updated.isBackgroundComputeFallbackActive = cpuFallbackActive
         }
         if let checkpointData {
-            records[index].checkpointData = checkpointData
+            updated.checkpointData = checkpointData
+        }
+
+        let discreteChanged = updated.completedItems != existing.completedItems
+            || updated.totalItems != existing.totalItems
+            || updated.subtitle != existing.subtitle
+            || updated.isBackgroundComputeFallbackActive != existing.isBackgroundComputeFallbackActive
+            || checkpointData != nil
+            || clamped <= 0.001
+            || clamped >= 0.999
+
+        let now = CFAbsoluteTimeGetCurrent()
+        let lastPublished = lastProgressPublishAt[jobID] ?? 0
+        let progressDelta = abs(clamped - existing.progress)
+
+        guard discreteChanged || (now - lastPublished) >= 0.20 || progressDelta >= 0.02 else {
+            return
+        }
+
+        if updated == existing && checkpointData == nil {
+            return
+        }
+
+        lastProgressPublishAt[jobID] = now
+        records[index] = updated
+        if checkpointData != nil {
             store.save(records)
         }
         handles[jobID]?.reportProgress(
-            fraction: records[index].progress,
-            subtitle: records[index].subtitle
+            fraction: updated.progress,
+            subtitle: updated.subtitle
         )
-        refreshLiveActivity()
+        if checkpointData != nil || clamped >= 0.999 || (now - lastLiveActivitySyncAt) >= 1.5 {
+            refreshLiveActivity(reloadWidgetTimelines: false)
+        }
     }
 
     func currentPauseReason(for jobID: UUID, requiresNetworkOverride: Bool? = nil) -> JobPauseReason? {
@@ -258,20 +323,75 @@ final class JobManager: ObservableObject {
             guard let reason = currentPauseReason(for: jobID, requiresNetworkOverride: requiresNetworkOverride) else {
                 if let index = records.firstIndex(where: { $0.id == jobID }),
                    records[index].state == .paused {
-                    records[index].state = .running
-                    records[index].pauseReason = nil
+                    var updated = records[index]
+                    updated.state = .running
+                    updated.pauseReason = nil
+                    records[index] = updated
                     persistAndRefresh()
                 }
                 return
             }
             if let index = records.firstIndex(where: { $0.id == jobID }) {
                 if records[index].state != .paused || records[index].pauseReason != reason {
-                    records[index].state = .paused
-                    records[index].pauseReason = reason
+                    var updated = records[index]
+                    updated.state = .paused
+                    updated.pauseReason = reason
+                    records[index] = updated
                     persistAndRefresh()
                 }
             }
-            try await Task.sleep(nanoseconds: 1_000_000_000)
+            await waitForPauseConditionOrTimeout(timeoutSeconds: 15.0)
+        }
+    }
+
+    private func waitForPauseConditionOrTimeout(timeoutSeconds: Double) async {
+        guard !Task.isCancelled else { return }
+        let waiterID = UUID()
+        let monitor = self.conditionMonitor
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                await monitor.waitForConditionChange()
+            }
+            group.addTask { @MainActor [weak self] in
+                await self?.waitForGuardRailChange(id: waiterID)
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(max(0.5, timeoutSeconds) * 1_000_000_000))
+            }
+            _ = await group.next()
+            group.cancelAll()
+        }
+    }
+
+    private func waitForGuardRailChange(id: UUID) async {
+        guard !Task.isCancelled else { return }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if Task.isCancelled {
+                    continuation.resume()
+                    return
+                }
+                pauseWaiters[id] = continuation
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelPauseWaiter(id)
+            }
+        }
+    }
+
+    private func notifyPauseWaiters() {
+        guard !pauseWaiters.isEmpty else { return }
+        let waiters = Array(pauseWaiters.values)
+        pauseWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
+    private func cancelPauseWaiter(_ id: UUID) {
+        if let waiter = pauseWaiters.removeValue(forKey: id) {
+            waiter.resume()
         }
     }
 
@@ -282,11 +402,15 @@ final class JobManager: ObservableObject {
         runningTasks[jobID]?.cancel()
         runningTasks.removeValue(forKey: jobID)
         executors.removeValue(forKey: jobID)
+        lastProgressPublishAt.removeValue(forKey: jobID)
+        notifyPauseWaiters()
         if let index = records.firstIndex(where: { $0.id == jobID }) {
-            records[index].state = .cancelled
-            records[index].pauseReason = nil
-            records[index].finishedAt = Date()
-            records[index].isBackgroundComputeFallbackActive = false
+            var updated = records[index]
+            updated.state = .cancelled
+            updated.pauseReason = nil
+            updated.finishedAt = Date()
+            updated.isBackgroundComputeFallbackActive = false
+            records[index] = updated
             persistAndRefresh()
         }
         scheduleNextJobs()
@@ -412,7 +536,7 @@ final class JobManager: ObservableObject {
                     }
                 }
                 let captured = await outcomeBox.get()
-                await self.completeJob(
+                self.completeJob(
                     jobID: jobID,
                     outcome: result.expired ? .interrupted : (captured ?? (result.succeeded ? .finished() : .failed("Background task did not complete.")))
                 )
@@ -421,7 +545,7 @@ final class JobManager: ObservableObject {
                 self.handles[jobID] = handle
                 let ctx = self.makeExecutionContext(jobID: jobID, handle: handle)
                 let outcome = await executor(ctx)
-                await self.completeJob(jobID: jobID, outcome: outcome)
+                self.completeJob(jobID: jobID, outcome: outcome)
             }
         }
 
@@ -466,44 +590,49 @@ final class JobManager: ObservableObject {
         runningTasks.removeValue(forKey: jobID)
         handles.removeValue(forKey: jobID)
         executors.removeValue(forKey: jobID)
+        lastProgressPublishAt.removeValue(forKey: jobID)
+        notifyPauseWaiters()
 
         if let index = records.firstIndex(where: { $0.id == jobID }) {
+            let existing = records[index]
             let finalOutcome: BackgroundJobOutcome
-            if records[index].state == .cancelled {
+            if existing.state == .cancelled {
                 finalOutcome = .cancelled
             } else {
                 finalOutcome = outcome
             }
 
-            records[index].pauseReason = nil
-            records[index].isBackgroundComputeFallbackActive = false
+            var updated = existing
+            updated.pauseReason = nil
+            updated.isBackgroundComputeFallbackActive = false
 
             switch finalOutcome {
             case .finished(let subtitle):
-                records[index].state = .finished
-                records[index].progress = 1.0
+                updated.state = .finished
+                updated.progress = 1.0
                 if let subtitle {
-                    records[index].subtitle = subtitle
+                    updated.subtitle = subtitle
                 }
-                records[index].finishedAt = Date()
+                updated.finishedAt = Date()
             case .needsAttention(let message):
-                records[index].state = .needsAttention
-                records[index].needsAttentionMessage = message
-                records[index].finishedAt = Date()
+                updated.state = .needsAttention
+                updated.needsAttentionMessage = message
+                updated.finishedAt = Date()
             case .failed(let message):
-                records[index].state = .failed
-                records[index].errorMessage = message
-                records[index].finishedAt = Date()
+                updated.state = .failed
+                updated.errorMessage = message
+                updated.finishedAt = Date()
             case .cancelled:
-                records[index].state = .cancelled
-                records[index].finishedAt = Date()
+                updated.state = .cancelled
+                updated.finishedAt = Date()
             case .interrupted:
-                records[index].state = .interrupted
-                records[index].subtitle = "Interrupted — tap Resume to continue"
+                updated.state = .interrupted
+                updated.subtitle = "Interrupted — tap Resume to continue"
             }
 
+            records[index] = updated
             if notifyOnCompletion {
-                JobNotificationManager.shared.notifyJobCompleted(records[index], settings: guardRails)
+                JobNotificationManager.shared.notifyJobCompleted(updated, settings: guardRails)
             }
             persistAndRefresh()
         }
@@ -513,10 +642,11 @@ final class JobManager: ObservableObject {
 
     private func persistAndRefresh() {
         store.save(records)
-        refreshLiveActivity()
+        refreshLiveActivity(reloadWidgetTimelines: true)
     }
 
-    private func refreshLiveActivity() {
+    private func refreshLiveActivity(reloadWidgetTimelines: Bool = true) {
+        lastLiveActivitySyncAt = CFAbsoluteTimeGetCurrent()
         let lastHistory = TransferHistoryStore.shared.entries.first
         let summary = lastHistory.map { "\($0.kind.title): \($0.filesTransferred) files" }
         JobLiveActivityController.shared.sync(
@@ -524,7 +654,8 @@ final class JobManager: ObservableObject {
             settings: guardRails,
             lastBackupSummary: summary,
             lastBackupAt: lastHistory?.finishedAt,
-            lastSyncAt: nil
+            lastSyncAt: nil,
+            reloadWidgetTimelines: reloadWidgetTimelines
         )
     }
 }

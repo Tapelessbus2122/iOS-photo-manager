@@ -37,6 +37,8 @@ final class SFTPProvider: RemoteProvider, @unchecked Sendable {
     private let sshPrivateKey: String
     private let operationLock = SFTPAsyncLock()
     private var sshClient: SSHClient?
+    private var sftpClient: SFTPClient?
+    private let allocator = ByteBufferAllocator()
 
     init(profile: ServerProfile, password: String, sshPrivateKey: String = "") {
         self.profile = profile
@@ -77,10 +79,14 @@ final class SFTPProvider: RemoteProvider, @unchecked Sendable {
 
     func disconnect() async {
         try? await withExclusiveAccess {
+            if let sftpClient {
+                try? await sftpClient.close()
+                self.sftpClient = nil
+            }
             if let sshClient {
                 try? await sshClient.close()
+                self.sshClient = nil
             }
-            sshClient = nil
         }
     }
 
@@ -101,11 +107,43 @@ final class SFTPProvider: RemoteProvider, @unchecked Sendable {
     ) async throws -> T {
         try await withExclusiveAccess {
             try await connectUnlocked()
-            guard let sshClient else {
+            guard let activeSSH = sshClient else {
                 throw RemoteError.connection("SSH session is unavailable")
             }
-            return try await sshClient.withSFTP { sftp in
-                try await operation(sftp)
+
+            let activeSFTP: SFTPClient
+            if let existing = sftpClient, existing.isActive {
+                activeSFTP = existing
+            } else {
+                if let stale = sftpClient {
+                    sftpClient = nil
+                    try? await stale.close()
+                }
+                do {
+                    let opened = try await activeSSH.openSFTP()
+                    sftpClient = opened
+                    activeSFTP = opened
+                } catch {
+                    try? await activeSSH.close()
+                    sshClient = nil
+                    try await connectUnlocked()
+                    guard let refreshedSSH = sshClient else {
+                        throw RemoteError.connection("SSH session is unavailable")
+                    }
+                    let opened = try await refreshedSSH.openSFTP()
+                    sftpClient = opened
+                    activeSFTP = opened
+                }
+            }
+
+            do {
+                return try await operation(activeSFTP)
+            } catch {
+                if !activeSFTP.isActive {
+                    sftpClient = nil
+                    try? await activeSFTP.close()
+                }
+                throw error
             }
         }
     }
@@ -144,6 +182,7 @@ final class SFTPProvider: RemoteProvider, @unchecked Sendable {
 
     func download(path: String, to localURL: URL, progress: @escaping @Sendable (Double) -> Void) async throws {
         try await withSFTP { sftp in
+            let throttle = ProgressThrottle()
             let attributes = try await sftp.getAttributes(at: path)
             let total = attributes.size
             let remoteFile = try await sftp.openFile(filePath: path, flags: .read)
@@ -161,14 +200,70 @@ final class SFTPProvider: RemoteProvider, @unchecked Sendable {
                 let localFile = try FileHandle(forWritingTo: localURL)
                 do {
                     var offset: UInt64 = 0
-                    while true {
-                        let buffer = try await remoteFile.read(from: offset, length: 1 << 16)
-                        let chunk = Data(buffer.readableBytesView)
-                        guard !chunk.isEmpty else { break }
-                        try localFile.write(contentsOf: chunk)
-                        offset += UInt64(chunk.count)
-                        if let total, total > 0 {
-                            progress(min(1, Double(offset) / Double(total)))
+                    var reachedEOF = false
+                    if let total, total > 32_000 {
+                        let chunkSize: UInt32 = 32_000
+                        let maxInFlight = 6
+                        var usePipelining = true
+                        while usePipelining && !reachedEOF && offset < total {
+                            var requests: [(Int, UInt64, UInt32)] = []
+                            var waveOffset = offset
+                            for idx in 0..<maxInFlight where waveOffset < total {
+                                let remaining = total - waveOffset
+                                let reqLen = UInt32(min(UInt64(chunkSize), remaining))
+                                requests.append((idx, waveOffset, reqLen))
+                                waveOffset += UInt64(reqLen)
+                            }
+                            guard !requests.isEmpty else { break }
+
+                            let waveResults = try await withThrowingTaskGroup(of: (Int, UInt32, Data).self) { group in
+                                for (idx, reqOffset, reqLen) in requests {
+                                    group.addTask {
+                                        let buffer = try await remoteFile.read(from: reqOffset, length: reqLen)
+                                        return (idx, reqLen, Data(buffer.readableBytesView))
+                                    }
+                                }
+                                var collected: [(Int, UInt32, Data)] = []
+                                collected.reserveCapacity(requests.count)
+                                for try await item in group {
+                                    collected.append(item)
+                                }
+                                return collected.sorted { $0.0 < $1.0 }
+                            }
+
+                            for (_, reqLen, chunk) in waveResults {
+                                if chunk.isEmpty {
+                                    reachedEOF = true
+                                    usePipelining = false
+                                    break
+                                }
+                                try localFile.write(contentsOf: chunk)
+                                offset += UInt64(chunk.count)
+                                let fraction = min(1, Double(offset) / Double(total))
+                                if throttle.shouldEmit(fraction) {
+                                    progress(fraction)
+                                }
+                                if chunk.count < Int(reqLen) {
+                                    usePipelining = false
+                                    break
+                                }
+                            }
+                        }
+                    }
+
+                    if !reachedEOF {
+                        while true {
+                            let buffer = try await remoteFile.read(from: offset, length: 1 << 16)
+                            let chunk = Data(buffer.readableBytesView)
+                            guard !chunk.isEmpty else { break }
+                            try localFile.write(contentsOf: chunk)
+                            offset += UInt64(chunk.count)
+                            if let total, total > 0 {
+                                let fraction = min(1, Double(offset) / Double(total))
+                                if throttle.shouldEmit(fraction) {
+                                    progress(fraction)
+                                }
+                            }
                         }
                     }
                     try localFile.close()
@@ -227,7 +322,9 @@ final class SFTPProvider: RemoteProvider, @unchecked Sendable {
     }
 
     func uploadResuming(localURL: URL, to path: String, offset: Int64, progress: @escaping @Sendable (Double) -> Void) async throws {
+        let allocator = self.allocator
         try await withSFTP { sftp in
+            let throttle = ProgressThrottle()
             let attributes = try FileManager.default.attributesOfItem(atPath: localURL.path)
             let total = max(0, (attributes[.size] as? NSNumber)?.int64Value ?? 0)
             let startOffset = max(0, offset)
@@ -240,16 +337,45 @@ final class SFTPProvider: RemoteProvider, @unchecked Sendable {
                     flags: flags
                 )
                 do {
-                    var currentOffset = UInt64(startOffset)
-                    while true {
-                        let chunk = try localFile.read(upToCount: 1 << 16) ?? Data()
-                        guard !chunk.isEmpty else { break }
-                        var buffer = ByteBufferAllocator().buffer(capacity: chunk.count)
-                        buffer.writeBytes(chunk)
-                        try await remoteFile.write(buffer, at: currentOffset)
-                        currentOffset += UInt64(chunk.count)
-                        if total > 0 {
-                            progress(min(1, Double(currentOffset) / Double(total)))
+                    let sliceSize = 32_000
+                    let maxInFlight = 6
+                    var readOffset = UInt64(startOffset)
+                    var completedBytes = UInt64(startOffset)
+                    var inFlight = 0
+                    var reachedEOF = false
+
+                    try await withThrowingTaskGroup(of: UInt64.self) { group in
+                        func enqueueUpToLimit() throws {
+                            while !reachedEOF && inFlight < maxInFlight {
+                                let chunk = try localFile.read(upToCount: sliceSize) ?? Data()
+                                if chunk.isEmpty {
+                                    reachedEOF = true
+                                    break
+                                }
+                                let writeOffset = readOffset
+                                readOffset += UInt64(chunk.count)
+                                let chunkLength = UInt64(chunk.count)
+                                var buffer = allocator.buffer(capacity: chunk.count)
+                                buffer.writeBytes(chunk)
+                                inFlight += 1
+                                group.addTask {
+                                    try await remoteFile.write(buffer, at: writeOffset)
+                                    return chunkLength
+                                }
+                            }
+                        }
+
+                        try enqueueUpToLimit()
+                        while let finishedLength = try await group.next() {
+                            inFlight -= 1
+                            completedBytes += finishedLength
+                            if total > 0 {
+                                let fraction = min(1, Double(completedBytes) / Double(total))
+                                if throttle.shouldEmit(fraction) {
+                                    progress(fraction)
+                                }
+                            }
+                            try enqueueUpToLimit()
                         }
                     }
                     try await remoteFile.close()

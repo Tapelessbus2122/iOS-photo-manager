@@ -20,8 +20,8 @@ struct BatchCubeRunResult: Sendable {
     var shareURLs: [URL] = []
 }
 
-@MainActor
 enum BatchCubeRunner {
+    @MainActor
     @discardableResult
     static func startManagedExport(
         spec: BatchCubeExportSpec,
@@ -79,6 +79,64 @@ enum BatchCubeRunner {
         var result = BatchCubeRunResult()
         let total = max(1, spec.items.count)
 
+        let prepared = await MainActor.run {
+            var adjustmentsByID: [String: PhotoAdjustments] = [:]
+            var resolvedLocalURLs: [String: URL] = [:]
+            var acquiredDrives: [UUID: ExternalDrive] = [:]
+            var providersByProfileID: [UUID: RemoteProvider] = [:]
+            var setupErrors: [String: String] = [:]
+
+            for entry in spec.items {
+                if spec.includeExistingEdits, let remote = entry.remoteItem, let loc = entry.location {
+                    adjustmentsByID[entry.id] = PhotoAnnotationStore.annotation(for: remote, in: loc).adjustments
+                }
+                if case .remote(let remoteItem, let location) = entry.sourceKind {
+                    switch location {
+                    case .local:
+                        do {
+                            resolvedLocalURLs[entry.id] = try LocalStore.localURL(path: remoteItem.path, in: .local)
+                        } catch {
+                            setupErrors[entry.id] = error.localizedDescription
+                        }
+                    case .external(let drive):
+                        do {
+                            if acquiredDrives[drive.id] == nil {
+                                _ = try ExternalDriveStore.shared.beginAccess(drive)
+                                acquiredDrives[drive.id] = drive
+                            }
+                            resolvedLocalURLs[entry.id] = try LocalStore.localURL(path: remoteItem.path, in: .external(drive))
+                        } catch {
+                            setupErrors[entry.id] = error.localizedDescription
+                        }
+                    case .server(let profile):
+                        if providersByProfileID[profile.id] == nil {
+                            providersByProfileID[profile.id] = ServerStore.shared.provider(for: profile)
+                        }
+                    }
+                }
+            }
+            return (
+                adjustmentsByID: adjustmentsByID,
+                resolvedLocalURLs: resolvedLocalURLs,
+                acquiredDrives: Array(acquiredDrives.values),
+                providersByProfileID: providersByProfileID,
+                setupErrors: setupErrors
+            )
+        }
+
+        defer {
+            if !prepared.acquiredDrives.isEmpty {
+                let drives = prepared.acquiredDrives
+                Task { @MainActor in
+                    for drive in drives {
+                        ExternalDriveStore.shared.endAccess(drive)
+                    }
+                }
+            }
+        }
+
+        var connectedServerIDs = Set<UUID>()
+
         for (index, entry) in spec.items.enumerated() {
             if Task.isCancelled || jobContext?.taskHandle.isCancelled == true {
                 result.cancelled = true
@@ -95,7 +153,9 @@ enum BatchCubeRunner {
                 }
             }
 
-            onProgress(index, entry.title)
+            await MainActor.run {
+                onProgress(index, entry.title)
+            }
             await jobContext?.updateProgress(
                 Double(index) / Double(total),
                 index,
@@ -105,12 +165,15 @@ enum BatchCubeRunner {
                 nil
             )
 
-            var adjustments: PhotoAdjustments
-            if spec.includeExistingEdits, let remote = entry.remoteItem, let loc = entry.location {
-                adjustments = PhotoAnnotationStore.annotation(for: remote, in: loc).adjustments ?? PhotoAdjustments()
-            } else {
-                adjustments = PhotoAdjustments()
+            if let setupErr = prepared.setupErrors[entry.id] {
+                result.failures.append("\(entry.title): \(setupErr)")
+                await MainActor.run {
+                    onProgress(index + 1, entry.title)
+                }
+                continue
             }
+
+            var adjustments = prepared.adjustmentsByID[entry.id] ?? PhotoAdjustments()
             adjustments.lutID = spec.lutID
             adjustments.lutIntensity = spec.lutIntensity
 
@@ -125,7 +188,6 @@ enum BatchCubeRunner {
                 .appendingPathComponent("PhotoForge-BatchOut-\(UUID().uuidString)")
                 .appendingPathExtension(spec.options.format.fileExtension)
             var downloadedSourceURL: URL?
-            var activeDrive: ExternalDrive?
 
             do {
                 let sourceURL: URL
@@ -134,18 +196,22 @@ enum BatchCubeRunner {
                     sourceURL = url
                 case .remote(let remoteItem, let location):
                     switch location {
-                    case .local:
-                        sourceURL = try LocalStore.localURL(path: remoteItem.path, in: .local)
-                    case .external(let drive):
-                        _ = try ExternalDriveStore.shared.beginAccess(drive)
-                        activeDrive = drive
-                        sourceURL = try LocalStore.localURL(path: remoteItem.path, in: .external(drive))
+                    case .local, .external:
+                        guard let resolved = prepared.resolvedLocalURLs[entry.id] else {
+                            throw RemoteError.connection("Source file path unavailable.")
+                        }
+                        sourceURL = resolved
                     case .server(let profile):
+                        guard let provider = prepared.providersByProfileID[profile.id] else {
+                            throw RemoteError.connection("Server unavailable.")
+                        }
+                        if !connectedServerIDs.contains(profile.id) {
+                            try await provider.connect()
+                            connectedServerIDs.insert(profile.id)
+                        }
                         let tempDL = FileManager.default.temporaryDirectory
                             .appendingPathComponent("PhotoForge-BatchSrc-\(UUID().uuidString)")
                             .appendingPathExtension(entry.fileExtension.lowercased())
-                        let provider = ServerStore.shared.provider(for: profile)
-                        try await provider.connect()
                         try await provider.download(path: remoteItem.path, to: tempDL) { _ in }
                         sourceURL = tempDL
                         downloadedSourceURL = tempDL
@@ -153,16 +219,14 @@ enum BatchCubeRunner {
                 }
 
                 let useCPU = AppRuntimeState.shared.isBackgrounded
-                try await Task.detached(priority: .userInitiated) {
-                    try PhotoAdjustmentRenderer.exportAdjustedImage(
-                        from: sourceURL,
-                        adjustments: adjustments,
-                        options: spec.options,
-                        lutCube: spec.preparedCube,
-                        useCPU: useCPU,
-                        to: renderTempURL
-                    )
-                }.value
+                try PhotoAdjustmentRenderer.exportAdjustedImage(
+                    from: sourceURL,
+                    adjustments: adjustments,
+                    options: spec.options,
+                    lutCube: spec.preparedCube,
+                    useCPU: useCPU,
+                    to: renderTempURL
+                )
 
                 let delivered = try await PhotoExportDelivery.deliverFile(
                     at: renderTempURL,
@@ -177,14 +241,13 @@ enum BatchCubeRunner {
                 result.failures.append("\(entry.title): \(error.localizedDescription)")
             }
 
-            if let activeDrive {
-                ExternalDriveStore.shared.endAccess(activeDrive)
-            }
             if let downloadedSourceURL {
                 try? FileManager.default.removeItem(at: downloadedSourceURL)
             }
             try? FileManager.default.removeItem(at: renderTempURL)
-            onProgress(index + 1, entry.title)
+            await MainActor.run {
+                onProgress(index + 1, entry.title)
+            }
         }
 
         return result

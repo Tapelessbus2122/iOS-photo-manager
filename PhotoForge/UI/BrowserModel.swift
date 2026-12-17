@@ -300,26 +300,53 @@ final class BrowserModel: ObservableObject {
         await refresh()
     }
 
+    private final class BrowserCaptureDateFormatterBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private let exifCaptureDateFormatter: DateFormatter = {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
+            return formatter
+        }()
+        private let folderDateFormatter: DateFormatter = {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "yyyy-MM-dd"
+            return formatter
+        }()
+
+        nonisolated init() {}
+
+        nonisolated func parseExifDate(_ text: String) -> Date? {
+            lock.lock()
+            defer { lock.unlock() }
+            return exifCaptureDateFormatter.date(from: text)
+        }
+
+        nonisolated func formatFolderDate(_ date: Date) -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            return folderDateFormatter.string(from: date)
+        }
+    }
+
+    private nonisolated static let captureDateFormatters = BrowserCaptureDateFormatterBox()
+
     private nonisolated static func captureDateFolderName(for url: URL) -> String {
         var date: Date?
-        if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-           let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+        let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        if let source = CGImageSourceCreateWithURL(url as CFURL, sourceOpts as CFDictionary),
+           let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, sourceOpts as CFDictionary) as? [CFString: Any] {
             let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
             let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
             let dateString = (exif[kCGImagePropertyExifDateTimeOriginal] as? String)
                 ?? (tiff[kCGImagePropertyTIFFDateTime] as? String)
             if let dateString {
-                let formatter = DateFormatter()
-                formatter.locale = Locale(identifier: "en_US_POSIX")
-                formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
-                date = formatter.date(from: dateString)
+                date = captureDateFormatters.parseExifDate(dateString)
             }
         }
         guard let date else { return "Undated" }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: date)
+        return captureDateFormatters.formatFolderDate(date)
     }
 
     private nonisolated static func uniqueImportName(_ name: String, existingNames: Set<String>) -> String {

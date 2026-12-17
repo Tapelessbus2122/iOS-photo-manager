@@ -16,23 +16,25 @@ struct NASHubCatalogDocument: Codable, @unchecked Sendable {
     var availablePhotoHashes: [String: String] // photo relative paths ONLY (no videos)
 }
 
-@MainActor
 enum NASHubSyncTransport {
     static func sync(
         config: NASHubSyncConfig,
         server: ServerProfile,
         jobContext: JobExecutionContext?
     ) async throws -> (appliedChanges: Int, transferredPhotos: Int) {
-        let provider = ServerStore.shared.provider(for: server)
+        let provider = await MainActor.run {
+            ServerStore.shared.provider(for: server)
+        }
         try await provider.connect()
 
         let base = RemotePath.normalized(config.remoteFolderPath)
         let changelogsDir = RemotePath.join(base, "changelogs")
         let objectsDir = RemotePath.join(base, "objects")
 
-        try await ensureRemoteDirectory(base, provider: provider)
-        try await ensureRemoteDirectory(changelogsDir, provider: provider)
-        try await ensureRemoteDirectory(objectsDir, provider: provider)
+        var verifiedDirs = Set<String>()
+        try await ensureRemoteDirectory(base, provider: provider, verified: &verifiedDirs)
+        try await ensureRemoteDirectory(changelogsDir, provider: provider, verified: &verifiedDirs)
+        try await ensureRemoteDirectory(objectsDir, provider: provider, verified: &verifiedDirs)
 
         await jobContext?.updateProgress(0.15, 0, 1, "Reading remote catalog changelogs…", nil, nil)
 
@@ -51,10 +53,12 @@ enum NASHubSyncTransport {
             defer { try? FileManager.default.removeItem(at: tempFile) }
 
             try await provider.download(path: entry.path, to: tempFile) { _ in }
-            let data = try Data(contentsOf: tempFile)
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            let doc = try decoder.decode(NASHubCatalogDocument.self, from: data)
+            let doc: NASHubCatalogDocument = try await Task.detached(priority: .userInitiated) {
+                let data = try Data(contentsOf: tempFile)
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                return try decoder.decode(NASHubCatalogDocument.self, from: data)
+            }.value
 
             // Convert NASHubCatalogDocument -> PeerSyncCatalogPayload with ZERO Keychain secrets!
             let sanitizedPayload = PeerSyncCatalogPayload(
@@ -84,18 +88,19 @@ enum NASHubSyncTransport {
             }
         }
 
-        // 2. Upload local non-secret catalog document
+        // 2. Upload local non-secret catalog document (encode off MainActor)
         await jobContext?.updateProgress(0.45, 0, 1, "Uploading catalog changelog…", nil, nil)
         let localDoc = try await CatalogSyncEngine.shared.buildNASDocument()
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
-        let encoded = try encoder.encode(localDoc)
-
         let tempUpload = FileManager.default.temporaryDirectory
             .appendingPathComponent("PhotoForge-NASSyncUp-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: tempUpload) }
-        try encoded.write(to: tempUpload, options: .atomic)
+        try await Task.detached(priority: .userInitiated) {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            let encoded = try encoder.encode(localDoc)
+            try encoded.write(to: tempUpload, options: .atomic)
+        }.value
         let myRemoteChangelogPath = RemotePath.join(changelogsDir, "\(myDeviceID).json")
         try await provider.upload(localURL: tempUpload, to: myRemoteChangelogPath) { _ in }
 
@@ -110,13 +115,10 @@ enum NASHubSyncTransport {
                 guard !PhotoFileFormat.isVideo(relPath) else { continue }
                 let objectName = "\(sha).bin"
                 if !remoteObjects.contains(objectName) {
-                    if let (data, verifiedSHA) = try? CatalogSyncEngine.shared.loadLocalPhotoObject(relativePath: relPath),
-                       verifiedSHA == sha {
-                        let tmpObj = FileManager.default.temporaryDirectory
-                            .appendingPathComponent("PhotoForge-ObjUp-\(UUID().uuidString).bin")
-                        defer { try? FileManager.default.removeItem(at: tmpObj) }
-                        try data.write(to: tmpObj, options: .atomic)
-                        try await provider.upload(localURL: tmpObj, to: RemotePath.join(objectsDir, objectName)) { _ in }
+                    if let info = try? await MainActor.run(body: {
+                        try CatalogSyncEngine.shared.localPhotoObjectFileInfo(relativePath: relPath, deferPersist: true)
+                    }), info.sha256 == sha {
+                        try await provider.upload(localURL: info.url, to: RemotePath.join(objectsDir, objectName)) { _ in }
                     }
                 }
                 if idx % 10 == 0 {
@@ -130,33 +132,56 @@ enum NASHubSyncTransport {
                 let remoteObjPath = RemotePath.join(objectsDir, "\(sha).bin")
                 let tmpDown = FileManager.default.temporaryDirectory
                     .appendingPathComponent("PhotoForge-ObjDown-\(UUID().uuidString).bin")
-                defer { try? FileManager.default.removeItem(at: tmpDown) }
                 do {
                     try await provider.download(path: remoteObjPath, to: tmpDown) { _ in }
-                    let data = try Data(contentsOf: tmpDown)
-                    if try CatalogSyncEngine.shared.saveIncomingPhotoObject(relativePath: relPath, expectedSHA256: sha, data: data) {
+                    let actualSHA = try await Task.detached(priority: .utility) {
+                        try FileDigest.sha256(tmpDown)
+                    }.value
+                    let committed = try await MainActor.run {
+                        try CatalogSyncEngine.shared.commitStreamedPhotoObject(
+                            tempFileURL: tmpDown,
+                            relativePath: relPath,
+                            actualSHA256: actualSHA,
+                            expectedSHA256: sha,
+                            deferSideEffects: true
+                        )
+                    }
+                    if committed {
                         downloadedPhotos += 1
                     }
                 } catch {
+                    try? FileManager.default.removeItem(at: tmpDown)
                     continue
                 }
+            }
+
+            let didDownload = downloadedPhotos > 0
+            await MainActor.run {
+                CatalogSyncEngine.shared.finalizeIncomingPhotoBatch(refreshPhotos: didDownload)
             }
         }
 
         return (totalApplied, downloadedPhotos)
     }
 
-    private static func ensureRemoteDirectory(_ path: String, provider: RemoteProvider) async throws {
+    private static func ensureRemoteDirectory(
+        _ path: String,
+        provider: RemoteProvider,
+        verified: inout Set<String>
+    ) async throws {
         let components = RemotePath.normalized(path)
             .split(separator: "/")
             .map(String.init)
         var current = ""
         for comp in components {
+            let parent = current.isEmpty ? "/" : current
             current += "/" + comp
-            let existing = (try? await provider.list(path: RemotePath.parent(of: current))) ?? []
+            guard !verified.contains(current) else { continue }
+            let existing = (try? await provider.list(path: parent)) ?? []
             if !existing.contains(where: { $0.isDirectory && $0.name == comp }) {
                 try await provider.createDirectory(path: current)
             }
+            verified.insert(current)
         }
     }
 }

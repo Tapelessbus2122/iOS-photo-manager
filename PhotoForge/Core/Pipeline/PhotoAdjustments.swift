@@ -209,20 +209,55 @@ final class PhotoAdjustmentClipboard: ObservableObject {
     }
 }
 
+struct PhotoExportVariantRequest {
+    let options: PhotoExportOptions
+    let overrideMaxLongEdge: Int?
+    let stripLocation: Bool
+    let imageTransform: ((CIImage) -> CIImage)?
+    let destinationURL: URL
+}
+
 enum PhotoAdjustmentRenderer {
     private static let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
-    static let context: CIContext = CIContext(options: [
-        .useSoftwareRenderer: false,
-        .cacheIntermediates: true,
-        .outputColorSpace: srgbColorSpace
-    ])
+    static let context: CIContext = {
+        _ = registerMemoryWarningObserver
+        return CIContext(options: [
+            .useSoftwareRenderer: false,
+            .cacheIntermediates: true,
+            .outputColorSpace: srgbColorSpace
+        ])
+    }()
 
-    static let cpuContext: CIContext = CIContext(options: [
-        .useSoftwareRenderer: true,
-        .cacheIntermediates: false,
-        .outputColorSpace: srgbColorSpace
-    ])
+    static let exportContext: CIContext = {
+        _ = registerMemoryWarningObserver
+        return CIContext(options: [
+            .useSoftwareRenderer: false,
+            .cacheIntermediates: false,
+            .outputColorSpace: srgbColorSpace
+        ])
+    }()
+
+    static let cpuContext: CIContext = {
+        _ = registerMemoryWarningObserver
+        return CIContext(options: [
+            .useSoftwareRenderer: true,
+            .cacheIntermediates: false,
+            .outputColorSpace: srgbColorSpace
+        ])
+    }()
+
+    private static let registerMemoryWarningObserver: NSObjectProtocol = {
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            context.clearCaches()
+            exportContext.clearCaches()
+            cpuContext.clearCaches()
+        }
+    }()
 
     static func apply(_ adjustments: PhotoAdjustments,
                       to input: CIImage,
@@ -442,34 +477,166 @@ enum PhotoAdjustmentRenderer {
                                     stripLocation: Bool = false,
                                     imageTransform: ((CIImage) -> CIImage)? = nil,
                                     to destinationURL: URL) throws {
-        let imageSource = CGImageSourceCreateWithURL(sourceURL as CFURL, nil)
-        let sourceProps = imageSource.flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any] } ?? [:]
+        try autoreleasepool {
+            let effectiveMaxEdge = overrideMaxLongEdge ?? options.resize.maxLongEdge
+            let canPreScale = canPreDownscaleSource(for: adjustments)
+            let decoded = try decodeForExport(
+                from: sourceURL,
+                preferredMaxLongEdge: effectiveMaxEdge,
+                canPreScale: canPreScale
+            )
+            let output = apply(adjustments, to: decoded.image, lutCube: lutCube)
+            try renderAndWriteVariant(
+                baseAdjusted: output,
+                sourceProps: decoded.sourceProps,
+                options: options,
+                overrideMaxLongEdge: overrideMaxLongEdge,
+                useCPU: useCPU,
+                stripLocation: stripLocation,
+                imageTransform: imageTransform,
+                to: destinationURL
+            )
+        }
+    }
+
+    static func exportVariants(from sourceURL: URL,
+                               adjustments: PhotoAdjustments,
+                               lutCube: PreparedColorCube? = nil,
+                               useCPU: Bool = false,
+                               variants: [PhotoExportVariantRequest]) throws -> [Result<URL, Error>] {
+        guard !variants.isEmpty else { return [] }
+
+        return try autoreleasepool {
+            let canPreScale: Bool
+            let sharedMaxEdge: Int?
+            if canPreDownscaleSource(for: adjustments) {
+                var maxRequested = 0
+                var allBounded = true
+                for variant in variants {
+                    if let edge = variant.overrideMaxLongEdge ?? variant.options.resize.maxLongEdge, edge > 0 {
+                        maxRequested = max(maxRequested, edge)
+                    } else {
+                        allBounded = false
+                        break
+                    }
+                }
+                canPreScale = allBounded && maxRequested > 0
+                sharedMaxEdge = canPreScale ? maxRequested : nil
+            } else {
+                canPreScale = false
+                sharedMaxEdge = nil
+            }
+
+            let decoded = try decodeForExport(
+                from: sourceURL,
+                preferredMaxLongEdge: sharedMaxEdge,
+                canPreScale: canPreScale
+            )
+            let baseAdjusted = apply(adjustments, to: decoded.image, lutCube: lutCube)
+
+            var results: [Result<URL, Error>] = []
+            results.reserveCapacity(variants.count)
+            for variant in variants {
+                let outcome: Result<URL, Error> = autoreleasepool {
+                    do {
+                        try renderAndWriteVariant(
+                            baseAdjusted: baseAdjusted,
+                            sourceProps: decoded.sourceProps,
+                            options: variant.options,
+                            overrideMaxLongEdge: variant.overrideMaxLongEdge,
+                            useCPU: useCPU,
+                            stripLocation: variant.stripLocation,
+                            imageTransform: variant.imageTransform,
+                            to: variant.destinationURL
+                        )
+                        return .success(variant.destinationURL)
+                    } catch {
+                        return .failure(error)
+                    }
+                }
+                results.append(outcome)
+            }
+            return results
+        }
+    }
+
+    private static func canPreDownscaleSource(for adjustments: PhotoAdjustments) -> Bool {
+        abs(adjustments.straightenDegrees) < 0.05
+            && adjustments.cropAspect == .original
+            && adjustments.cropRect == nil
+    }
+
+    private static func decodeForExport(from sourceURL: URL,
+                                        preferredMaxLongEdge: Int?,
+                                        canPreScale: Bool) throws -> (image: CIImage, sourceProps: [CFString: Any]) {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        let imageSource = CGImageSourceCreateWithURL(sourceURL as CFURL, sourceOptions as CFDictionary)
+        let sourceProps = imageSource.flatMap {
+            CGImageSourceCopyPropertiesAtIndex($0, 0, sourceOptions as CFDictionary) as? [CFString: Any]
+        } ?? [:]
         let exifOrientationRaw = (sourceProps[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value ?? 1
         let cgOrientation = CGImagePropertyOrientation(rawValue: exifOrientationRaw) ?? .up
+        let pixelW = (sourceProps[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue ?? 0
+        let pixelH = (sourceProps[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue ?? 0
+        let nativeMax = max(pixelW, pixelH)
 
         let ext = sourceURL.pathExtension.uppercased()
         var ciImage: CIImage?
         if ImportedFileStore.denoisableExtensions.contains(ext) {
-            let rawFilter = CIRAWFilter(imageURL: sourceURL) ?? (try? Data(contentsOf: sourceURL)).flatMap { CIRAWFilter(imageData: $0) }
+            let rawFilter = CIRAWFilter(imageURL: sourceURL)
+                ?? (try? Data(contentsOf: sourceURL, options: .mappedIfSafe)).flatMap { CIRAWFilter(imageData: $0) }
             if let rawFilter {
                 rawFilter.isDraftModeEnabled = false
                 rawFilter.orientation = cgOrientation
+                if canPreScale,
+                   let maxEdge = preferredMaxLongEdge,
+                   maxEdge > 0,
+                   nativeMax > Double(maxEdge) * 1.25 {
+                    rawFilter.scaleFactor = Float(min(1.0, Double(maxEdge + 4) / nativeMax))
+                }
                 ciImage = rawFilter.outputImage
+            }
+        }
+        if ciImage == nil,
+           canPreScale,
+           let maxEdge = preferredMaxLongEdge,
+           maxEdge > 0,
+           nativeMax > Double(maxEdge),
+           let imageSource {
+            let thumbOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxEdge,
+                kCGImageSourceShouldCache: false,
+            ]
+            if let thumbCG = CGImageSourceCreateThumbnailAtIndex(imageSource, 0, thumbOptions as CFDictionary) {
+                ciImage = CIImage(cgImage: thumbCG)
             }
         }
         if ciImage == nil {
             ciImage = CIImage(contentsOf: sourceURL, options: [.applyOrientationProperty: true])
         }
-        if ciImage == nil, let imageSource,
-           let cgFallback = CGImageSourceCreateImageAtIndex(imageSource, 0, nil) {
+        if ciImage == nil,
+           let imageSource,
+           let cgFallback = CGImageSourceCreateImageAtIndex(imageSource, 0, sourceOptions as CFDictionary) {
             let rawCI = CIImage(cgImage: cgFallback)
             ciImage = cgOrientation == .up ? rawCI : rawCI.oriented(cgOrientation)
         }
-        guard var output = ciImage else {
+        guard let resolvedImage = ciImage else {
             throw CocoaError(.fileReadCorruptFile)
         }
+        return (resolvedImage, sourceProps)
+    }
 
-        output = apply(adjustments, to: output, lutCube: lutCube)
+    private static func renderAndWriteVariant(baseAdjusted: CIImage,
+                                              sourceProps: [CFString: Any],
+                                              options: PhotoExportOptions,
+                                              overrideMaxLongEdge: Int?,
+                                              useCPU: Bool,
+                                              stripLocation: Bool,
+                                              imageTransform: ((CIImage) -> CIImage)?,
+                                              to destinationURL: URL) throws {
+        var output = baseAdjusted
 
         let effectiveMaxEdge = overrideMaxLongEdge ?? options.resize.maxLongEdge
         if let maxLongEdge = effectiveMaxEdge, maxLongEdge > 0 {
@@ -489,20 +656,9 @@ enum PhotoAdjustmentRenderer {
             output = imageTransform(output)
         }
 
-        let activeContext = useCPU ? cpuContext : context
         let extent = output.extent
-        let renderedCG: CGImage
-        if options.format == .tiff16 {
-            guard let tiffCG = render16BitCGImage(output, extent: extent, useCPU: useCPU) else {
-                throw CocoaError(.fileWriteUnknown)
-            }
-            renderedCG = tiffCG
-        } else {
-            guard extent.width > 0, extent.height > 0,
-                  let eightBitCG = activeContext.createCGImage(output, from: extent, format: .RGBA8, colorSpace: srgbColorSpace) else {
-                throw CocoaError(.fileWriteUnknown)
-            }
-            renderedCG = eightBitCG
+        guard extent.width > 0, extent.height > 0 else {
+            throw CocoaError(.fileWriteUnknown)
         }
 
         var metadata: [CFString: Any] = options.preserveMetadata ? sourceProps : [:]
@@ -513,17 +669,47 @@ enum PhotoAdjustmentRenderer {
         }
         metadata[kCGImagePropertyDepth] = options.format == .tiff16 ? 16 : 8
         metadata[kCGImagePropertyOrientation] = 1
-        metadata[kCGImagePropertyPixelWidth] = renderedCG.width
-        metadata[kCGImagePropertyPixelHeight] = renderedCG.height
-        if options.format.supportsQuality {
-            metadata[kCGImageDestinationLossyCompressionQuality] = min(max(options.quality, 0.1), 1.0)
-        }
         if var tiff = metadata[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
             tiff[kCGImagePropertyTIFFOrientation] = 1
             metadata[kCGImagePropertyTIFFDictionary] = tiff
         }
 
         try FileManager.default.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        let activeContext = useCPU ? cpuContext : exportContext
+        if options.format == .tiff16 {
+            var normalized = output
+            if normalized.extent.origin != .zero {
+                normalized = normalized.transformed(by: CGAffineTransform(translationX: -normalized.extent.minX, y: -normalized.extent.minY))
+            }
+            let outExtent = normalized.extent
+            metadata[kCGImagePropertyPixelWidth] = Int(outExtent.width.rounded())
+            metadata[kCGImagePropertyPixelHeight] = Int(outExtent.height.rounded())
+            var ciProperties: [AnyHashable: Any] = [:]
+            for (key, value) in metadata {
+                ciProperties[key as NSString] = value
+            }
+            let tagged = normalized.settingProperties(ciProperties)
+            try activeContext.writeTIFFRepresentation(
+                of: tagged,
+                to: destinationURL,
+                format: .RGBA16,
+                colorSpace: srgbColorSpace,
+                options: [:]
+            )
+            return
+        }
+
+        guard let renderedCG = activeContext.createCGImage(output, from: extent, format: .RGBA8, colorSpace: srgbColorSpace) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+
+        metadata[kCGImagePropertyPixelWidth] = renderedCG.width
+        metadata[kCGImagePropertyPixelHeight] = renderedCG.height
+        if options.format.supportsQuality {
+            metadata[kCGImageDestinationLossyCompressionQuality] = min(max(options.quality, 0.1), 1.0)
+        }
+
         guard let destination = CGImageDestinationCreateWithURL(
             destinationURL as CFURL,
             options.format.utType.identifier as CFString,
@@ -536,43 +722,6 @@ enum PhotoAdjustmentRenderer {
         guard CGImageDestinationFinalize(destination) else {
             throw CocoaError(.fileWriteUnknown)
         }
-    }
-
-    private static func render16BitCGImage(_ image: CIImage, extent: CGRect, useCPU: Bool = false) -> CGImage? {
-        let width = Int(extent.width.rounded())
-        let height = Int(extent.height.rounded())
-        guard width > 0, height > 0 else { return nil }
-        let bytesPerRow = width * 8
-        var buffer = Data(count: bytesPerRow * height)
-        let activeContext = useCPU ? cpuContext : context
-        buffer.withUnsafeMutableBytes { rawBuffer in
-            guard let ptr = rawBuffer.baseAddress else { return }
-            activeContext.render(
-                image,
-                toBitmap: ptr,
-                rowBytes: bytesPerRow,
-                bounds: extent,
-                format: .RGBA16,
-                colorSpace: srgbColorSpace
-            )
-        }
-        guard let provider = CGDataProvider(data: buffer as CFData) else { return nil }
-        let bitmapInfo = CGBitmapInfo(
-            rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue
-        )
-        return CGImage(
-            width: width,
-            height: height,
-            bitsPerComponent: 16,
-            bitsPerPixel: 64,
-            bytesPerRow: bytesPerRow,
-            space: srgbColorSpace,
-            bitmapInfo: bitmapInfo,
-            provider: provider,
-            decode: nil,
-            shouldInterpolate: false,
-            intent: .defaultIntent
-        )
     }
 
     private static func resolvedCropRect(for adjustments: PhotoAdjustments, extent: CGRect) -> NormalizedCropRect? {

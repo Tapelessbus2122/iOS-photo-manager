@@ -27,32 +27,34 @@ final class ShootHealthMonitor: ObservableObject {
     private var previewPreferenceObserver: AnyCancellable?
 
     init(
-        preferences: ShootHealthPreferenceStore = .shared,
-        previewPreferences: AndroidPreviewPreferences = .shared,
-        refresher: AndroidPreviewAutoRefreshController = .shared,
-        coordinator: AndroidBridgeJobCoordinator = .shared,
-        notifier: ShootHealthNotifying = ShootHealthNotificationManager.shared,
+        preferences: ShootHealthPreferenceStore? = nil,
+        previewPreferences: AndroidPreviewPreferences? = nil,
+        refresher: AndroidPreviewAutoRefreshController? = nil,
+        coordinator: AndroidBridgeJobCoordinator? = nil,
+        notifier: ShootHealthNotifying? = nil,
         now: @escaping () -> Date = Date.init,
         profilesProvider: (() -> [ServerProfile])? = nil,
         sleep: ((TimeInterval) async throws -> Void)? = nil
     ) {
-        self.preferences = preferences
-        self.previewPreferences = previewPreferences
-        self.refresher = refresher
-        self.coordinator = coordinator
-        self.notifier = notifier
+        let resolvedPreferences = preferences ?? .shared
+        let resolvedPreviewPreferences = previewPreferences ?? .shared
+        self.preferences = resolvedPreferences
+        self.previewPreferences = resolvedPreviewPreferences
+        self.refresher = refresher ?? .shared
+        self.coordinator = coordinator ?? .shared
+        self.notifier = notifier ?? ShootHealthNotificationManager.shared
         self.now = now
         self.profilesProvider = profilesProvider ?? { ServerStore.shared.profiles }
         self.sleep = sleep ?? { interval in
             try await Task.sleep(nanoseconds: UInt64(max(0.01, interval) * 1_000_000_000))
         }
-        preferenceObserver = preferences.objectWillChange.sink { [weak self] _ in
+        preferenceObserver = resolvedPreferences.objectWillChange.sink { [weak self] _ in
             Task { @MainActor [weak self] in
                 await Task.yield()
                 self?.reconcile()
             }
         }
-        previewPreferenceObserver = previewPreferences.objectWillChange.sink { [weak self] _ in
+        previewPreferenceObserver = resolvedPreviewPreferences.objectWillChange.sink { [weak self] _ in
             Task { @MainActor [weak self] in
                 await Task.yield()
                 self?.reconcile()
@@ -91,12 +93,13 @@ final class ShootHealthMonitor: ObservableObject {
         inFlight.insert(profile.id)
         defer { inFlight.remove(profile.id) }
         var snapshot = snapshot(for: profile.id)
+        let previousState = snapshot.state
         snapshot.state = .checking
         snapshot.isDismissedByUser = false
         snapshot.nextAttemptAt = nil
         snapshots[profile.id] = snapshot
         let outcome = await refresher.refresh(profile: profile, manual: true)
-        await process(outcome, profile: profile)
+        await process(outcome, profile: profile, fallbackState: previousState)
     }
 
     private func reconcile() {
@@ -106,6 +109,7 @@ final class ShootHealthMonitor: ObservableObject {
             && previewPreferences.isEnabled
             && !previewPreferences.manualRefreshOnly
             && preferences.preferences.autoRecoveryEnabled
+            && !previewPreferences.enabledServerIDs.isEmpty
         refresher.setHealthRecoveryManaged(shouldSchedule)
         guard shouldSchedule else {
             snapshots.removeAll()
@@ -123,7 +127,8 @@ final class ShootHealthMonitor: ObservableObject {
         while !Task.isCancelled, isApplicationActive,
               previewPreferences.isEnabled,
               !previewPreferences.manualRefreshOnly,
-              preferences.preferences.autoRecoveryEnabled {
+              preferences.preferences.autoRecoveryEnabled,
+              !previewPreferences.enabledServerIDs.isEmpty {
             let profiles = profilesProvider().filter {
                 $0.kind == .ftp && previewPreferences.isServerEnabled($0.id)
             }
@@ -133,7 +138,8 @@ final class ShootHealthMonitor: ObservableObject {
                 if let next = snapshot.nextAttemptAt, next > now() { continue }
                 if snapshot.automaticAttempts >= preferences.preferences.maximumAutomaticAttempts { continue }
                 if refresher.refreshingServers.contains(profile.id) { continue }
-                if snapshot.nextAttemptAt == nil {
+                let previousState = snapshot.state
+                if snapshot.nextAttemptAt == nil && snapshot.state != .healthy {
                     snapshot.state = .checking
                     snapshots[profile.id] = snapshot
                 }
@@ -144,10 +150,24 @@ final class ShootHealthMonitor: ObservableObject {
                     respectRetryBackoff: false
                 )
                 inFlight.remove(profile.id)
-                await process(outcome, profile: profile)
+                await process(outcome, profile: profile, fallbackState: previousState)
+            }
+
+            let hasPendingRecovery = profiles.contains { profile in
+                let snap = snapshot(for: profile.id)
+                return !snap.isDismissedByUser
+                    && snap.state != .healthy
+                    && snap.state != .needsAttention
+                    && snap.automaticAttempts < preferences.preferences.maximumAutomaticAttempts
+            }
+            let interval: TimeInterval
+            if hasPendingRecovery {
+                interval = 5
+            } else {
+                interval = ProcessInfo.processInfo.isLowPowerModeEnabled ? 30 : 15
             }
             do {
-                try await sleep(5)
+                try await sleep(interval)
             } catch {
                 return
             }
@@ -156,20 +176,27 @@ final class ShootHealthMonitor: ObservableObject {
 
     private func process(
         _ outcome: AndroidPreviewRefreshOutcome,
-        profile: ServerProfile
+        profile: ServerProfile,
+        fallbackState: ShootHealthState? = nil
     ) async {
         switch outcome {
         case .suppressed, .cancelled:
+            if let fallbackState,
+               var current = snapshots[profile.id],
+               current.state == .checking {
+                current.state = fallbackState
+                snapshots[profile.id] = current
+            }
             return
         case .success(let catalog):
-            var snapshot = snapshot(for: profile.id)
+            let previous = snapshot(for: profile.id)
+            var snapshot = previous
             snapshot.state = .healthy
             snapshot.consecutiveFailures = 0
             snapshot.automaticAttempts = 0
             snapshot.lastError = nil
             snapshot.nextAttemptAt = nil
             let hadSuccessfulBaseline = snapshot.lastSuccessfulCheck != nil
-            snapshot.lastSuccessfulCheck = now()
             snapshot.lastCatalogRevision = catalog.revision
             let newIDs = Set(catalog.entries.map(\.photoID))
             if !hadSuccessfulBaseline || !newIDs.isSubset(of: snapshot.knownOriginalIDs) {
@@ -177,7 +204,15 @@ final class ShootHealthMonitor: ObservableObject {
             }
             snapshot.knownOriginalIDs = newIDs
             evaluateInactivity(snapshot: &snapshot, profile: profile)
-            snapshots[profile.id] = snapshot
+
+            var comparePrevious = previous
+            comparePrevious.lastSuccessfulCheck = snapshot.lastSuccessfulCheck
+            if !hadSuccessfulBaseline || snapshot != comparePrevious {
+                snapshot.lastSuccessfulCheck = now()
+            }
+            if snapshots[profile.id] != snapshot {
+                snapshots[profile.id] = snapshot
+            }
             coordinator.resumeInterrupted(serverID: profile.id)
             notifier.notify(ShootHealthAlertIssue(
                 key: "\(profile.id.uuidString)-outage",

@@ -1,3 +1,4 @@
+import Accelerate
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -256,96 +257,131 @@ enum PhotoFocusSharpnessAnalyzer {
     }
 
     static func analyzeSync(_ image: UIImage, maxDimension: Int = 512) -> PhotoFocusSharpnessResult? {
-        let sourceSize = image.size
-        guard sourceSize.width > 0, sourceSize.height > 0 else { return nil }
+        autoreleasepool {
+            let sourceSize = image.size
+            guard sourceSize.width > 0, sourceSize.height > 0 else { return nil }
 
-        let maxSide = max(sourceSize.width, sourceSize.height)
-        let scale = min(1, CGFloat(maxDimension) / maxSide)
-        let width = max(12, Int((sourceSize.width * scale).rounded()))
-        let height = max(12, Int((sourceSize.height * scale).rounded()))
-        let targetSize = CGSize(width: width, height: height)
+            let maxSide = max(sourceSize.width, sourceSize.height)
+            let scale = min(1, CGFloat(maxDimension) / maxSide)
+            let width = max(12, Int((sourceSize.width * scale).rounded()))
+            let height = max(12, Int((sourceSize.height * scale).rounded()))
+            let targetSize = CGSize(width: width, height: height)
 
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        format.opaque = true
-        let upright = UIGraphicsImageRenderer(size: targetSize, format: format).image { _ in
-            image.draw(in: CGRect(origin: .zero, size: targetSize))
-        }
-        guard let cgImage = upright.cgImage else { return nil }
+            let drawCGImage: CGImage
+            if image.imageOrientation == .up, let directCG = image.cgImage {
+                drawCGImage = directCG
+            } else {
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 1
+                format.opaque = true
+                let upright = UIGraphicsImageRenderer(size: targetSize, format: format).image { _ in
+                    image.draw(in: CGRect(origin: .zero, size: targetSize))
+                }
+                guard let renderedCG = upright.cgImage else { return nil }
+                drawCGImage = renderedCG
+            }
 
-        let bytesPerPixel = 4
-        let bytesPerRow = width * bytesPerPixel
-        let pixelCount = width * height
-        var pixels = [UInt8](repeating: 0, count: pixelCount * bytesPerPixel)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            let bytesPerPixel = 4
+            let bytesPerRow = width * bytesPerPixel
+            let pixelCount = width * height
+            var pixels = [UInt8](repeating: 0, count: pixelCount * bytesPerPixel)
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
 
-        let drawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
-            guard let context = CGContext(
-                data: buffer.baseAddress,
+            var visionCGImage: CGImage?
+            let drawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
+                guard let context = CGContext(
+                    data: buffer.baseAddress,
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 8,
+                    bytesPerRow: bytesPerRow,
+                    space: colorSpace,
+                    bitmapInfo: bitmapInfo
+                ) else { return false }
+                context.draw(drawCGImage, in: CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
+                visionCGImage = context.makeImage()
+                return true
+            }
+            guard drawn else { return nil }
+
+            var luminance = [Float](repeating: 0, count: pixelCount)
+            pixels.withUnsafeBufferPointer { pixelPtr in
+                let src = pixelPtr.baseAddress!
+                luminance.withUnsafeMutableBufferPointer { lumBuf in
+                    let dst = lumBuf.baseAddress!
+                    for index in 0..<pixelCount {
+                        let offset = index * bytesPerPixel
+                        dst[index] = 0.2126 * Float(src[offset])
+                            + 0.7152 * Float(src[offset + 1])
+                            + 0.0722 * Float(src[offset + 2])
+                    }
+                }
+            }
+
+            var laplacian = [Float](repeating: 0, count: pixelCount)
+            luminance.withUnsafeBufferPointer { lumBuf in
+                let lum = lumBuf.baseAddress!
+                laplacian.withUnsafeMutableBufferPointer { lapBuf in
+                    let dst = lapBuf.baseAddress!
+                    for y in 1..<(height - 1) {
+                        let row = y * width
+                        for x in 1..<(width - 1) {
+                            let idx = row + x
+                            dst[idx] = 4.0 * lum[idx]
+                                - lum[idx - 1]
+                                - lum[idx + 1]
+                                - lum[idx - width]
+                                - lum[idx + width]
+                        }
+                    }
+                }
+            }
+
+            let detectedTarget = detectVisionTarget(cgImage: visionCGImage ?? drawCGImage)
+            let focusPoint: CGPoint
+            let source: FocusTargetSource
+            if let detectedTarget {
+                focusPoint = clampedPoint(detectedTarget.point)
+                source = detectedTarget.source
+            } else {
+                focusPoint = clampedPoint(sharpestGridCellCenter(laplacian: laplacian, width: width, height: height))
+                source = .sharpestPeak
+            }
+
+            let regionRadiusX = 0.14
+            let regionRadiusY = 0.14
+            let minX = max(1, Int(Double(width) * (focusPoint.x - regionRadiusX)))
+            let maxX = min(width - 2, Int(Double(width) * (focusPoint.x + regionRadiusX)))
+            let minY = max(1, Int(Double(height) * (focusPoint.y - regionRadiusY)))
+            let maxY = min(height - 2, Int(Double(height) * (focusPoint.y + regionRadiusY)))
+
+            let focusVariance = laplacianVariance(
+                laplacian: laplacian,
                 width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bytesPerRow: bytesPerRow,
-                space: colorSpace,
-                bitmapInfo: bitmapInfo
-            ) else { return false }
-            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
-            return true
+                xRange: minX...max(minX, maxX),
+                yRange: minY...max(minY, maxY)
+            )
+            let globalVariance = laplacianVariance(
+                laplacian: laplacian,
+                width: width,
+                xRange: 1...(width - 2),
+                yRange: 1...(height - 2)
+            )
+            let effectiveVariance = max(focusVariance, globalVariance * 0.75)
+            let normalizedScore = min(
+                100.0,
+                max(0.0, ((log10(max(1.0, effectiveVariance)) - 0.85) / 2.25) * 100.0)
+            )
+
+            return PhotoFocusSharpnessResult(
+                normalizedFocusPoint: focusPoint,
+                targetSource: source,
+                sharpnessScore: normalizedScore,
+                rawVariance: effectiveVariance,
+                qualityTier: SharpnessQualityTier(score: normalizedScore)
+            )
         }
-        guard drawn else { return nil }
-
-        var luminance = [Double](repeating: 0, count: pixelCount)
-        for index in 0..<pixelCount {
-            let offset = index * bytesPerPixel
-            luminance[index] = 0.2126 * Double(pixels[offset])
-                + 0.7152 * Double(pixels[offset + 1])
-                + 0.0722 * Double(pixels[offset + 2])
-        }
-
-        let detectedTarget = detectVisionTarget(cgImage: cgImage)
-        let focusPoint: CGPoint
-        let source: FocusTargetSource
-        if let detectedTarget {
-            focusPoint = clampedPoint(detectedTarget.point)
-            source = detectedTarget.source
-        } else {
-            focusPoint = clampedPoint(sharpestGridCellCenter(luminance: luminance, width: width, height: height))
-            source = .sharpestPeak
-        }
-
-        let regionRadiusX = 0.14
-        let regionRadiusY = 0.14
-        let minX = max(1, Int(Double(width) * (focusPoint.x - regionRadiusX)))
-        let maxX = min(width - 2, Int(Double(width) * (focusPoint.x + regionRadiusX)))
-        let minY = max(1, Int(Double(height) * (focusPoint.y - regionRadiusY)))
-        let maxY = min(height - 2, Int(Double(height) * (focusPoint.y + regionRadiusY)))
-
-        let focusVariance = laplacianVariance(
-            luminance: luminance,
-            width: width,
-            xRange: minX...max(minX, maxX),
-            yRange: minY...max(minY, maxY)
-        )
-        let globalVariance = laplacianVariance(
-            luminance: luminance,
-            width: width,
-            xRange: 1...(width - 2),
-            yRange: 1...(height - 2)
-        )
-        let effectiveVariance = max(focusVariance, globalVariance * 0.75)
-        let normalizedScore = min(
-            100.0,
-            max(0.0, ((log10(max(1.0, effectiveVariance)) - 0.85) / 2.25) * 100.0)
-        )
-
-        return PhotoFocusSharpnessResult(
-            normalizedFocusPoint: focusPoint,
-            targetSource: source,
-            sharpnessScore: normalizedScore,
-            rawVariance: effectiveVariance,
-            qualityTier: SharpnessQualityTier(score: normalizedScore)
-        )
     }
 
     static func cropLoupePatch(
@@ -383,6 +419,40 @@ enum PhotoFocusSharpnessAnalyzer {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
+
+        if image.imageOrientation == .up,
+           let cgImage = image.cgImage,
+           (drawWidth > side || drawHeight > side) {
+            let visX0 = max(0, originX)
+            let visY0 = max(0, originY)
+            let visX1 = min(side, originX + drawWidth)
+            let visY1 = min(side, originY + drawHeight)
+            let pixelScaleX = CGFloat(cgImage.width) / nativeWidth
+            let pixelScaleY = CGFloat(cgImage.height) / nativeHeight
+            let srcRect = CGRect(
+                x: ((visX0 - originX) / mag) * pixelScaleX,
+                y: ((visY0 - originY) / mag) * pixelScaleY,
+                width: max(1, ((visX1 - visX0) / mag) * pixelScaleX),
+                height: max(1, ((visY1 - visY0) / mag) * pixelScaleY)
+            )
+            .integral
+            .intersection(CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height))
+
+            if !srcRect.isEmpty, let cropped = cgImage.cropping(to: srcRect) {
+                let destRect = CGRect(
+                    x: originX + (srcRect.minX / pixelScaleX) * mag,
+                    y: originY + (srcRect.minY / pixelScaleY) * mag,
+                    width: (srcRect.width / pixelScaleX) * mag,
+                    height: (srcRect.height / pixelScaleY) * mag
+                )
+                return UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).image { ctx in
+                    UIColor.black.setFill()
+                    ctx.fill(CGRect(x: 0, y: 0, width: side, height: side))
+                    UIImage(cgImage: cropped, scale: 1, orientation: .up).draw(in: destRect)
+                }
+            }
+        }
+
         return UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).image { ctx in
             UIColor.black.setFill()
             ctx.fill(CGRect(x: 0, y: 0, width: side, height: side))
@@ -393,9 +463,8 @@ enum PhotoFocusSharpnessAnalyzer {
     private static func detectVisionTarget(cgImage: CGImage) -> (point: CGPoint, source: FocusTargetSource)? {
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
         let faceRequest = VNDetectFaceRectanglesRequest()
-        let saliencyRequest = VNGenerateAttentionBasedSaliencyImageRequest()
         do {
-            try handler.perform([faceRequest, saliencyRequest])
+            try handler.perform([faceRequest])
         } catch {
             return nil
         }
@@ -409,6 +478,13 @@ enum PhotoFocusSharpnessAnalyzer {
             return (CGPoint(x: vx, y: 1.0 - vy), .face)
         }
 
+        let saliencyRequest = VNGenerateAttentionBasedSaliencyImageRequest()
+        do {
+            try handler.perform([saliencyRequest])
+        } catch {
+            return nil
+        }
+
         if let observation = saliencyRequest.results?.first,
            let salientObject = observation.salientObjects?.first {
             let box = salientObject.boundingBox
@@ -418,7 +494,7 @@ enum PhotoFocusSharpnessAnalyzer {
         return nil
     }
 
-    private static func sharpestGridCellCenter(luminance: [Double], width: Int, height: Int) -> CGPoint {
+    private static func sharpestGridCellCenter(laplacian: [Float], width: Int, height: Int) -> CGPoint {
         let gridCols = 6
         let gridRows = 6
         var bestVariance = -1.0
@@ -433,7 +509,7 @@ enum PhotoFocusSharpnessAnalyzer {
                 let x1 = min(width - 2, ((col + 1) * width) / gridCols - 1)
                 guard x1 >= x0 else { continue }
                 let variance = laplacianVariance(
-                    luminance: luminance,
+                    laplacian: laplacian,
                     width: width,
                     xRange: x0...x1,
                     yRange: y0...y1
@@ -451,32 +527,35 @@ enum PhotoFocusSharpnessAnalyzer {
     }
 
     private static func laplacianVariance(
-        luminance: [Double],
+        laplacian: [Float],
         width: Int,
         xRange: ClosedRange<Int>,
         yRange: ClosedRange<Int>
     ) -> Double {
-        var sum = 0.0
-        var sqSum = 0.0
-        var count = 0
+        let cols = xRange.upperBound - xRange.lowerBound + 1
+        let rows = yRange.upperBound - yRange.lowerBound + 1
+        let count = cols * rows
+        guard cols > 0, rows > 0, count > 0 else { return 0 }
 
-        for y in yRange {
-            let row = y * width
-            for x in xRange {
-                let idx = row + x
-                let val = 4.0 * luminance[idx]
-                    - luminance[idx - 1]
-                    - luminance[idx + 1]
-                    - luminance[idx - width]
-                    - luminance[idx + width]
-                sum += val
-                sqSum += val * val
-                count += 1
+        let length = vDSP_Length(cols)
+        var totalSum = 0.0
+        var totalSqSum = 0.0
+
+        laplacian.withUnsafeBufferPointer { buf in
+            let base = buf.baseAddress!
+            for y in yRange {
+                let rowPtr = base + y * width + xRange.lowerBound
+                var rowSum: Float = 0
+                var rowSqSum: Float = 0
+                vDSP_sve(rowPtr, 1, &rowSum, length)
+                vDSP_svesq(rowPtr, 1, &rowSqSum, length)
+                totalSum += Double(rowSum)
+                totalSqSum += Double(rowSqSum)
             }
         }
-        guard count > 0 else { return 0 }
-        let mean = sum / Double(count)
-        return max(0, (sqSum / Double(count)) - (mean * mean))
+
+        let mean = totalSum / Double(count)
+        return max(0, (totalSqSum / Double(count)) - (mean * mean))
     }
 
     private static func clampedPoint(_ point: CGPoint) -> CGPoint {
@@ -506,6 +585,21 @@ struct FilesBurstGroup: Identifiable {
 }
 
 enum FilesBurstScanner {
+    private static let exifFormatterLock = NSLock()
+    private static let exifFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        return formatter
+    }()
+
+    private static func parseExifDate(_ text: String) -> Date? {
+        exifFormatterLock.lock()
+        defer { exifFormatterLock.unlock() }
+        return exifFormatter.date(from: text)
+    }
+
     @MainActor
     static func scan(
         items: [RemoteItem],
@@ -536,16 +630,37 @@ enum FilesBurstScanner {
 
         guard resolved.count > 1 else { return [] }
 
-        let inputs: [MotorsportBurstInput] = await Task.detached(priority: .utility) {
-            let exifFormatter = DateFormatter()
-            exifFormatter.locale = Locale(identifier: "en_US_POSIX")
-            exifFormatter.timeZone = .current
-            exifFormatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        let maxConcurrent = ProcessInfo.processInfo.isLowPowerModeEnabled ? 2 : 4
+        let pairs: [(index: Int, id: String, url: URL, modified: Date?)] = resolved.enumerated().map { idx, entry in
+            (idx, entry.item.id, entry.url, entry.item.modified)
+        }
 
-            return resolved.map { pair in
-                let date = captureDate(for: pair.url, fallback: pair.item.modified, formatter: exifFormatter)
-                return MotorsportBurstInput(id: pair.item.id, url: pair.url, captureDate: date)
+        let inputs: [MotorsportBurstInput] = await Task.detached(priority: .utility) {
+            var slots = [MotorsportBurstInput?](repeating: nil, count: pairs.count)
+            await withTaskGroup(of: (Int, MotorsportBurstInput).self) { group in
+                var next = 0
+                let initial = min(maxConcurrent, pairs.count)
+                while next < initial {
+                    let job = pairs[next]
+                    next += 1
+                    group.addTask {
+                        let date = captureDate(for: job.url, fallback: job.modified)
+                        return (job.index, MotorsportBurstInput(id: job.id, url: job.url, captureDate: date))
+                    }
+                }
+                while let (idx, input) = await group.next() {
+                    slots[idx] = input
+                    if next < pairs.count {
+                        let job = pairs[next]
+                        next += 1
+                        group.addTask {
+                            let date = captureDate(for: job.url, fallback: job.modified)
+                            return (job.index, MotorsportBurstInput(id: job.id, url: job.url, captureDate: date))
+                        }
+                    }
+                }
             }
+            return slots.compactMap { $0 }
         }.value
 
         let groups = await MotorsportBurstAnalyzer.analyze(inputs, groupingInterval: groupingInterval)
@@ -557,13 +672,14 @@ enum FilesBurstScanner {
         }
     }
 
-    private static func captureDate(for url: URL, fallback: Date?, formatter: DateFormatter) -> Date {
-        if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-           let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+    private static func captureDate(for url: URL, fallback: Date?) -> Date {
+        let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        if let source = CGImageSourceCreateWithURL(url as CFURL, sourceOpts as CFDictionary),
+           let props = CGImageSourceCopyPropertiesAtIndex(source, 0, sourceOpts as CFDictionary) as? [CFString: Any],
            let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] {
             let dateString = (exif[kCGImagePropertyExifDateTimeOriginal] as? String)
                 ?? (exif[kCGImagePropertyExifDateTimeDigitized] as? String)
-            if let dateString, let parsed = formatter.date(from: dateString) {
+            if let dateString, let parsed = parseExifDate(dateString) {
                 let subsecString = (exif[kCGImagePropertyExifSubsecTimeOriginal] as? String)
                     ?? (exif[kCGImagePropertyExifSubsecTimeDigitized] as? String)
                 if let subsecString {

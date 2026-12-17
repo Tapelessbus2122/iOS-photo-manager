@@ -30,7 +30,7 @@ struct SyncHandshakePayload: Codable, Sendable {
     var hmacBase64: String
 }
 
-final class SyncCryptoSession {
+final class SyncCryptoSession: @unchecked Sendable {
     enum Role: Sendable {
         case initiator
         case responder

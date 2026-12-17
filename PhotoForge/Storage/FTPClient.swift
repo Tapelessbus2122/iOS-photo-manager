@@ -13,6 +13,23 @@ final class FTPClient {
     private var session: URLSession?
     private var control: FTPSocket?
     private var serverHost: String
+    private var supportsMLSD: Bool?
+
+    private static let dateLock = NSLock()
+    private static let machineDateFormatters: [DateFormatter] = ["yyyyMMddHHmmss.SSS", "yyyyMMddHHmmss"].map { format in
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.dateFormat = format
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        return formatter
+    }
+    private static let unixDateFormatters: [DateFormatter] = ["MMM d HH:mm", "MMM d yyyy"].map { format in
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = format
+        return formatter
+    }
 
     init(host: String,
          port: UInt16,
@@ -97,7 +114,7 @@ final class FTPClient {
             socket.close()
         }
         control = nil
-        control = nil
+        supportsMLSD = nil
         session?.invalidateAndCancel()
         session = nil
     }
@@ -190,9 +207,18 @@ final class FTPClient {
 
     func list(path: String) async throws -> [RemoteItem] {
         try await withExclusiveAccess {
+            if self.supportsMLSD == false {
+                return try await listing(path: path, command: "LIST")
+            }
             do {
-                return try await listing(path: path, command: "MLSD")
+                let items = try await listing(path: path, command: "MLSD")
+                self.supportsMLSD = true
+                return items
             } catch {
+                if let ftpError = error as? FTPResponseError,
+                   [500, 502, 504].contains(ftpError.code) {
+                    self.supportsMLSD = false
+                }
                 return try await listing(path: path, command: "LIST")
             }
         }
@@ -250,12 +276,9 @@ final class FTPClient {
     }
 
     static func parseMachineDate(_ value: String) -> Date? {
-        for format in ["yyyyMMddHHmmss.SSS", "yyyyMMddHHmmss"] {
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.calendar = Calendar(identifier: .gregorian)
-            formatter.dateFormat = format
-            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        dateLock.lock()
+        defer { dateLock.unlock() }
+        for formatter in machineDateFormatters {
             if let date = formatter.date(from: value) { return date }
         }
         return nil
@@ -267,14 +290,11 @@ final class FTPClient {
         let name = parts[8...].joined(separator: " ")
         if name == "." || name == ".." { return nil }
         let isDirectory = line.hasPrefix("d")
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "MMM d HH:mm"
-        var modified = formatter.date(from: "\(parts[5]) \(parts[6]) \(parts[7])")
-        if modified == nil {
-            formatter.dateFormat = "MMM d yyyy"
-            modified = formatter.date(from: "\(parts[5]) \(parts[6]) \(parts[7])")
-        }
+        let dateString = "\(parts[5]) \(parts[6]) \(parts[7])"
+        dateLock.lock()
+        let modified = unixDateFormatters[0].date(from: dateString)
+            ?? unixDateFormatters[1].date(from: dateString)
+        dateLock.unlock()
         return RemoteItem(name: name,
                           path: RemotePath.join(parent, name),
                           isDirectory: isDirectory,
@@ -298,46 +318,78 @@ final class FTPClient {
 
     func download(path: String, to destination: URL, progress: @escaping @Sendable (Double) -> Void) async throws {
         try await withExclusiveAccess {
+            let throttle = ProgressThrottle()
             let total = (try? await sizeUnlocked(path: path)).flatMap { $0 }
             let data = try await enterPassive()
-            _ = try await command("RETR \(path)", expecting: 125...150)
+            do {
+                _ = try await command("RETR \(path)", expecting: 125...150)
 
-            FileManager.default.createFile(atPath: destination.path, contents: nil)
-            let handle = try FileHandle(forWritingTo: destination)
-            var received: Int64 = 0
-            while true {
-                guard let chunk = try await data.readChunk(), !chunk.isEmpty else { break }
-                try handle.write(contentsOf: chunk)
-                received += Int64(chunk.count)
-                if let total, total > 0 { progress(min(1, Double(received) / Double(total))) }
+                FileManager.default.createFile(atPath: destination.path, contents: nil)
+                let handle = try FileHandle(forWritingTo: destination)
+                do {
+                    var received: Int64 = 0
+                    while true {
+                        guard let chunk = try await data.readChunk(), !chunk.isEmpty else { break }
+                        try handle.write(contentsOf: chunk)
+                        received += Int64(chunk.count)
+                        if let total, total > 0 {
+                            let fraction = min(1, Double(received) / Double(total))
+                            if throttle.shouldEmit(fraction) {
+                                progress(fraction)
+                            }
+                        }
+                    }
+                    try handle.close()
+                } catch {
+                    try? handle.close()
+                    throw error
+                }
+                data.close()
+                _ = try await readReply()
+                progress(1)
+            } catch {
+                data.close()
+                throw error
             }
-            try handle.close()
-            data.close()
-            _ = try await readReply()
-            progress(1)
         }
     }
 
     func upload(file: URL, to path: String, progress: @escaping @Sendable (Double) -> Void) async throws {
         try await withExclusiveAccess {
+            let throttle = ProgressThrottle()
             let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
             let total = (attributes[.size] as? NSNumber)?.doubleValue ?? 0
             let data = try await enterPassive()
-            _ = try await command("STOR \(path)", expecting: 125...150)
-            let handle = try FileHandle(forReadingFrom: file)
-            var sent: Double = 0
-            while true {
-                let chunk = try handle.read(upToCount: 1 << 16) ?? Data()
-                if chunk.isEmpty { break }
-                try await data.send(chunk)
-                sent += Double(chunk.count)
-                if total > 0 { progress(min(1, sent / total)) }
+            do {
+                _ = try await command("STOR \(path)", expecting: 125...150)
+                let handle = try FileHandle(forReadingFrom: file)
+                do {
+                    var sent: Double = 0
+                    while true {
+                        let chunk = try handle.read(upToCount: 1 << 16) ?? Data()
+                        if chunk.isEmpty { break }
+                        try await data.send(chunk)
+                        sent += Double(chunk.count)
+                        if total > 0 {
+                            let fraction = min(1, sent / total)
+                            if throttle.shouldEmit(fraction) {
+                                progress(fraction)
+                            }
+                        }
+                    }
+                    try handle.close()
+                } catch {
+                    try? handle.close()
+                    throw error
+                }
+                data.closeWrite()
+                _ = try await readReply()
+                data.close()
+                progress(1)
+            } catch {
+                data.close()
+                throw error
             }
-            try handle.close()
-            data.closeWrite()
-            _ = try await readReply()
-            data.close()
-            progress(1)
         }
     }
 

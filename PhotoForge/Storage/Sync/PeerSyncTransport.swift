@@ -71,11 +71,11 @@ final class PeerSyncTransport: ObservableObject {
 
     private var listener: NWListener?
     private var browser: NWBrowser?
-    private let networkQueue = DispatchQueue(label: "com.tapelessbus.photoforge.p2p-sync")
+    nonisolated private static let networkQueue = DispatchQueue(label: "com.tapelessbus.photoforge.p2p-sync")
 
     private init() {}
 
-    static func makePeerToPeerTCPParameters() -> NWParameters {
+    nonisolated static func makePeerToPeerTCPParameters() -> NWParameters {
         let params = NWParameters.tcp
         params.includePeerToPeer = true
         return params
@@ -92,6 +92,11 @@ final class PeerSyncTransport: ObservableObject {
     func startAdvertisingAndBrowsing() {
         startListener()
         startBrowser()
+    }
+
+    func stopBrowsing() {
+        browser?.cancel()
+        browser = nil
     }
 
     func stop() {
@@ -146,11 +151,11 @@ final class PeerSyncTransport: ObservableObject {
                 }
             }
             nwListener.newConnectionHandler = { [weak self] conn in
-                Task {
+                Task.detached(priority: .userInitiated) { [weak self] in
                     await self?.handleIncomingConnection(conn)
                 }
             }
-            nwListener.start(queue: networkQueue)
+            nwListener.start(queue: Self.networkQueue)
             self.listener = nwListener
         } catch {
             self.lastTransportError = error.localizedDescription
@@ -205,13 +210,13 @@ final class PeerSyncTransport: ObservableObject {
                 self?.discoveredPeers = peers
             }
         }
-        nwBrowser.start(queue: networkQueue)
+        nwBrowser.start(queue: Self.networkQueue)
         self.browser = nwBrowser
     }
 
     // MARK: - Outbound Pairing Confirmation
 
-    func performPairingConfirmation(
+    nonisolated func performPairingConfirmation(
         with peer: PairedSyncPeer,
         endpoint: NWEndpoint
     ) async throws {
@@ -220,11 +225,13 @@ final class PeerSyncTransport: ObservableObject {
 
         try await connect(conn, timeoutSeconds: 5.0)
 
+        let localDeviceID = DeviceIdentityStore.currentDeviceID
+        let localDeviceName = await MainActor.run { DeviceIdentityStore.currentDeviceName }
         let session = try SyncCryptoSession(
             role: .initiator,
             pairingKeyBase64: peer.pairingKeyBase64,
-            localDeviceID: DeviceIdentityStore.currentDeviceID,
-            localDeviceName: DeviceIdentityStore.currentDeviceName
+            localDeviceID: localDeviceID,
+            localDeviceName: localDeviceName
         )
         let myHello = session.makeHandshakeMessage()
         try await SyncWireFrame.sendRawFrame(JSONEncoder().encode(myHello), on: conn)
@@ -234,8 +241,8 @@ final class PeerSyncTransport: ObservableObject {
 
         try await sendEncrypted(
             PeerSyncMessage.pairConfirm(
-                deviceID: DeviceIdentityStore.currentDeviceID,
-                deviceName: DeviceIdentityStore.currentDeviceName
+                deviceID: localDeviceID,
+                deviceName: localDeviceName
             ),
             session: session,
             on: conn
@@ -248,7 +255,7 @@ final class PeerSyncTransport: ObservableObject {
 
     /// Tries Bonjour endpoint first (if discovered), then falls back to direct Wi-Fi/Hotspot IPv4 hostHints:port
     /// embedded in the QR payload so pairing works even when routers block multicast mDNS.
-    func performPairingConfirmation(
+    nonisolated func performPairingConfirmation(
         with peer: PairedSyncPeer,
         preferredEndpoint: NWEndpoint?,
         hostHints: [String],
@@ -281,7 +288,7 @@ final class PeerSyncTransport: ObservableObject {
 
     // MARK: - Outbound Initiator Sync
 
-    func performSync(
+    nonisolated func performSync(
         with peer: PairedSyncPeer,
         endpoint: NWEndpoint,
         jobContext: JobExecutionContext?
@@ -291,11 +298,13 @@ final class PeerSyncTransport: ObservableObject {
 
         try await connect(conn, timeoutSeconds: 8.0)
 
+        let localDeviceID = DeviceIdentityStore.currentDeviceID
+        let localDeviceName = await MainActor.run { DeviceIdentityStore.currentDeviceName }
         let session = try SyncCryptoSession(
             role: .initiator,
             pairingKeyBase64: peer.pairingKeyBase64,
-            localDeviceID: DeviceIdentityStore.currentDeviceID,
-            localDeviceName: DeviceIdentityStore.currentDeviceName
+            localDeviceID: localDeviceID,
+            localDeviceName: localDeviceName
         )
         let myHello = session.makeHandshakeMessage()
         try await SyncWireFrame.sendRawFrame(JSONEncoder().encode(myHello), on: conn)
@@ -337,6 +346,10 @@ final class PeerSyncTransport: ObservableObject {
                     downloadedCount += 1
                 }
             }
+            let didDownload = downloadedCount > 0
+            await MainActor.run {
+                CatalogSyncEngine.shared.finalizeIncomingPhotoBatch(refreshPhotos: didDownload)
+            }
         } else {
             try await sendEncrypted(PeerSyncMessage.requestObjects(relativePaths: []), session: session, on: conn)
         }
@@ -356,6 +369,11 @@ final class PeerSyncTransport: ObservableObject {
                 )
                 try await sendPhotoObjectStreamed(relativePath: relPath, session: session, on: conn)
             }
+            if !photoPaths.isEmpty {
+                await MainActor.run {
+                    CatalogSyncEngine.shared.finalizeIncomingPhotoBatch(refreshPhotos: false)
+                }
+            }
         }
 
         try await sendEncrypted(
@@ -368,7 +386,7 @@ final class PeerSyncTransport: ObservableObject {
 
     // MARK: - Inbound Responder Handling
 
-    private func handleIncomingConnection(_ conn: NWConnection) async {
+    nonisolated private func handleIncomingConnection(_ conn: NWConnection) async {
         defer { conn.cancel() }
         do {
             try await connect(conn)
@@ -376,16 +394,20 @@ final class PeerSyncTransport: ObservableObject {
             let peerHelloData = try await SyncWireFrame.receiveRawFrame(on: conn)
             let peerHello = try JSONDecoder().decode(SyncHandshakePayload.self, from: peerHelloData)
 
-            guard let resolved = CatalogSyncEngine.shared.resolveOrCompleteIncomingPairing(for: peerHello) else {
+            guard let resolved = await MainActor.run(body: {
+                CatalogSyncEngine.shared.resolveOrCompleteIncomingPairing(for: peerHello)
+            }) else {
                 throw SyncCryptoError.handshakeAuthenticationFailed
             }
             let matchedPeer = resolved.peer
 
+            let localDeviceID = DeviceIdentityStore.currentDeviceID
+            let localDeviceName = await MainActor.run { DeviceIdentityStore.currentDeviceName }
             let session = try SyncCryptoSession(
                 role: .responder,
                 pairingKeyBase64: matchedPeer.pairingKeyBase64,
-                localDeviceID: DeviceIdentityStore.currentDeviceID,
-                localDeviceName: DeviceIdentityStore.currentDeviceName
+                localDeviceID: localDeviceID,
+                localDeviceName: localDeviceName
             )
             try session.completeHandshake(remote: peerHello)
             let myHello = session.makeHandshakeMessage()
@@ -394,7 +416,9 @@ final class PeerSyncTransport: ObservableObject {
             let firstMessage = try await receiveEncrypted(PeerSyncMessage.self, session: session, on: conn)
             switch firstMessage {
             case .pairConfirm(let deviceID, let deviceName):
-                CatalogSyncEngine.shared.updatePeerName(peerID: deviceID, name: deviceName)
+                await MainActor.run {
+                    CatalogSyncEngine.shared.updatePeerName(peerID: deviceID, name: deviceName)
+                }
                 try await sendEncrypted(
                     PeerSyncMessage.ack(appliedChanges: 0, message: "Paired"),
                     session: session,
@@ -415,20 +439,33 @@ final class PeerSyncTransport: ObservableObject {
 
                 // Serve requested photos to initiator using low-RAM binary chunked streaming (strictly skip videos)
                 let reqMsg = try await receiveEncrypted(PeerSyncMessage.self, session: session, on: conn)
+                var sentAny = false
                 if case .requestObjects(let paths) = reqMsg {
                     for relPath in paths where !PhotoFileFormat.isVideo(relPath) {
                         try await sendPhotoObjectStreamed(relativePath: relPath, session: session, on: conn)
+                        sentAny = true
                     }
                 }
 
                 let missingPhotos = mergeOutcome.missingPhotoPaths.filter { !PhotoFileFormat.isVideo($0) }
                 try await sendEncrypted(PeerSyncMessage.requestObjects(relativePaths: missingPhotos), session: session, on: conn)
+                var receivedAny = false
                 for _ in missingPhotos {
-                    _ = try await receivePhotoObject(session: session, on: conn)
+                    if try await receivePhotoObject(session: session, on: conn) {
+                        receivedAny = true
+                    }
+                }
+                if sentAny || receivedAny {
+                    let shouldRefresh = receivedAny
+                    await MainActor.run {
+                        CatalogSyncEngine.shared.finalizeIncomingPhotoBatch(refreshPhotos: shouldRefresh)
+                    }
                 }
 
                 _ = try? await receiveEncrypted(PeerSyncMessage.self, session: session, on: conn)
-                CatalogSyncEngine.shared.markPeerSynced(peerID: matchedPeer.id)
+                await MainActor.run {
+                    CatalogSyncEngine.shared.markPeerSynced(peerID: matchedPeer.id)
+                }
 
             default:
                 return
@@ -440,14 +477,16 @@ final class PeerSyncTransport: ObservableObject {
 
     // MARK: - Binary Chunked Photo Streaming
 
-    static let streamChunkSize = 512 * 1024
+    nonisolated static let streamChunkSize = 512 * 1024
 
-    private func sendPhotoObjectStreamed(
+    nonisolated private func sendPhotoObjectStreamed(
         relativePath: String,
         session: SyncCryptoSession,
         on conn: NWConnection
     ) async throws {
-        guard let info = try? CatalogSyncEngine.shared.localPhotoObjectFileInfo(relativePath: relativePath) else {
+        guard let info = try? await MainActor.run(body: {
+            try CatalogSyncEngine.shared.localPhotoObjectFileInfo(relativePath: relativePath, deferPersist: true)
+        }) else {
             // Send empty stream header so receiver doesn't stall on a missing file
             try await sendEncrypted(
                 PeerSyncMessage.objectStreamStart(relativePath: relativePath, sha256: "", byteSize: 0, chunkCount: 0),
@@ -475,13 +514,15 @@ final class PeerSyncTransport: ObservableObject {
         defer { try? handle.close() }
 
         for _ in 0..<chunkCount {
-            let chunk = try handle.read(upToCount: chunkSize) ?? Data()
-            let sealedChunk = try session.seal(chunk)
+            let sealedChunk: Data = try autoreleasepool {
+                let chunk = try handle.read(upToCount: chunkSize) ?? Data()
+                return try session.seal(chunk)
+            }
             try await SyncWireFrame.sendRawFrame(sealedChunk, on: conn)
         }
     }
 
-    private func receivePhotoObject(
+    nonisolated private func receivePhotoObject(
         session: SyncCryptoSession,
         on conn: NWConnection
     ) async throws -> Bool {
@@ -489,11 +530,14 @@ final class PeerSyncTransport: ObservableObject {
         switch header {
         case .objectChunk(let relPath, let digest, let data):
             guard !PhotoFileFormat.isVideo(relPath) else { return false }
-            return try CatalogSyncEngine.shared.saveIncomingPhotoObject(
-                relativePath: relPath,
-                expectedSHA256: digest,
-                data: data
-            )
+            return try await MainActor.run {
+                try CatalogSyncEngine.shared.saveIncomingPhotoObject(
+                    relativePath: relPath,
+                    expectedSHA256: digest,
+                    data: data,
+                    deferSideEffects: true
+                )
+            }
 
         case .objectStreamStart(let relPath, let expectedSHA, let byteSize, let chunkCount):
             guard !PhotoFileFormat.isVideo(relPath), byteSize > 0, !expectedSHA.isEmpty else {
@@ -514,10 +558,12 @@ final class PeerSyncTransport: ObservableObject {
             do {
                 for _ in 0..<chunkCount {
                     let cipher = try await SyncWireFrame.receiveRawFrame(on: conn)
-                    let plainChunk = try session.open(cipher)
-                    if !plainChunk.isEmpty {
-                        hasher.update(data: plainChunk)
-                        try handle.write(contentsOf: plainChunk)
+                    try autoreleasepool {
+                        let plainChunk = try session.open(cipher)
+                        if !plainChunk.isEmpty {
+                            hasher.update(data: plainChunk)
+                            try handle.write(contentsOf: plainChunk)
+                        }
                     }
                 }
                 try handle.close()
@@ -528,20 +574,23 @@ final class PeerSyncTransport: ObservableObject {
             }
 
             let actualSHA = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-            return try CatalogSyncEngine.shared.commitStreamedPhotoObject(
-                tempFileURL: tempURL,
-                relativePath: relPath,
-                actualSHA256: actualSHA,
-                expectedSHA256: expectedSHA
-            )
+            return try await MainActor.run {
+                try CatalogSyncEngine.shared.commitStreamedPhotoObject(
+                    tempFileURL: tempURL,
+                    relativePath: relPath,
+                    actualSHA256: actualSHA,
+                    expectedSHA256: expectedSHA,
+                    deferSideEffects: true
+                )
+            }
 
         default:
             return false
         }
     }
 
-    private func connect(_ conn: NWConnection, timeoutSeconds: Double = 8.0) async throws {
-        let queue = self.networkQueue
+    nonisolated private func connect(_ conn: NWConnection, timeoutSeconds: Double = 8.0) async throws {
+        let queue = Self.networkQueue
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let once = PeerOnceFlag()
             conn.stateUpdateHandler = { state in
@@ -572,19 +621,23 @@ final class PeerSyncTransport: ObservableObject {
         }
     }
 
-    private func sendEncrypted<T: Encodable>(_ value: T, session: SyncCryptoSession, on conn: NWConnection) async throws {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        let plain = try encoder.encode(value)
-        let cipher = try session.seal(plain)
+    nonisolated private func sendEncrypted<T: Encodable>(_ value: T, session: SyncCryptoSession, on conn: NWConnection) async throws {
+        let cipher: Data = try autoreleasepool {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let plain = try encoder.encode(value)
+            return try session.seal(plain)
+        }
         try await SyncWireFrame.sendRawFrame(cipher, on: conn)
     }
 
-    private func receiveEncrypted<T: Decodable>(_ type: T.Type, session: SyncCryptoSession, on conn: NWConnection) async throws -> T {
+    nonisolated private func receiveEncrypted<T: Decodable>(_ type: T.Type, session: SyncCryptoSession, on conn: NWConnection) async throws -> T {
         let cipher = try await SyncWireFrame.receiveRawFrame(on: conn)
-        let plain = try session.open(cipher)
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return try decoder.decode(T.self, from: plain)
+        return try autoreleasepool {
+            let plain = try session.open(cipher)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            return try decoder.decode(T.self, from: plain)
+        }
     }
 }

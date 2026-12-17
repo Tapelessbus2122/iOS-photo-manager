@@ -38,11 +38,28 @@ struct DenoiseSettings: Codable, Equatable, Hashable, Sendable {
 
     static func blend(original: [Float], denoised: [Float], strength: Double) -> [Float] {
         let count = min(original.count, denoised.count)
+        guard count > 0 else { return [] }
         let alpha = Float(min(max(strength, 0), 1))
-        let invAlpha = 1 - alpha
+        if alpha <= 0 {
+            return Array(original.prefix(count))
+        }
+        if alpha >= 1 {
+            return Array(denoised.prefix(count))
+        }
+        var alphaVar = alpha
+        var invAlphaVar = 1 - alpha
         var output = [Float](repeating: 0, count: count)
-        for index in 0..<count {
-            output[index] = alpha * denoised[index] + invAlpha * original[index]
+        denoised.withUnsafeBufferPointer { denoisedPtr in
+            original.withUnsafeBufferPointer { originalPtr in
+                output.withUnsafeMutableBufferPointer { outPtr in
+                    vDSP_vsmsma(
+                        denoisedPtr.baseAddress!, 1, &alphaVar,
+                        originalPtr.baseAddress!, 1, &invAlphaVar,
+                        outPtr.baseAddress!, 1,
+                        vDSP_Length(count)
+                    )
+                }
+            }
         }
         return output
     }
@@ -53,6 +70,16 @@ struct DenoiseTilePreviewResult: Sendable {
     let denoised: UIImage
     let exifISO: Double
     let effectiveISO: Double
+}
+
+struct DenoiseTilePreviewPlanes: Sendable {
+    let tile: Int
+    let originalPlane: [Float]
+    let rawDenoisedPlane: [Float]
+    let exifOrientation: UInt32
+    let exifISO: Double
+    let effectiveISO: Double
+    let originalImage: UIImage
 }
 
 struct DenoiseConfiguration {
@@ -108,31 +135,39 @@ final class TiledDenoiser {
              pauseGate: (() -> Bool)? = nil) throws -> PlanarImage {
         guard width > 1, height > 1 else { throw DenoiseError.emptyImage }
 
-        var gpuContext: CIContext?
-        var cpuContext: CIContext?
+        let gpuContext = RawDecoder.sharedGPUContext
+        let cpuContext = RawDecoder.sharedCPUContext
         let tile = configuration.tileSize
         let overlap = min(configuration.overlap, tile / 2)
         let step = tile - overlap
         let cols = max(1, Int(ceil(Double(width) / Double(step))))
         let rows = max(1, Int(ceil(Double(height) / Double(step))))
         let total = cols * rows
+        let tilePixels = tile * tile
+        let planeFloatCount = 3 * tilePixels
 
         let output = try PlanarImage(width: width, height: height)
         let window = Self.raisedCosine(size: tile)
         let clampImage = image.clampedToExtent()
 
         let effectiveISO = configuration.settings.effectiveISO(exifISO: iso)
-        let strength = Float(configuration.settings.clampedStrength)
-        let invStrength = 1 - strength
+        var strength = Float(configuration.settings.clampedStrength)
+        var invStrength = 1 - strength
 
         let input = try MLMultiArray(shape: [NSNumber(value: 1), NSNumber(value: 3), NSNumber(value: tile), NSNumber(value: tile)], dataType: .float16)
         let conditioning = try MLMultiArray(shape: [NSNumber(value: 1), NSNumber(value: 1)], dataType: .float16)
         conditioning[0] = NSNumber(value: Double(Float16(effectiveISO / 6_400)))
-        let inputPointer = input.dataPointer.bindMemory(to: Float16.self, capacity: 3 * tile * tile)
+        let inputPointer = input.dataPointer.bindMemory(to: Float16.self, capacity: planeFloatCount)
+        let featureProvider = try MLDictionaryFeatureProvider(dictionary: [
+            "input": MLFeatureValue(multiArray: input),
+            "cond": MLFeatureValue(multiArray: conditioning),
+        ])
 
-        var rgba = [UInt16](repeating: 0, count: tile * tile * 4)
-        var tilePlane = [Float](repeating: 0, count: 3 * tile * tile)
-        var tileWeight = [Float](repeating: 0, count: tile * tile)
+        var rgba = [UInt16](repeating: 0, count: tilePixels * 4)
+        var tilePlane = [Float](repeating: 0, count: planeFloatCount)
+        var inputFloatScratch = [Float](repeating: 0, count: planeFloatCount)
+        var blendScratch = [Float](repeating: 0, count: planeFloatCount)
+        var tileWeight = [Float](repeating: 0, count: tilePixels)
         for row in 0..<tile {
             for column in 0..<tile {
                 tileWeight[row * tile + column] = window[row] * window[column]
@@ -151,90 +186,94 @@ final class TiledDenoiser {
                 }
                 if isCancelled() { throw DenoiseError.cancelled }
 
-                let left = columnIndex * step
-                let rect = CGRect(x: left, y: ciY, width: tile, height: tile)
-                let patch = clampImage.cropped(to: rect)
+                autoreleasepool {
+                    let left = columnIndex * step
+                    let rect = CGRect(x: left, y: ciY, width: tile, height: tile)
+                    let patch = clampImage.cropped(to: rect)
 
-                let requestedUnits = computeUnitsProvider?() ?? configuration.computeUnits
-                let useSoftwareCI = (softwareRendererProvider?() ?? false) || requestedUnits == .cpuOnly
-                let activeContext: CIContext
-                if useSoftwareCI {
-                    if cpuContext == nil {
-                        cpuContext = RawDecoder.makeContext(softwareRenderer: true)
-                    }
-                    activeContext = cpuContext!
-                } else {
-                    if gpuContext == nil {
-                        gpuContext = RawDecoder.makeContext(softwareRenderer: false)
-                    }
-                    activeContext = gpuContext!
-                }
+                    let requestedUnits = computeUnitsProvider?() ?? configuration.computeUnits
+                    let useSoftwareCI = (softwareRendererProvider?() ?? false) || requestedUnits == .cpuOnly
+                    let activeContext = useSoftwareCI ? cpuContext : gpuContext
 
-                rgba.withUnsafeMutableBytes { raw in
-                    activeContext.render(patch,
-                                         toBitmap: raw.baseAddress!,
-                                         rowBytes: tile * 8,
-                                         bounds: rect,
-                                         format: .RGBAh,
-                                         colorSpace: RawDecoder.linearSpace)
-                }
+                    rgba.withUnsafeMutableBytes { raw in
+                        activeContext.render(patch,
+                                             toBitmap: raw.baseAddress!,
+                                             rowBytes: tile * 8,
+                                             bounds: rect,
+                                             format: .RGBAh,
+                                             colorSpace: RawDecoder.linearSpace)
+                    }
 
-                rgba.withUnsafeBufferPointer { source in
-                    for index in 0..<(tile * tile) {
-                        let base = index * 4
-                        inputPointer[index] = Self.sanitise(Float16(bitPattern: source[base]))
-                        inputPointer[tile * tile + index] = Self.sanitise(Float16(bitPattern: source[base + 1]))
-                        inputPointer[2 * tile * tile + index] = Self.sanitise(Float16(bitPattern: source[base + 2]))
+                    rgba.withUnsafeBufferPointer { source in
+                        let srcPtr = source.baseAddress!
+                        let gPlane = inputPointer + tilePixels
+                        let bPlane = inputPointer + 2 * tilePixels
+                        for index in 0..<tilePixels {
+                            let base = index * 4
+                            inputPointer[index] = Self.sanitise(Float16(bitPattern: srcPtr[base]))
+                            gPlane[index] = Self.sanitise(Float16(bitPattern: srcPtr[base + 1]))
+                            bPlane[index] = Self.sanitise(Float16(bitPattern: srcPtr[base + 2]))
+                        }
                     }
-                }
 
-                // Predict; when backgrounded or if Neural Engine / GPU returns garbage
-                // or is revoked mid-transition, fall back cleanly to CPU-only Core ML.
-                var usable = false
-                if requestedUnits == .cpuOnly {
-                    if cpuModel == nil {
-                        cpuModel = try? ModelCache.shared.model(for: configuration.model, computeUnits: .cpuOnly)
-                    }
-                    if let cpuModel {
-                        usable = (try? predict(cpuModel, input: input, conditioning: conditioning,
-                                               tile: tile, inputPointer: inputPointer, into: &tilePlane)) ?? false
-                    }
-                } else {
-                    usable = (try? predict(model, input: input, conditioning: conditioning,
-                                           tile: tile, inputPointer: inputPointer, into: &tilePlane)) ?? false
-                    if !usable {
+                    // Predict; when backgrounded or if Neural Engine / GPU returns garbage
+                    // or is revoked mid-transition, fall back cleanly to CPU-only Core ML.
+                    var usable = false
+                    if requestedUnits == .cpuOnly {
                         if cpuModel == nil {
                             cpuModel = try? ModelCache.shared.model(for: configuration.model, computeUnits: .cpuOnly)
                         }
                         if let cpuModel {
-                            usable = (try? predict(cpuModel, input: input, conditioning: conditioning,
+                            usable = (try? predict(cpuModel, provider: featureProvider,
                                                    tile: tile, inputPointer: inputPointer, into: &tilePlane)) ?? false
                         }
+                    } else {
+                        usable = (try? predict(model, provider: featureProvider,
+                                               tile: tile, inputPointer: inputPointer, into: &tilePlane)) ?? false
+                        if !usable {
+                            if cpuModel == nil {
+                                cpuModel = try? ModelCache.shared.model(for: configuration.model, computeUnits: .cpuOnly)
+                            }
+                            if let cpuModel {
+                                usable = (try? predict(cpuModel, provider: featureProvider,
+                                                       tile: tile, inputPointer: inputPointer, into: &tilePlane)) ?? false
+                            }
+                        }
                     }
-                }
-                if !usable {
-                    for index in 0..<(3 * tile * tile) {
-                        tilePlane[index] = Float(inputPointer[index])
-                    }
-                } else if strength < 0.999 {
-                    for index in 0..<(3 * tile * tile) {
-                        tilePlane[index] = strength * tilePlane[index] + invStrength * Float(inputPointer[index])
-                    }
-                }
 
-                let validWidth = min(tile, width - left)
-                let validHeight = min(tile, height - top)
-                guard validWidth > 0, validHeight > 0 else { continue }
+                    if !usable {
+                        Self.convertFloat16ToFloat(source: inputPointer, destination: &tilePlane, count: planeFloatCount)
+                    } else if strength < 0.999 {
+                        Self.convertFloat16ToFloat(source: inputPointer, destination: &inputFloatScratch, count: planeFloatCount)
+                        tilePlane.withUnsafeBufferPointer { denoisedPtr in
+                            inputFloatScratch.withUnsafeBufferPointer { origPtr in
+                                blendScratch.withUnsafeMutableBufferPointer { outPtr in
+                                    vDSP_vsmsma(
+                                        denoisedPtr.baseAddress!, 1, &strength,
+                                        origPtr.baseAddress!, 1, &invStrength,
+                                        outPtr.baseAddress!, 1,
+                                        vDSP_Length(planeFloatCount)
+                                    )
+                                }
+                            }
+                        }
+                        swap(&tilePlane, &blendScratch)
+                    }
 
-                tilePlane.withUnsafeBufferPointer { plane in
-                    tileWeight.withUnsafeBufferPointer { weight in
-                        output.add(tile: plane.baseAddress!,
-                                   weights: weight.baseAddress!,
-                                   originX: left,
-                                   originY: top,
-                                   validWidth: validWidth,
-                                   validHeight: validHeight,
-                                   tileSize: tile)
+                    let validWidth = min(tile, width - left)
+                    let validHeight = min(tile, height - top)
+                    if validWidth > 0, validHeight > 0 {
+                        tilePlane.withUnsafeBufferPointer { plane in
+                            tileWeight.withUnsafeBufferPointer { weight in
+                                output.add(tile: plane.baseAddress!,
+                                           weights: weight.baseAddress!,
+                                           originX: left,
+                                           originY: top,
+                                           validWidth: validWidth,
+                                           validHeight: validHeight,
+                                           tileSize: tile)
+                            }
+                        }
                     }
                 }
 
@@ -245,18 +284,18 @@ final class TiledDenoiser {
         return output
     }
 
-    /// Runs a single tile near `normalizedCenter` (in display coordinates) for fast
-    /// interactive previewing of model, strength, and ISO conditioning.
-    func previewTile(image: CIImage,
-                     width: Int,
-                     height: Int,
-                     iso: Double,
-                     exifOrientation: UInt32 = 1,
-                     normalizedCenter: CGPoint = CGPoint(x: 0.5, y: 0.5)) throws -> DenoiseTilePreviewResult {
+    func previewTilePlanes(image: CIImage,
+                           width: Int,
+                           height: Int,
+                           iso: Double,
+                           exifOrientation: UInt32 = 1,
+                           normalizedCenter: CGPoint = CGPoint(x: 0.5, y: 0.5)) throws -> DenoiseTilePreviewPlanes {
         guard width > 1, height > 1 else { throw DenoiseError.emptyImage }
 
-        let context = RawDecoder.makeContext()
+        let context = RawDecoder.sharedGPUContext
         let tile = configuration.tileSize
+        let tilePixels = tile * tile
+        let planeFloatCount = 3 * tilePixels
         let sensorCenter = Self.sensorNormalizedPoint(fromDisplay: normalizedCenter, exifOrientation: exifOrientation)
         let centerX = Int((sensorCenter.x * Double(width)).rounded())
         let centerY = Int((sensorCenter.y * Double(height)).rounded())
@@ -269,7 +308,7 @@ final class TiledDenoiser {
         let rect = CGRect(x: left, y: ciY, width: tile, height: tile)
         let patch = image.clampedToExtent().cropped(to: rect)
 
-        var rgba = [UInt16](repeating: 0, count: tile * tile * 4)
+        var rgba = [UInt16](repeating: 0, count: tilePixels * 4)
         rgba.withUnsafeMutableBytes { raw in
             context.render(patch,
                            toBitmap: raw.baseAddress!,
@@ -283,58 +322,121 @@ final class TiledDenoiser {
         let conditioning = try MLMultiArray(shape: [NSNumber(value: 1), NSNumber(value: 1)], dataType: .float16)
         let effectiveISO = configuration.settings.effectiveISO(exifISO: iso)
         conditioning[0] = NSNumber(value: Double(Float16(effectiveISO / 6_400)))
-        let inputPointer = input.dataPointer.bindMemory(to: Float16.self, capacity: 3 * tile * tile)
+        let inputPointer = input.dataPointer.bindMemory(to: Float16.self, capacity: planeFloatCount)
+        let provider = try MLDictionaryFeatureProvider(dictionary: [
+            "input": MLFeatureValue(multiArray: input),
+            "cond": MLFeatureValue(multiArray: conditioning),
+        ])
 
-        var originalPlane = [Float](repeating: 0, count: 3 * tile * tile)
         rgba.withUnsafeBufferPointer { source in
-            for index in 0..<(tile * tile) {
+            let srcPtr = source.baseAddress!
+            let gPlane = inputPointer + tilePixels
+            let bPlane = inputPointer + 2 * tilePixels
+            for index in 0..<tilePixels {
                 let base = index * 4
-                let r = Self.sanitise(Float16(bitPattern: source[base]))
-                let g = Self.sanitise(Float16(bitPattern: source[base + 1]))
-                let b = Self.sanitise(Float16(bitPattern: source[base + 2]))
-                inputPointer[index] = r
-                inputPointer[tile * tile + index] = g
-                inputPointer[2 * tile * tile + index] = b
-                originalPlane[index] = Float(r)
-                originalPlane[tile * tile + index] = Float(g)
-                originalPlane[2 * tile * tile + index] = Float(b)
+                inputPointer[index] = Self.sanitise(Float16(bitPattern: srcPtr[base]))
+                gPlane[index] = Self.sanitise(Float16(bitPattern: srcPtr[base + 1]))
+                bPlane[index] = Self.sanitise(Float16(bitPattern: srcPtr[base + 2]))
             }
         }
 
-        var denoisedPlane = [Float](repeating: 0, count: 3 * tile * tile)
-        var usable = try predict(model, input: input, conditioning: conditioning,
+        var originalPlane = [Float](repeating: 0, count: planeFloatCount)
+        Self.convertFloat16ToFloat(source: inputPointer, destination: &originalPlane, count: planeFloatCount)
+
+        var denoisedPlane = [Float](repeating: 0, count: planeFloatCount)
+        var usable = try predict(model, provider: provider,
                                  tile: tile, inputPointer: inputPointer, into: &denoisedPlane)
         if !usable {
             if cpuModel == nil {
                 cpuModel = try? ModelCache.shared.model(for: configuration.model, computeUnits: .cpuOnly)
             }
             if let cpuModel {
-                usable = try predict(cpuModel, input: input, conditioning: conditioning,
+                usable = try predict(cpuModel, provider: provider,
                                      tile: tile, inputPointer: inputPointer, into: &denoisedPlane)
             }
         }
         if !usable {
             denoisedPlane = originalPlane
-        } else if configuration.settings.clampedStrength < 0.999 {
-            denoisedPlane = DenoiseSettings.blend(
-                original: originalPlane,
-                denoised: denoisedPlane,
-                strength: configuration.settings.clampedStrength
-            )
         }
 
         let uiOrientation = Self.uiImageOrientation(from: exifOrientation)
-        guard let originalImage = Self.renderLinearTileToUIImage(plane: originalPlane, tile: tile, orientation: uiOrientation),
-              let denoisedImage = Self.renderLinearTileToUIImage(plane: denoisedPlane, tile: tile, orientation: uiOrientation) else {
+        guard let originalImage = Self.renderLinearTileToUIImage(plane: originalPlane, tile: tile, orientation: uiOrientation) else {
             throw DenoiseError.modelFailed("Could not render tile preview.")
         }
 
-        return DenoiseTilePreviewResult(
-            original: originalImage,
-            denoised: denoisedImage,
+        return DenoiseTilePreviewPlanes(
+            tile: tile,
+            originalPlane: originalPlane,
+            rawDenoisedPlane: denoisedPlane,
+            exifOrientation: exifOrientation,
             exifISO: iso,
-            effectiveISO: effectiveISO
+            effectiveISO: effectiveISO,
+            originalImage: originalImage
         )
+    }
+
+    static func renderBlendedPreview(planes: DenoiseTilePreviewPlanes,
+                                     strength: Double) throws -> DenoiseTilePreviewResult {
+        let clamped = min(max(strength, 0), 1)
+        let blendedPlane: [Float]
+        if clamped >= 0.999 {
+            blendedPlane = planes.rawDenoisedPlane
+        } else {
+            blendedPlane = DenoiseSettings.blend(
+                original: planes.originalPlane,
+                denoised: planes.rawDenoisedPlane,
+                strength: clamped
+            )
+        }
+        let uiOrientation = uiImageOrientation(from: planes.exifOrientation)
+        guard let denoisedImage = renderLinearTileToUIImage(plane: blendedPlane, tile: planes.tile, orientation: uiOrientation) else {
+            throw DenoiseError.modelFailed("Could not render tile preview.")
+        }
+        return DenoiseTilePreviewResult(
+            original: planes.originalImage,
+            denoised: denoisedImage,
+            exifISO: planes.exifISO,
+            effectiveISO: planes.effectiveISO
+        )
+    }
+
+    /// Runs a single tile near `normalizedCenter` (in display coordinates) for fast
+    /// interactive previewing of model, strength, and ISO conditioning.
+    func previewTile(image: CIImage,
+                     width: Int,
+                     height: Int,
+                     iso: Double,
+                     exifOrientation: UInt32 = 1,
+                     normalizedCenter: CGPoint = CGPoint(x: 0.5, y: 0.5)) throws -> DenoiseTilePreviewResult {
+        let planes = try previewTilePlanes(
+            image: image,
+            width: width,
+            height: height,
+            iso: iso,
+            exifOrientation: exifOrientation,
+            normalizedCenter: normalizedCenter
+        )
+        return try Self.renderBlendedPreview(planes: planes, strength: configuration.settings.clampedStrength)
+    }
+
+    private static func convertFloat16ToFloat(source: UnsafePointer<Float16>,
+                                              destination: inout [Float],
+                                              count: Int) {
+        destination.withUnsafeMutableBufferPointer { dstBuf in
+            var srcBuffer = vImage_Buffer(
+                data: UnsafeMutableRawPointer(mutating: source),
+                height: 1,
+                width: vImagePixelCount(count),
+                rowBytes: count * MemoryLayout<Float16>.stride
+            )
+            var dstBuffer = vImage_Buffer(
+                data: UnsafeMutableRawPointer(dstBuf.baseAddress!),
+                height: 1,
+                width: vImagePixelCount(count),
+                rowBytes: count * MemoryLayout<Float>.stride
+            )
+            vImageConvert_Planar16FtoPlanarF(&srcBuffer, &dstBuffer, 0)
+        }
     }
 
     private static func renderLinearTileToUIImage(plane: [Float],
@@ -343,16 +445,22 @@ final class TiledDenoiser {
         let count = tile * tile
         guard plane.count >= 3 * count else { return nil }
         var floatRGBA = [Float](repeating: 1, count: count * 4)
-        for row in 0..<tile {
-            // CIImage(bitmapData:) expects bottom-up rows; flip row index.
-            let dstRow = tile - 1 - row
-            for col in 0..<tile {
-                let srcIndex = row * tile + col
-                let dstBase = (dstRow * tile + col) * 4
-                floatRGBA[dstBase] = plane[srcIndex]
-                floatRGBA[dstBase + 1] = plane[count + srcIndex]
-                floatRGBA[dstBase + 2] = plane[2 * count + srcIndex]
-                floatRGBA[dstBase + 3] = 1
+        plane.withUnsafeBufferPointer { srcBuf in
+            floatRGBA.withUnsafeMutableBufferPointer { dstBuf in
+                let src = srcBuf.baseAddress!
+                let dst = dstBuf.baseAddress!
+                for row in 0..<tile {
+                    // CIImage(bitmapData:) expects bottom-up rows; flip row index.
+                    let dstRowOffset = (tile - 1 - row) * tile * 4
+                    let srcRowOffset = row * tile
+                    for col in 0..<tile {
+                        let srcIndex = srcRowOffset + col
+                        let dstBase = dstRowOffset + col * 4
+                        dst[dstBase] = src[srcIndex]
+                        dst[dstBase + 1] = src[count + srcIndex]
+                        dst[dstBase + 2] = src[2 * count + srcIndex]
+                    }
+                }
             }
         }
         let data = floatRGBA.withUnsafeBytes { Data($0) }
@@ -363,9 +471,12 @@ final class TiledDenoiser {
             format: .RGBAf,
             colorSpace: RawDecoder.linearSpace
         )
-        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        let displayContext = CIContext(options: [.workingColorSpace: RawDecoder.linearSpace, .outputColorSpace: srgb])
-        guard let cgImage = displayContext.createCGImage(ciImage, from: ciImage.extent, format: .RGBA8, colorSpace: srgb) else {
+        guard let cgImage = RawDecoder.linearToSRGBDisplayContext.createCGImage(
+            ciImage,
+            from: ciImage.extent,
+            format: .RGBA8,
+            colorSpace: RawDecoder.srgbSpace
+        ) else {
             return nil
         }
         return UIImage(cgImage: cgImage, scale: 1, orientation: orientation)
@@ -406,15 +517,10 @@ final class TiledDenoiser {
 
     /// Runs one tile. Returns false when the output is not trustworthy.
     private func predict(_ model: MLModel,
-                         input: MLMultiArray,
-                         conditioning: MLMultiArray,
+                         provider: MLFeatureProvider,
                          tile: Int,
                          inputPointer: UnsafeMutablePointer<Float16>,
                          into plane: inout [Float]) throws -> Bool {
-        let provider = try MLDictionaryFeatureProvider(dictionary: [
-            "input": MLFeatureValue(multiArray: input),
-            "cond": MLFeatureValue(multiArray: conditioning),
-        ])
         let result = try model.prediction(from: provider)
         guard let array = result.featureValue(for: "output")?.multiArrayValue else {
             throw DenoiseError.modelFailed("missing output tensor")
@@ -427,6 +533,107 @@ final class TiledDenoiser {
         let channelStride = strides[rank - 3]
         let rowStride = strides[rank - 2]
         let columnStride = strides[rank - 1]
+        let tilePixels = tile * tile
+        let totalCount = 3 * tilePixels
+        let dataType = array.dataType
+
+        if columnStride == 1 && (dataType == .float16 || dataType == .float32) {
+            let maxCapacity = max(1, 2 * channelStride + (tile - 1) * rowStride + tile)
+            plane.withUnsafeMutableBufferPointer { dstBuf in
+                let dstBase = dstBuf.baseAddress!
+                if dataType == .float16 {
+                    let f16Ptr = array.dataPointer.bindMemory(to: Float16.self, capacity: maxCapacity)
+                    for channel in 0..<3 {
+                        let channelSrc = f16Ptr + channel * channelStride
+                        let channelDst = dstBase + channel * tilePixels
+                        if rowStride == tile {
+                            var srcV = vImage_Buffer(
+                                data: UnsafeMutableRawPointer(mutating: channelSrc),
+                                height: 1,
+                                width: vImagePixelCount(tilePixels),
+                                rowBytes: tilePixels * MemoryLayout<Float16>.stride
+                            )
+                            var dstV = vImage_Buffer(
+                                data: UnsafeMutableRawPointer(channelDst),
+                                height: 1,
+                                width: vImagePixelCount(tilePixels),
+                                rowBytes: tilePixels * MemoryLayout<Float>.stride
+                            )
+                            vImageConvert_Planar16FtoPlanarF(&srcV, &dstV, 0)
+                        } else {
+                            for row in 0..<tile {
+                                var srcV = vImage_Buffer(
+                                    data: UnsafeMutableRawPointer(mutating: channelSrc + row * rowStride),
+                                    height: 1,
+                                    width: vImagePixelCount(tile),
+                                    rowBytes: tile * MemoryLayout<Float16>.stride
+                                )
+                                var dstV = vImage_Buffer(
+                                    data: UnsafeMutableRawPointer(channelDst + row * tile),
+                                    height: 1,
+                                    width: vImagePixelCount(tile),
+                                    rowBytes: tile * MemoryLayout<Float>.stride
+                                )
+                                vImageConvert_Planar16FtoPlanarF(&srcV, &dstV, 0)
+                            }
+                        }
+                    }
+                } else {
+                    let f32Ptr = array.dataPointer.bindMemory(to: Float.self, capacity: maxCapacity)
+                    for channel in 0..<3 {
+                        let channelSrc = f32Ptr + channel * channelStride
+                        let channelDst = dstBase + channel * tilePixels
+                        if rowStride == tile {
+                            memcpy(channelDst, channelSrc, tilePixels * MemoryLayout<Float>.stride)
+                        } else {
+                            for row in 0..<tile {
+                                memcpy(channelDst + row * tile, channelSrc + row * rowStride, tile * MemoryLayout<Float>.stride)
+                            }
+                        }
+                    }
+                }
+            }
+
+            var sum: Float = 0
+            var minVal: Float = 0
+            var maxVal: Float = 0
+            let length = vDSP_Length(totalCount)
+            plane.withUnsafeBufferPointer { buf in
+                let ptr = buf.baseAddress!
+                vDSP_sve(ptr, 1, &sum, length)
+                vDSP_minv(ptr, 1, &minVal, length)
+                vDSP_maxv(ptr, 1, &maxVal, length)
+            }
+            guard sum.isFinite, minVal > -0.5, maxVal < 1.5 else {
+                return false
+            }
+
+            var totalDifference: Double = 0
+            var samples = 0
+            plane.withUnsafeBufferPointer { buf in
+                let ptr = buf.baseAddress!
+                for channel in 0..<3 {
+                    let channelBase = channel * tilePixels
+                    for row in 0..<tile {
+                        let rowBase = channelBase + row * tile
+                        var column = (7 - (row % 7)) % 7
+                        while column < tile {
+                            let idx = rowBase + column
+                            let difference = abs(ptr[idx] - Float(inputPointer[idx]))
+                            totalDifference += Double(difference)
+                            samples += 1
+                            column += 7
+                        }
+                    }
+                }
+            }
+            // Denoising changes pixels slightly; a large mean change means garbage.
+            return samples == 0 || totalDifference / Double(samples) < 0.08
+        }
+
+        let maxCapacity = max(1, 2 * channelStride + (tile - 1) * rowStride + (tile - 1) * columnStride + 1)
+        let f16Ptr = dataType == .float16 ? array.dataPointer.bindMemory(to: Float16.self, capacity: maxCapacity) : nil
+        let f32Ptr = dataType == .float32 ? array.dataPointer.bindMemory(to: Float.self, capacity: maxCapacity) : nil
 
         var totalDifference: Double = 0
         var samples = 0
@@ -435,15 +642,17 @@ final class TiledDenoiser {
                 for column in 0..<tile {
                     let offset = channel * channelStride + row * rowStride + column * columnStride
                     let value: Float
-                    switch array.dataType {
-                    case .float16: value = Float(array.dataPointer.bindMemory(to: Float16.self, capacity: offset + 1)[offset])
-                    case .float32: value = array.dataPointer.bindMemory(to: Float.self, capacity: offset + 1)[offset]
-                    default: value = Float(truncating: array[offset])
+                    if let f16Ptr {
+                        value = Float(f16Ptr[offset])
+                    } else if let f32Ptr {
+                        value = f32Ptr[offset]
+                    } else {
+                        value = Float(truncating: array[offset])
                     }
                     guard value.isFinite, value > -0.5, value < 1.5 else { return false }
-                    plane[channel * tile * tile + row * tile + column] = value
+                    plane[channel * tilePixels + row * tile + column] = value
                     if (row + column) % 7 == 0 {
-                        let reference = Float(inputPointer[channel * tile * tile + row * tile + column])
+                        let reference = Float(inputPointer[channel * tilePixels + row * tile + column])
                         totalDifference += Double(abs(value - reference))
                         samples += 1
                     }

@@ -538,11 +538,23 @@ struct BatchCubeProcessorSheet: View {
             }
 
             let thumb = await Task.detached(priority: .userInitiated) { () -> UIImage? in
-                guard let source = CGImageSourceCreateWithURL(localURL as CFURL, nil) else { return nil }
+                let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+                guard let source = CGImageSourceCreateWithURL(localURL as CFURL, sourceOpts as CFDictionary) else { return nil }
+                let fastOpts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 1200,
+                    kCGImageSourceShouldCache: false,
+                ]
+                if let fastCG = CGImageSourceCreateThumbnailAtIndex(source, 0, fastOpts as CFDictionary),
+                   max(fastCG.width, fastCG.height) >= 800 {
+                    return UIImage(cgImage: fastCG)
+                }
                 let opts: [CFString: Any] = [
                     kCGImageSourceCreateThumbnailFromImageAlways: true,
                     kCGImageSourceCreateThumbnailWithTransform: true,
                     kCGImageSourceThumbnailMaxPixelSize: 1200,
+                    kCGImageSourceShouldCache: false,
                 ]
                 guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary) else {
                     return nil

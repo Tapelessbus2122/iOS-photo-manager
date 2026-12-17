@@ -26,8 +26,28 @@ struct DenoiseTilePreviewView: View {
     @State private var splitFraction: CGFloat = 0.5
     @State private var isHoldingOriginal = false
 
+    private struct TilePreviewCacheKey: Equatable {
+        let model: DenoiseModel
+        let useAutoISO: Bool
+        let manualISO: Double
+        let centerX: Int
+        let centerY: Int
+        let useANE: Bool
+
+        init(model: DenoiseModel, useAutoISO: Bool, manualISO: Double, center: CGPoint, useANE: Bool) {
+            self.model = model
+            self.useAutoISO = useAutoISO
+            self.manualISO = manualISO
+            self.centerX = Int((center.x * 1000).rounded())
+            self.centerY = Int((center.y * 1000).rounded())
+            self.useANE = useANE
+        }
+    }
+
     @State private var source: TilePreviewSource?
     @State private var previewResult: DenoiseTilePreviewResult?
+    @State private var cachedPlanes: DenoiseTilePreviewPlanes?
+    @State private var cachedPlanesKey: TilePreviewCacheKey?
     @State private var isRendering = false
     @State private var errorText: String?
     @State private var renderTask: Task<Void, Never>?
@@ -73,7 +93,7 @@ struct DenoiseTilePreviewView: View {
                 await loadRawSource()
             }
             .onChange(of: model) { _, _ in scheduleTileRender() }
-            .onChange(of: strength) { _, _ in scheduleTileRender() }
+            .onChange(of: strength) { _, _ in scheduleStrengthReblend() }
             .onChange(of: useAutoISO) { _, _ in scheduleTileRender() }
             .onChange(of: manualISO) { _, _ in scheduleTileRender() }
             .onChange(of: normalizedCenter) { _, _ in scheduleTileRender() }
@@ -368,9 +388,19 @@ struct DenoiseTilePreviewView: View {
         guard let source else { return }
         renderTask?.cancel()
         let selectedModel = model
+        let autoISO = useAutoISO
+        let selectedManualISO = manualISO
         let settingsSnapshot = currentSettings
-        let units: MLComputeUnits = queue.computeOnNeuralEngine ? .cpuAndNeuralEngine : .cpuOnly
+        let useANE = queue.computeOnNeuralEngine
+        let units: MLComputeUnits = useANE ? .cpuAndNeuralEngine : .cpuOnly
         let center = normalizedCenter
+        let targetKey = TilePreviewCacheKey(
+            model: selectedModel,
+            useAutoISO: autoISO,
+            manualISO: selectedManualISO,
+            center: center,
+            useANE: useANE
+        )
 
         isRendering = true
         renderTask = Task {
@@ -379,7 +409,7 @@ struct DenoiseTilePreviewView: View {
             }
             guard !Task.isCancelled else { return }
             do {
-                let result = try await Task.detached(priority: .userInitiated) { () throws -> DenoiseTilePreviewResult in
+                let (planes, result) = try await Task.detached(priority: .userInitiated) { () throws -> (DenoiseTilePreviewPlanes, DenoiseTilePreviewResult) in
                     let mlModel = try ModelCache.shared.model(for: selectedModel, computeUnits: units)
                     let configuration = DenoiseConfiguration(
                         model: selectedModel,
@@ -387,7 +417,7 @@ struct DenoiseTilePreviewView: View {
                         settings: settingsSnapshot
                     )
                     let denoiser = TiledDenoiser(configuration: configuration, model: mlModel)
-                    return try denoiser.previewTile(
+                    let planes = try denoiser.previewTilePlanes(
                         image: source.image,
                         width: source.width,
                         height: source.height,
@@ -395,6 +425,47 @@ struct DenoiseTilePreviewView: View {
                         exifOrientation: source.orientation,
                         normalizedCenter: center
                     )
+                    let rendered = try TiledDenoiser.renderBlendedPreview(
+                        planes: planes,
+                        strength: settingsSnapshot.clampedStrength
+                    )
+                    return (planes, rendered)
+                }.value
+                guard !Task.isCancelled else { return }
+                cachedPlanes = planes
+                cachedPlanesKey = targetKey
+                previewResult = result
+                errorText = nil
+            } catch {
+                guard !Task.isCancelled else { return }
+                errorText = error.localizedDescription
+            }
+            isRendering = false
+        }
+    }
+
+    @MainActor
+    private func scheduleStrengthReblend() {
+        let useANE = queue.computeOnNeuralEngine
+        let targetKey = TilePreviewCacheKey(
+            model: model,
+            useAutoISO: useAutoISO,
+            manualISO: manualISO,
+            center: normalizedCenter,
+            useANE: useANE
+        )
+        guard let planes = cachedPlanes, cachedPlanesKey == targetKey else {
+            scheduleTileRender()
+            return
+        }
+        renderTask?.cancel()
+        let currentStrength = currentSettings.clampedStrength
+        renderTask = Task {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+            guard !Task.isCancelled else { return }
+            do {
+                let result = try await Task.detached(priority: .userInitiated) {
+                    try TiledDenoiser.renderBlendedPreview(planes: planes, strength: currentStrength)
                 }.value
                 guard !Task.isCancelled else { return }
                 previewResult = result
@@ -403,7 +474,6 @@ struct DenoiseTilePreviewView: View {
                 guard !Task.isCancelled else { return }
                 errorText = error.localizedDescription
             }
-            isRendering = false
         }
     }
 }

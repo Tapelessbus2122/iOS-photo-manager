@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct DNGMetadata {
@@ -28,6 +29,14 @@ struct DNGMetadata {
 /// ForwardMatrix1 is Rec.2020 to XYZ(D50) and the calibration illuminant is D65. This
 /// mirrors the non-CFA export path in RawForge's ImageSaver.
 enum DNGWriter {
+    private static let timestampLock = NSLock()
+    private static let timestampFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        return formatter
+    }()
+
     private enum TIFFType: UInt16 {
         case byte = 1
         case ascii = 2
@@ -66,6 +75,8 @@ enum DNGWriter {
     ]
 
     static func write(image: PlanarImage, metadata: DNGMetadata, to url: URL) throws {
+        image.adviseSequentialRead()
+
         let width = metadata.width
         let height = metadata.height
         let bytesPerRow = width * 3 * 2
@@ -153,20 +164,60 @@ enum DNGWriter {
 
         FileManager.default.createFile(atPath: url.path, contents: nil)
         let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        let fd = handle.fileDescriptor
+        _ = Darwin.fcntl(fd, F_NOCACHE, 1)
+
         try handle.write(contentsOf: header)
         try handle.write(contentsOf: ifd0Block)
         if !exifBlock.isEmpty { try handle.write(contentsOf: exifBlock) }
         if !gpsBlock.isEmpty { try handle.write(contentsOf: gpsBlock) }
 
-        var row = [UInt16](repeating: 0, count: width * 3)
-        for y in 0..<height {
-            row.withUnsafeMutableBufferPointer { buffer in
-                image.readRow(y, into: buffer.baseAddress!)
+        let batchRows = min(64, max(1, height))
+        let samplesPerRow = width * 3
+        var chunkBuffer = [UInt16](repeating: 0, count: samplesPerRow * batchRows)
+        var invWeights = [Float](repeating: 0, count: width)
+        var channelScratch = [Float](repeating: 0, count: width)
+
+        var y = 0
+        while y < height {
+            let rowsInChunk = min(batchRows, height - y)
+            try autoreleasepool {
+                chunkBuffer.withUnsafeMutableBufferPointer { buffer in
+                    let basePtr = buffer.baseAddress!
+                    for localRow in 0..<rowsInChunk {
+                        image.readRow(
+                            y + localRow,
+                            into: basePtr + localRow * samplesPerRow,
+                            invWeights: &invWeights,
+                            channelScratch: &channelScratch
+                        )
+                    }
+                }
+                let chunkByteCount = rowsInChunk * bytesPerRow
+                try chunkBuffer.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    try writeAll(fd: fd, pointer: base, byteCount: chunkByteCount)
+                }
             }
-            let chunk = row.withUnsafeBytes { Data($0) }
-            try handle.write(contentsOf: chunk)
+            y += rowsInChunk
         }
         try handle.close()
+    }
+
+    private static func writeAll(fd: Int32, pointer: UnsafeRawPointer, byteCount: Int) throws {
+        var offset = 0
+        while offset < byteCount {
+            let written = Darwin.write(fd, pointer.advanced(by: offset), byteCount - offset)
+            if written > 0 {
+                offset += written
+            } else if written < 0 && errno == EINTR {
+                continue
+            } else {
+                let code = POSIXErrorCode(rawValue: errno) ?? .EIO
+                throw POSIXError(code)
+            }
+        }
     }
 
     // MARK: - Sub-IFDs and metadata builders
@@ -360,9 +411,8 @@ enum DNGWriter {
     }
 
     private static func timestamp(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
-        return formatter.string(from: date)
+        timestampLock.lock()
+        defer { timestampLock.unlock() }
+        return timestampFormatter.string(from: date)
     }
 }

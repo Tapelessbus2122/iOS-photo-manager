@@ -77,37 +77,66 @@ enum VideoCompanionMatcher {
     static func companionFiles(for videoURL: URL, fileManager: FileManager = .default) -> [URL] {
         guard PhotoFileFormat.isVideo(videoURL.lastPathComponent) else { return [] }
         let folder = videoURL.deletingLastPathComponent()
+        let contents = (try? fileManager.contentsOfDirectory(
+            at: folder,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+
+        let subDir = folder.appendingPathComponent("SUB", isDirectory: true)
+        let subContents: [URL]
+        if fileManager.fileExists(atPath: subDir.path) {
+            subContents = (try? fileManager.contentsOfDirectory(
+                at: subDir,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            )) ?? []
+        } else {
+            subContents = []
+        }
+        return companionFiles(for: videoURL, inDirectoryContents: contents, subDirectoryContents: subContents)
+    }
+
+    static func companionFiles(
+        for videoURL: URL,
+        inDirectoryContents contents: [URL],
+        subDirectoryContents: [URL] = []
+    ) -> [URL] {
+        guard PhotoFileFormat.isVideo(videoURL.lastPathComponent) else { return [] }
         let stem = videoURL.deletingPathExtension().lastPathComponent
         let upperStem = stem.uppercased()
+        let expectedXMLM01 = "\(upperStem)M01"
+        let expectedProxyS03 = "\(upperStem)S03"
+
         var matches: [URL] = []
         var seenPaths = Set<String>([videoURL.standardizedFileURL.path])
 
-        let candidateDirs = [folder, folder.appendingPathComponent("SUB", isDirectory: true)]
-        for dir in candidateDirs {
-            guard let contents = try? fileManager.contentsOfDirectory(
-                at: dir,
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            ) else {
-                continue
-            }
-            for item in contents where !item.hasDirectoryPath {
-                let path = item.standardizedFileURL.path
-                guard !seenPaths.contains(path) else { continue }
+        @inline(__always)
+        func scan(_ items: [URL], isSubDirectory: Bool) {
+            for item in items where !item.hasDirectoryPath {
+                let filename = item.lastPathComponent
+                let ext = PhotoFileFormat.extensionUpper(of: filename)
+                guard ext == "XML" || ext == "MP4" || ext == "MOV" || ext == "XMP" else {
+                    continue
+                }
                 let itemStem = item.deletingPathExtension().lastPathComponent.uppercased()
-                let ext = item.pathExtension.uppercased()
-
-                let isXMCSidecar = (ext == "XML") && (itemStem == upperStem || itemStem == "\(upperStem)M01")
+                let isXMCSidecar = (ext == "XML") && (itemStem == upperStem || itemStem == expectedXMLM01)
                 let isProxyMP4 = (ext == "MP4" || ext == "MOV") &&
-                    (itemStem == "\(upperStem)S03" || (dir.lastPathComponent.uppercased() == "SUB" && itemStem.hasPrefix(upperStem)))
+                    (itemStem == expectedProxyS03 || (isSubDirectory && itemStem.hasPrefix(upperStem)))
                 let isXMPSidecar = (ext == "XMP") && itemStem == upperStem
 
-                if isXMCSidecar || isProxyMP4 || isXMPSidecar {
-                    seenPaths.insert(path)
+                guard isXMCSidecar || isProxyMP4 || isXMPSidecar else {
+                    continue
+                }
+                let path = item.standardizedFileURL.path
+                if seenPaths.insert(path).inserted {
                     matches.append(item)
                 }
             }
         }
+
+        scan(contents, isSubDirectory: false)
+        scan(subDirectoryContents, isSubDirectory: true)
         return matches.sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
@@ -145,21 +174,44 @@ enum VideoCompanionMatcher {
 }
 
 enum VideoToolkit {
-    private static let metadataCache = NSCache<NSString, BoxedVideoMetadata>()
-    private static let thumbnailCache = NSCache<NSString, UIImage>()
+    private static let metadataCache: NSCache<NSString, BoxedVideoMetadata> = {
+        let cache = NSCache<NSString, BoxedVideoMetadata>()
+        cache.countLimit = 500
+        _ = memoryWarningObserver
+        return cache
+    }()
+
+    private static let thumbnailCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 100
+        cache.totalCostLimit = 32 * 1024 * 1024
+        _ = memoryWarningObserver
+        return cache
+    }()
+
+    private static let memoryWarningObserver: NSObjectProtocol = {
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            metadataCache.removeAllObjects()
+            thumbnailCache.removeAllObjects()
+        }
+    }()
 
     private final class BoxedVideoMetadata: NSObject {
         let metadata: VideoClipMetadata
         init(_ metadata: VideoClipMetadata) { self.metadata = metadata }
     }
 
-    static func loadMetadata(url: URL) async -> VideoClipMetadata {
+    static func loadMetadata(url: URL, asset: AVURLAsset? = nil) async -> VideoClipMetadata {
         let key = url.standardizedFileURL.path as NSString
         if let cached = metadataCache.object(forKey: key) {
             return cached.metadata
         }
 
-        let asset = AVURLAsset(url: url)
+        let resolvedAsset = asset ?? AVURLAsset(url: url)
         var durationSeconds: Double = 0
         var fps: Double = 0
         var width = 0
@@ -167,30 +219,28 @@ enum VideoToolkit {
         var creationDate: Date?
         var cameraModel: String?
 
-        if let duration = try? await asset.load(.duration) {
+        if let (duration, creationItem, tracks) = try? await resolvedAsset.load(.duration, .creationDate, .tracks) {
             let secs = CMTimeGetSeconds(duration)
             if secs.isFinite && secs > 0 {
                 durationSeconds = secs
             }
-        }
-
-        if let creationItem = try? await asset.load(.creationDate) {
-            creationDate = try? await creationItem.load(.dateValue)
-        }
-
-        if let tracks = try? await asset.loadTracks(withMediaType: .video), let track = tracks.first {
-            if let nominal = try? await track.load(.nominalFrameRate), nominal.isFinite {
-                fps = Double(nominal)
+            if let creationItem {
+                creationDate = try? await creationItem.load(.dateValue)
             }
-            let size = (try? await track.load(.naturalSize)) ?? .zero
-            let transform = (try? await track.load(.preferredTransform)) ?? .identity
-            let oriented = size.applying(transform)
-            width = Int(abs(oriented.width).rounded())
-            height = Int(abs(oriented.height).rounded())
+            if let videoTrack = tracks.first(where: { $0.mediaType == .video }) {
+                if let (nominal, size, transform) = try? await videoTrack.load(.nominalFrameRate, .naturalSize, .preferredTransform) {
+                    if nominal.isFinite {
+                        fps = Double(nominal)
+                    }
+                    let oriented = size.applying(transform)
+                    width = Int(abs(oriented.width).rounded())
+                    height = Int(abs(oriented.height).rounded())
+                }
+            }
         }
 
         let companions = VideoCompanionMatcher.companionFiles(for: url)
-        for comp in companions where comp.pathExtension.uppercased() == "XML" {
+        for comp in companions where PhotoFileFormat.extensionUpper(of: comp.lastPathComponent) == "XML" {
             if let model = VideoCompanionMatcher.parseSonyXMLCameraModel(from: comp) {
                 cameraModel = model
                 break
@@ -223,18 +273,21 @@ enum VideoToolkit {
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: maxPixel, height: maxPixel)
-        generator.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
-        generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
+        generator.requestedTimeToleranceBefore = .positiveInfinity
+        generator.requestedTimeToleranceAfter = .positiveInfinity
 
-        let targetTime = CMTime(seconds: 0.1, preferredTimescale: 600)
         var imageRef: CGImage?
-        imageRef = try? generator.copyCGImage(at: targetTime, actualTime: nil)
+        imageRef = try? generator.copyCGImage(at: .zero, actualTime: nil)
         if imageRef == nil {
-            imageRef = try? generator.copyCGImage(at: .zero, actualTime: nil)
+            generator.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
+            generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
+            let fallbackTime = CMTime(seconds: 0.1, preferredTimescale: 600)
+            imageRef = try? generator.copyCGImage(at: fallbackTime, actualTime: nil)
         }
         guard let cgImage = imageRef else { return nil }
         let uiImage = UIImage(cgImage: cgImage)
-        thumbnailCache.setObject(uiImage, forKey: cacheKey)
+        let cost = max(1, cgImage.bytesPerRow * cgImage.height)
+        thumbnailCache.setObject(uiImage, forKey: cacheKey, cost: cost)
         return uiImage
     }
 

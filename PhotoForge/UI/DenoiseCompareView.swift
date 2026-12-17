@@ -301,21 +301,33 @@ struct DenoiseCompareView: View {
     }
 
     private static func loadImage(at url: URL, fullResolution: Bool) throws -> UIImage {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+        let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOpts as CFDictionary) else {
             throw CocoaError(.fileReadCorruptFile)
         }
         if fullResolution {
-            let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] ?? [:]
+            let props = CGImageSourceCopyPropertiesAtIndex(source, 0, sourceOpts as CFDictionary) as? [CFString: Any] ?? [:]
             let rawOrientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value ?? 1
-            guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, sourceOpts as CFDictionary) else {
                 throw CocoaError(.fileReadCorruptFile)
             }
             return UIImage(cgImage: cgImage, scale: 1, orientation: uiImageOrientation(from: rawOrientation))
+        }
+        let fastOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 2800,
+            kCGImageSourceShouldCache: false,
+        ]
+        if let fastCG = CGImageSourceCreateThumbnailAtIndex(source, 0, fastOptions as CFDictionary),
+           max(fastCG.width, fastCG.height) >= 1600 {
+            return UIImage(cgImage: fastCG)
         }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: 2800,
+            kCGImageSourceShouldCache: false,
         ]
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             throw CocoaError(.fileReadCorruptFile)

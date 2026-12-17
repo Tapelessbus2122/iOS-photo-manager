@@ -50,7 +50,18 @@ final class WebDAVProvider: RemoteProvider, @unchecked Sendable {
         return request
     }
 
+    private var lastVerifiedConnectionAt: Date?
+    private let connectionStateLock = NSLock()
+
     func connect() async throws {
+        let shouldSkip: Bool = connectionStateLock.withLock {
+            if let last = lastVerifiedConnectionAt, Date().timeIntervalSince(last) < 60 {
+                return true
+            }
+            return false
+        }
+        if shouldSkip { return }
+
         let body = """
         <?xml version="1.0" encoding="utf-8" ?>
         <d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>
@@ -64,9 +75,15 @@ final class WebDAVProvider: RemoteProvider, @unchecked Sendable {
         guard (200...299).contains(http.statusCode) || http.statusCode == 207 else {
             throw RemoteError.connection("server returned \(http.statusCode)")
         }
+        connectionStateLock.withLock {
+            lastVerifiedConnectionAt = Date()
+        }
     }
 
     func disconnect() async {
+        connectionStateLock.withLock {
+            lastVerifiedConnectionAt = nil
+        }
         session.invalidateAndCancel()
     }
 
@@ -144,6 +161,14 @@ final class WebDAVProvider: RemoteProvider, @unchecked Sendable {
 }
 
 private final class WebDAVListParser: NSObject, XMLParserDelegate {
+    private static let dateFormatterLock = NSLock()
+    private static let modifiedDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return formatter
+    }()
+
     private(set) var items: [RemoteItem] = []
     private let basePath: String
 
@@ -193,10 +218,9 @@ private final class WebDAVListParser: NSObject, XMLParserDelegate {
         case "href": currentHref = value
         case "getcontentlength": currentSize = Int64(value) ?? 0
         case "getlastmodified":
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
-            currentModified = formatter.date(from: value)
+            currentModified = Self.dateFormatterLock.withLock {
+                Self.modifiedDateFormatter.date(from: value)
+            }
         case "resourcetype": inResourceType = false
         case "response":
             inResponse = false

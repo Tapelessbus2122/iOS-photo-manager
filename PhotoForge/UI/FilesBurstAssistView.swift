@@ -374,18 +374,7 @@ private struct FilesBurstTile: View {
             }
         }
         guard let url = try? LocalStore.localURL(path: item.path, in: location) else { return }
-        let thumb: UIImage? = await Task.detached(priority: .utility) {
-            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-            let options: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: 280
-            ]
-            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-                return nil
-            }
-            return UIImage(cgImage: cgImage)
-        }.value
+        let thumb = await ThumbnailDiskCache.shared.loadAsync(url: url, maxPixel: 280)
         if !Task.isCancelled {
             image = thumb
         }

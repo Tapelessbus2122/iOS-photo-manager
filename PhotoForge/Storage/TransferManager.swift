@@ -369,6 +369,8 @@ final class TransferManager: ObservableObject {
             completionRevision += 1
         }
 
+        pruneCompletedJobsIfNeeded()
+
         if jobContext.taskHandle.isExpired {
             return .interrupted
         }
@@ -394,18 +396,36 @@ final class TransferManager: ObservableObject {
 
         switch (source.isLocalFilesystem, destination.isLocalFilesystem) {
         case (true, true):
-            try LocalStore.transfer(from: item.path,
-                                    source: source,
-                                    toDirectory: destinationPath,
-                                    destination: destination,
-                                    move: move)
+            let sourceFile = try LocalStore.localURL(path: item.path, in: source)
+            let destinationFolder = try LocalStore.localURL(path: destinationPath, in: destination)
+            let moveOnSameLocation = move && source.id == destination.id
+            try await Task.detached(priority: .userInitiated) {
+                let candidate = destinationFolder.appendingPathComponent(sourceFile.lastPathComponent)
+                let target = LocalStore.unique(candidate)
+                if moveOnSameLocation {
+                    try FileManager.default.moveItem(at: sourceFile, to: target)
+                } else {
+                    try FileManager.default.copyItem(at: sourceFile, to: target)
+                    if move {
+                        try FileManager.default.removeItem(at: sourceFile)
+                    }
+                }
+            }.value
+            if let drive = source.drive {
+                ExternalDriveIndex.shared.invalidate(drive)
+            }
+            if let drive = destination.drive {
+                ExternalDriveIndex.shared.invalidate(drive)
+            }
 
         case (true, false):
             guard let profile = destination.profile else { return }
             guard !item.isDirectory else { throw RemoteError.unsupported("folder upload") }
             let sourceFile = try LocalStore.localURL(path: item.path, in: source)
+            let throttle = ProgressThrottle()
             try await provider(profile).upload(localURL: sourceFile,
                                                to: RemotePath.join(destinationPath, item.name)) { [weak self] value in
+                guard throttle.shouldEmit(value) else { return }
                 Task { @MainActor in self?.update(jobID) { $0.progress = value } }
             }
             if move { try LocalStore.delete(item.path, in: source) }
@@ -414,7 +434,9 @@ final class TransferManager: ObservableObject {
             guard let profile = source.profile else { return }
             guard !item.isDirectory else { throw RemoteError.unsupported("folder download") }
             let target = try LocalStore.uniqueTarget(name: item.name, in: destinationPath, location: destination)
+            let throttle = ProgressThrottle()
             try await provider(profile).download(path: item.path, to: target) { [weak self] value in
+                guard throttle.shouldEmit(value) else { return }
                 Task { @MainActor in self?.update(jobID) { $0.progress = value } }
             }
             if move { try? await provider(profile).remove(path: item.path, isDirectory: false) }
@@ -422,21 +444,43 @@ final class TransferManager: ObservableObject {
         case (false, false):
             guard let sourceProfile = source.profile, let destinationProfile = destination.profile else { return }
             guard !item.isDirectory else { throw RemoteError.unsupported("folder copy between servers") }
-            let temporary = temporaryURL(for: item.name)
-            defer { try? FileManager.default.removeItem(at: temporary) }
             let destinationItemPath = RemotePath.join(destinationPath, item.name)
-            try await provider(sourceProfile).download(path: item.path, to: temporary) { [weak self] value in
-                Task { @MainActor in self?.update(jobID) { $0.progress = value * 0.5 } }
-            }
             if sourceProfile.id == destinationProfile.id && move {
                 try await provider(sourceProfile).move(from: item.path, to: destinationItemPath)
-            } else {
-                try await provider(destinationProfile).upload(localURL: temporary,
-                                                              to: destinationItemPath) { [weak self] value in
-                    Task { @MainActor in self?.update(jobID) { $0.progress = 0.5 + value * 0.5 } }
-                }
-                if move { try? await provider(sourceProfile).remove(path: item.path, isDirectory: false) }
+                update(jobID) { $0.progress = 1 }
+                return
             }
+
+            let temporary = temporaryURL(for: item.name)
+            defer { try? FileManager.default.removeItem(at: temporary) }
+            let dlThrottle = ProgressThrottle()
+            try await provider(sourceProfile).download(path: item.path, to: temporary) { [weak self] value in
+                let scaled = value * 0.5
+                guard dlThrottle.shouldEmit(scaled) else { return }
+                Task { @MainActor in self?.update(jobID) { $0.progress = scaled } }
+            }
+            let ulThrottle = ProgressThrottle()
+            try await provider(destinationProfile).upload(localURL: temporary,
+                                                          to: destinationItemPath) { [weak self] value in
+                let scaled = 0.5 + value * 0.5
+                guard ulThrottle.shouldEmit(scaled) else { return }
+                Task { @MainActor in self?.update(jobID) { $0.progress = scaled } }
+            }
+            if move { try? await provider(sourceProfile).remove(path: item.path, isDirectory: false) }
+        }
+    }
+
+    private func pruneCompletedJobsIfNeeded(limit: Int = 100) {
+        var terminalCount = 0
+        for job in jobs where job.status != .queued && job.status != .running {
+            terminalCount += 1
+        }
+        guard terminalCount > limit else { return }
+        var toDrop = terminalCount - limit
+        jobs.removeAll { job in
+            guard toDrop > 0, job.status != .queued, job.status != .running else { return false }
+            toDrop -= 1
+            return true
         }
     }
 
