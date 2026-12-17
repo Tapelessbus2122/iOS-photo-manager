@@ -588,6 +588,8 @@ private struct PhotoComparePane: View {
     @State private var focusResult: PhotoFocusSharpnessResult?
     @State private var loupePatch: UIImage?
     @State private var isAnalyzing = false
+    @State private var analysisTask: Task<Void, Never>?
+    @State private var focusTask: Task<Void, Never>?
     @State private var lastCanvasSize: CGSize = .zero
 
     @State private var localScale: CGFloat = 1
@@ -815,6 +817,8 @@ private struct PhotoComparePane: View {
             if showFocusLoupe && !syncZoom { refreshLoupePatch() }
         }
         .onDisappear {
+            analysisTask?.cancel()
+            focusTask?.cancel()
             if let cachedRemoteURL {
                 try? FileManager.default.removeItem(at: cachedRemoteURL)
                 self.cachedRemoteURL = nil
@@ -1009,10 +1013,21 @@ private struct PhotoComparePane: View {
     @MainActor
     private func ensureAnalysisIfNeeded() {
         guard showHistogram || showClipping || showFocusPeaking else { return }
-        guard analysis == nil, !isAnalyzing, let currentImage = image else { return }
+        let needsClipping = showClipping && analysis?.clippingOverlay == nil
+        let needsFocus = showFocusPeaking && analysis?.focusPeakingOverlay == nil
+        if analysis != nil && !needsClipping && !needsFocus { return }
+        guard let currentImage = image else { return }
+        analysisTask?.cancel()
         isAnalyzing = true
-        Task {
-            let result = await PhotoImageAnalyzer.analyze(currentImage)
+        let includeClipping = showClipping
+        let includeFocusPeaking = showFocusPeaking
+        analysisTask = Task {
+            let result = await PhotoImageAnalyzer.analyze(
+                currentImage,
+                includeClipping: includeClipping,
+                includeFocusPeaking: includeFocusPeaking
+            )
+            guard !Task.isCancelled else { return }
             analysis = result
             isAnalyzing = false
         }
@@ -1020,6 +1035,11 @@ private struct PhotoComparePane: View {
 
     @MainActor
     private func load() async {
+        analysisTask?.cancel()
+        analysisTask = nil
+        focusTask?.cancel()
+        focusTask = nil
+        isAnalyzing = false
         isLoading = true
         defer { isLoading = false }
         let fullRes = fullResolution
@@ -1058,8 +1078,10 @@ private struct PhotoComparePane: View {
             if showFocusLoupe { refreshLoupePatch() }
             if focusResult == nil {
                 let current = loaded.0
-                Task {
+                focusTask?.cancel()
+                focusTask = Task {
                     if let res = await PhotoFocusSharpnessAnalyzer.analyze(current) {
+                        guard !Task.isCancelled else { return }
                         focusResult = res
                         localLoupePoint = res.normalizedFocusPoint
                         onFocusDetected(res.normalizedFocusPoint)
@@ -1075,11 +1097,12 @@ private struct PhotoComparePane: View {
 
     private static func preview(_ url: URL, fullResolution: Bool) async throws -> (UIImage, String) {
         try await Task.detached(priority: .utility) {
-            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            let noCache = [kCGImageSourceShouldCache: false] as CFDictionary
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, noCache) else {
                 throw CocoaError(.fileReadCorruptFile)
             }
 
-            let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] ?? [:]
+            let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, noCache) as? [CFString: Any] ?? [:]
             let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
 
             let resultImage: UIImage
@@ -1088,21 +1111,32 @@ private struct PhotoComparePane: View {
                 guard let fullCG = CGImageSourceCreateImageAtIndex(
                     source,
                     0,
-                    [kCGImageSourceShouldCache: false] as CFDictionary
+                    noCache
                 ) else {
                     throw CocoaError(.fileReadCorruptFile)
                 }
                 resultImage = UIImage(cgImage: fullCG, scale: 1, orientation: uiImageOrientation(from: rawOrientation))
             } else {
-                guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(
-                    source,
-                    0,
-                    [
+                let embeddedOptions: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 1800,
+                    kCGImageSourceShouldCache: false
+                ]
+                var resolvedCG = CGImageSourceCreateThumbnailAtIndex(source, 0, embeddedOptions as CFDictionary)
+                if let candidate = resolvedCG, max(candidate.width, candidate.height) < 1000 {
+                    resolvedCG = nil
+                }
+                if resolvedCG == nil {
+                    let fullOptions: [CFString: Any] = [
                         kCGImageSourceCreateThumbnailFromImageAlways: true,
                         kCGImageSourceCreateThumbnailWithTransform: true,
-                        kCGImageSourceThumbnailMaxPixelSize: 1800
-                    ] as CFDictionary
-                ) else {
+                        kCGImageSourceThumbnailMaxPixelSize: 1800,
+                        kCGImageSourceShouldCache: false
+                    ]
+                    resolvedCG = CGImageSourceCreateThumbnailAtIndex(source, 0, fullOptions as CFDictionary)
+                }
+                guard let thumbnail = resolvedCG else {
                     throw CocoaError(.fileReadCorruptFile)
                 }
                 resultImage = UIImage(cgImage: thumbnail)
@@ -1131,7 +1165,7 @@ private struct PhotoComparePane: View {
         }.value
     }
 
-    private static func uiImageOrientation(from exifOrientation: UInt32) -> UIImage.Orientation {
+    nonisolated private static func uiImageOrientation(from exifOrientation: UInt32) -> UIImage.Orientation {
         switch exifOrientation {
         case 2: return .upMirrored
         case 3: return .down

@@ -663,11 +663,18 @@ struct SunLightPlannerSheet: View {
         }
     }
 
-    private func formattedTime(_ date: Date) -> String {
+    private static let timeFormatterLock = NSLock()
+    private static let timeFormatter: DateFormatter = {
         let formatter = DateFormatter()
-        formatter.timeZone = resolvedTimeZone
         formatter.dateFormat = "HH:mm"
-        return formatter.string(from: date)
+        return formatter
+    }()
+
+    private func formattedTime(_ date: Date) -> String {
+        Self.timeFormatterLock.lock()
+        defer { Self.timeFormatterLock.unlock() }
+        Self.timeFormatter.timeZone = resolvedTimeZone
+        return Self.timeFormatter.string(from: date)
     }
 
     private func moonDetailText(_ lunar: LunarSnapshot) -> String {

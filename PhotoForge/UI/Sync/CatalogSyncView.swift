@@ -556,7 +556,7 @@ struct CatalogSyncView: View {
     }
 
     private func generateQRCode(from text: String) -> UIImage? {
-        let context = CIContext(options: [.useSoftwareRenderer: true])
+        let context = RawDecoder.sharedCPUContext
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(text.utf8)
         filter.correctionLevel = "M"

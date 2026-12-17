@@ -1,15 +1,21 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 enum FileDigest {
     static func sha256(_ url: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
+        _ = Darwin.fcntl(handle.fileDescriptor, F_NOCACHE, 1)
         var hasher = SHA256()
         while true {
-            let data = try handle.read(upToCount: 1_048_576) ?? Data()
-            if data.isEmpty { break }
-            hasher.update(data: data)
+            let shouldContinue: Bool = try autoreleasepool {
+                let data = try handle.read(upToCount: 1_048_576) ?? Data()
+                if data.isEmpty { return false }
+                hasher.update(data: data)
+                return true
+            }
+            if !shouldContinue { break }
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
@@ -42,12 +48,17 @@ enum FileDigest {
             try? input.close()
             try? output.close()
         }
+        _ = Darwin.fcntl(input.fileDescriptor, F_NOCACHE, 1)
         try input.seek(toOffset: offset)
         try output.seekToEnd()
         while true {
-            let data = try input.read(upToCount: 1_048_576) ?? Data()
-            if data.isEmpty { break }
-            try output.write(contentsOf: data)
+            let shouldContinue: Bool = try autoreleasepool {
+                let data = try input.read(upToCount: 1_048_576) ?? Data()
+                if data.isEmpty { return false }
+                try output.write(contentsOf: data)
+                return true
+            }
+            if !shouldContinue { break }
         }
         try output.synchronize()
     }
@@ -69,11 +80,15 @@ enum FileDigest {
         }
         var remaining = length
         while remaining > 0 {
-            let count = Int(min(remaining, 1_048_576))
-            let sourceData = try input.read(upToCount: count) ?? Data()
-            let partialData = try existing.read(upToCount: count) ?? Data()
-            guard sourceData.count == count, partialData == sourceData else { return false }
-            remaining -= UInt64(count)
+            let matches: Bool = try autoreleasepool {
+                let count = Int(min(remaining, 1_048_576))
+                let sourceData = try input.read(upToCount: count) ?? Data()
+                let partialData = try existing.read(upToCount: count) ?? Data()
+                guard sourceData.count == count, partialData == sourceData else { return false }
+                remaining -= UInt64(count)
+                return true
+            }
+            if !matches { return false }
         }
         return true
     }

@@ -166,21 +166,28 @@ struct MotorsportSession: Codable, Identifiable, Equatable {
         annotations = try container.decodeIfPresent([String: MotorsportPhotoMetadata].self, forKey: .annotations) ?? [:]
     }
 
+    private static let scheduleFormatterLock = NSLock()
+    private static let scheduleFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+    private static let folderNameAllowedChars = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+
     func scheduleSummary(in timeZone: TimeZone = .current) -> String? {
         guard let scheduledStart else { return nil }
-        let formatter = DateFormatter()
-        formatter.timeZone = timeZone
-        formatter.dateFormat = "HH:mm"
-        let startText = formatter.string(from: scheduledStart)
+        Self.scheduleFormatterLock.lock()
+        defer { Self.scheduleFormatterLock.unlock() }
+        Self.scheduleFormatter.timeZone = timeZone
+        let startText = Self.scheduleFormatter.string(from: scheduledStart)
         if let scheduledEnd, scheduledEnd > scheduledStart {
-            return "\(startText)–\(formatter.string(from: scheduledEnd))"
+            return "\(startText)–\(Self.scheduleFormatter.string(from: scheduledEnd))"
         }
         return startText
     }
 
     var folderName: String {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
-        let characters = name.lowercased().unicodeScalars.map { allowed.contains($0) ? Character($0) : "-" }
+        let characters = name.lowercased().unicodeScalars.map { Self.folderNameAllowedChars.contains($0) ? Character($0) : "-" }
         let component = String(characters).split(separator: "-").joined(separator: "-")
         return "\(component.isEmpty ? "session" : String(component.prefix(48)))-\(id.uuidString.prefix(8).lowercased())"
     }
@@ -587,6 +594,7 @@ final class MotorsportLibrary: ObservableObject {
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var pinsByEvent: [String: [MotorsportPositionPin]] = [:]
     private var clockOffsetsByEvent: [String: [String: Int]] = [:]
+    nonisolated(unsafe) private var memoryWarningObserver: NSObjectProtocol?
     private let supportedPhotoExtensions: Set<String> = [
         "arw", "cr2", "cr3", "dng", "heic", "heif", "hif", "jpeg", "jpg",
         "nef", "orf", "png", "raf", "rw2", "tif", "tiff"
@@ -629,6 +637,21 @@ final class MotorsportLibrary: ObservableObject {
             errorMessage = error.localizedDescription
         }
         registerJobResumers()
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                MotorsportLibrary.clearCaptureDetailsCache()
+            }
+        }
+    }
+
+    deinit {
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
     }
 
     static var libraryRoot: URL {
@@ -1386,7 +1409,7 @@ final class MotorsportLibrary: ObservableObject {
             return
         }
         try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
-        let keys: [URLResourceKey] = [.contentModificationDateKey, .creationDateKey]
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .creationDateKey, .fileSizeKey]
         let allEntries = try fileManager.contentsOfDirectory(at: folder,
                                                              includingPropertiesForKeys: keys,
                                                              options: [.skipsHiddenFiles])
@@ -1406,7 +1429,11 @@ final class MotorsportLibrary: ObservableObject {
             .map { url in
                 let values = try? url.resourceValues(forKeys: Set(keys))
                 let kind = PhotoFileFormat.mediaKind(for: url.lastPathComponent)
-                let captureDetails = Self.captureDetails(at: url)
+                let captureDetails = Self.cachedCaptureDetails(
+                    at: url,
+                    size: Int64(values?.fileSize ?? 0),
+                    modified: values?.contentModificationDate
+                )
                 let camera = captureDetails.camera
                 let date = captureDetails.date
                     ?? values?.creationDate
@@ -1460,24 +1487,42 @@ final class MotorsportLibrary: ObservableObject {
         }
 
         let existingPhotos = try libraryPhotoURLs()
-        var knownDigests = Set<String>()
-        for (index, url) in existingPhotos.enumerated() {
-            importStatus = "Checking library photos \(index + 1) of \(existingPhotos.count)"
-            let digest = try await Task.detached(priority: .utility) {
-                try FileDigest.sha256(url)
-            }.value
-            knownDigests.insert(digest)
-        }
+        let digestCache = CatalogSyncEngine.shared.digestCache
+        let throttle = ProgressThrottle()
+        let existingTotal = existingPhotos.count
+        let knownDigestsList = try await Task.detached(priority: .utility) { [weak self] in
+            var digests: [String] = []
+            digests.reserveCapacity(existingTotal)
+            for (index, url) in existingPhotos.enumerated() {
+                try Task.checkCancellation()
+                let progress = existingTotal > 0 ? Double(index + 1) / Double(existingTotal) : 1.0
+                if throttle.shouldEmit(progress) {
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isImporting else { return }
+                        self.importStatus = "Checking library photos \(index + 1) of \(existingTotal)"
+                    }
+                }
+                digests.append(try digestCache.sha256(for: url))
+            }
+            digestCache.persistIfDirty()
+            return digests
+        }.value
+        var knownDigests = Set(knownDigestsList)
 
         let allowed = supportedMediaExtensions
         var candidates: [MotorsportImportCandidate] = []
         var unsupportedNames: [String] = []
+        let urlTotal = urls.count
+        throttle.reset()
         for (index, url) in urls.enumerated() {
             guard allowed.contains(url.pathExtension.lowercased()) else {
                 unsupportedNames.append(url.lastPathComponent)
                 continue
             }
-            importStatus = "Checking selected media \(index + 1) of \(urls.count)"
+            let progress = urlTotal > 0 ? Double(index + 1) / Double(urlTotal) : 1.0
+            if throttle.shouldEmit(progress) {
+                importStatus = "Checking selected media \(index + 1) of \(urlTotal)"
+            }
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             let digest = try await Task.detached(priority: .utility) {
@@ -3167,21 +3212,92 @@ final class MotorsportLibrary: ObservableObject {
         return "\(target.location.id)|\(path)"
     }
 
-    private static func safeFilename(_ value: String) -> String {
-        let invalid = CharacterSet(charactersIn: "/\\:?%*|\"<>")
-            .union(.newlines)
-            .union(.controlCharacters)
-        let replaced = String(value.unicodeScalars.map { invalid.contains($0) ? "_" : Character($0) })
-            .trimmingCharacters(in: CharacterSet(charactersIn: " ."))
-        return String((replaced.isEmpty ? "Photo" : replaced).prefix(120))
+    private struct CaptureDetailsKey: Hashable {
+        let path: String
+        let size: Int64
+        let modifiedTime: TimeInterval
     }
 
-    private static func timestamp(_ date: Date) -> String {
+    private struct CachedCaptureDetails {
+        let date: Date?
+        let coordinate: CLLocationCoordinate2D?
+        let camera: MotorsportCameraIdentity
+        let settings: MotorsportCaptureSettings
+    }
+
+    private static let safeFilenameInvalidChars: CharacterSet = CharacterSet(charactersIn: "/\\:?%*|\"<>")
+        .union(.newlines)
+        .union(.controlCharacters)
+    private static let safeFilenameTrimChars = CharacterSet(charactersIn: " .")
+
+    private static let timestampFormatterLock = NSLock()
+    private static let timestampFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.dateFormat = "yyyyMMdd-HHmmss"
-        return formatter.string(from: date)
+        return formatter
+    }()
+
+    private static let captureDateFormatterLock = NSLock()
+    private static let captureDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        return formatter
+    }()
+
+    private static let captureDetailsLock = NSLock()
+    private static var captureDetailsCache: [CaptureDetailsKey: CachedCaptureDetails] = [:]
+    private static let maxCachedCaptureDetailsCount = 5_000
+
+    static func clearCaptureDetailsCache() {
+        captureDetailsLock.lock()
+        captureDetailsCache.removeAll()
+        captureDetailsLock.unlock()
+    }
+
+    private static func cachedCaptureDetails(at url: URL, size: Int64, modified: Date?) -> (date: Date?,
+                                                                                            coordinate: CLLocationCoordinate2D?,
+                                                                                            camera: MotorsportCameraIdentity,
+                                                                                            settings: MotorsportCaptureSettings) {
+        let key = CaptureDetailsKey(
+            path: url.path,
+            size: size,
+            modifiedTime: modified?.timeIntervalSinceReferenceDate ?? -1
+        )
+        captureDetailsLock.lock()
+        let hit = captureDetailsCache[key]
+        captureDetailsLock.unlock()
+        if let hit {
+            return (hit.date, hit.coordinate, hit.camera, hit.settings)
+        }
+        let computed = captureDetails(at: url)
+        let entry = CachedCaptureDetails(
+            date: computed.date,
+            coordinate: computed.coordinate,
+            camera: computed.camera,
+            settings: computed.settings
+        )
+        captureDetailsLock.lock()
+        if captureDetailsCache.count >= maxCachedCaptureDetailsCount {
+            captureDetailsCache.removeAll(keepingCapacity: true)
+        }
+        captureDetailsCache[key] = entry
+        captureDetailsLock.unlock()
+        return computed
+    }
+
+    private static func safeFilename(_ value: String) -> String {
+        let replaced = String(value.unicodeScalars.map { safeFilenameInvalidChars.contains($0) ? "_" : Character($0) })
+            .trimmingCharacters(in: safeFilenameTrimChars)
+        return String((replaced.isEmpty ? "Photo" : replaced).prefix(120))
+    }
+
+    private static func timestamp(_ date: Date) -> String {
+        timestampFormatterLock.lock()
+        defer { timestampFormatterLock.unlock() }
+        return timestampFormatter.string(from: date)
     }
 
     nonisolated private static func xmlEscape(_ value: String) -> String {
@@ -3193,8 +3309,9 @@ final class MotorsportLibrary: ObservableObject {
     }
 
     nonisolated private static func exifSummaryForAnalytics(at url: URL) -> (camera: String, lens: String, focalLength: Double?) {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+        let noCache = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, noCache),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, noCache) as? [CFString: Any] else {
             return (unknownCameraIdentity.displayName, "", nil)
         }
         let camera = captureCameraIdentity(from: properties).displayName
@@ -3206,8 +3323,9 @@ final class MotorsportLibrary: ObservableObject {
                                                          coordinate: CLLocationCoordinate2D?,
                                                          camera: MotorsportCameraIdentity,
                                                          settings: MotorsportCaptureSettings) {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+        let noCache = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, noCache),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, noCache) as? [CFString: Any] else {
             return (nil, nil, unknownCameraIdentity, MotorsportCaptureSettings(iso: nil,
                                                                                shutterSpeed: nil,
                                                                                aperture: nil,
@@ -3245,11 +3363,12 @@ final class MotorsportLibrary: ObservableObject {
     private static func captureDate(from properties: [CFString: Any]) -> Date? {
         guard let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any],
               let text = exif[kCGImagePropertyExifDateTimeOriginal] as? String else { return nil }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone.current
-        formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
-        guard let date = formatter.date(from: text) else { return nil }
+        let currentTimeZone = TimeZone.current
+        captureDateFormatterLock.lock()
+        captureDateFormatter.timeZone = currentTimeZone
+        let parsed = captureDateFormatter.date(from: text)
+        captureDateFormatterLock.unlock()
+        guard let date = parsed else { return nil }
         let subsecond = (exif["SubsecTimeOriginal" as CFString] as? String)
             ?? (exif["SubsecTimeOriginal" as CFString] as? NSNumber)?.stringValue
         guard let subsecond, let fraction = Double("0.\(subsecond)") else { return date }

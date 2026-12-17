@@ -19,12 +19,36 @@ enum PhotoFileFormat {
 
     static let allPhotoExtensionsLower: Set<String> = Set(allPhotoExtensionsUpper.map { $0.lowercased() })
 
+    private nonisolated static func lastPathComponent(of filename: String) -> Substring {
+        var slice = filename[...]
+        while slice.count > 1 && slice.last == "/" {
+            slice.removeLast()
+        }
+        if let slash = slice.lastIndex(of: "/") {
+            return slice[slice.index(after: slash)...]
+        }
+        return slice
+    }
+
     nonisolated static func extensionUpper(of filename: String) -> String {
-        URL(fileURLWithPath: filename).pathExtension.uppercased()
+        let component = lastPathComponent(of: filename)
+        guard let dot = component.lastIndex(of: "."),
+              dot > component.startIndex else {
+            return ""
+        }
+        let afterDot = component.index(after: dot)
+        guard afterDot < component.endIndex else { return "" }
+        return component[afterDot...].uppercased()
     }
 
     nonisolated static func stem(of filename: String) -> String {
-        URL(fileURLWithPath: filename).deletingPathExtension().lastPathComponent
+        let component = lastPathComponent(of: filename)
+        guard let dot = component.lastIndex(of: "."),
+              dot > component.startIndex,
+              component.index(after: dot) < component.endIndex else {
+            return String(component)
+        }
+        return String(component[..<dot])
     }
 
     nonisolated static func isRAW(_ filename: String) -> Bool {

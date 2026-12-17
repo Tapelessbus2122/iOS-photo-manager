@@ -220,6 +220,7 @@ struct RootView: View {
             ShootHealthMonitor.shared.setApplicationActive(phase == .active)
             if phase == .background {
                 CatalogSyncEngine.shared.flushPendingPersistence()
+                PhotoAnnotationStore.flushPendingPersistence()
                 let activeRecords = jobManager.records.filter { $0.state.isActive }
                 if !activeRecords.contains(where: { $0.kind == .catalogSync }) {
                     PeerSyncTransport.shared.stop()

@@ -45,7 +45,7 @@ enum StorageUsageScanner {
         return await Task.detached(priority: .utility) {
             let inboxStats = folderStats(at: inboxURL)
             let exportsStats = folderStats(at: exportsURL)
-            let motorsportStats = folderStats(at: motorsportURL)
+            let (motorsportStats, eventStatsByID) = motorsportStatsAndEvents(at: motorsportURL)
             let cachesStats = cachesURL.map { folderStats(at: $0) } ?? (0, 0)
 
             var otherDocsBytes: Int64 = 0
@@ -71,8 +71,7 @@ enum StorageUsageScanner {
             }
 
             let eventBreakdown: [MotorsportEventStorageUsage] = eventInputs.map { id, name, track in
-                let folder = motorsportURL.appendingPathComponent(id.uuidString, isDirectory: true)
-                let stats = folderStats(at: folder)
+                let stats = eventStatsByID[id.uuidString.lowercased()] ?? (0, 0)
                 return MotorsportEventStorageUsage(
                     id: id,
                     eventName: name,
@@ -131,6 +130,53 @@ enum StorageUsageScanner {
         }.value
     }
 
+    private static func motorsportStatsAndEvents(at motorsportURL: URL) -> (
+        total: (bytes: Int64, files: Int),
+        byEventID: [String: (bytes: Int64, files: Int)]
+    ) {
+        guard FileManager.default.fileExists(atPath: motorsportURL.path) else {
+            return ((0, 0), [:])
+        }
+        guard let enumerator = FileManager.default.enumerator(
+            at: motorsportURL,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return ((0, 0), [:])
+        }
+
+        let rootPath = motorsportURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        var totalBytes: Int64 = 0
+        var totalFiles = 0
+        var byEvent: [String: (bytes: Int64, files: Int)] = [:]
+
+        while let next = autoreleasepool(invoking: { enumerator.nextObject() as? URL }) {
+            autoreleasepool {
+                guard let values = try? next.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                      values.isRegularFile == true else {
+                    return
+                }
+                let size = Int64(values.fileSize ?? 0)
+                totalBytes += size
+                totalFiles += 1
+
+                let fullPath = next.resolvingSymlinksInPath().standardizedFileURL.path
+                if fullPath.hasPrefix(prefix) {
+                    let rel = fullPath.dropFirst(prefix.count)
+                    let eventFolder = rel.split(separator: "/", maxSplits: 1).first.map { String($0).lowercased() }
+                    if let eventFolder, !eventFolder.isEmpty {
+                        var current = byEvent[eventFolder] ?? (0, 0)
+                        current.bytes += size
+                        current.files += 1
+                        byEvent[eventFolder] = current
+                    }
+                }
+            }
+        }
+        return ((totalBytes, totalFiles), byEvent)
+    }
+
     private static func folderStats(at directory: URL) -> (bytes: Int64, files: Int) {
         guard FileManager.default.fileExists(atPath: directory.path) else {
             return (0, 0)
@@ -144,13 +190,15 @@ enum StorageUsageScanner {
         }
         var totalBytes: Int64 = 0
         var totalFiles = 0
-        for case let fileURL as URL in enumerator {
-            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-                  values.isRegularFile == true else {
-                continue
+        while let fileURL = autoreleasepool(invoking: { enumerator.nextObject() as? URL }) {
+            autoreleasepool {
+                guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                      values.isRegularFile == true else {
+                    return
+                }
+                totalBytes += Int64(values.fileSize ?? 0)
+                totalFiles += 1
             }
-            totalBytes += Int64(values.fileSize ?? 0)
-            totalFiles += 1
         }
         return (totalBytes, totalFiles)
     }

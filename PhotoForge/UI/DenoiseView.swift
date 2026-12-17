@@ -765,9 +765,7 @@ private struct JobRow: View {
             Button("Remove", role: .destructive) { onRemove() }
         }
         .task {
-            thumbnail = await Task.detached(priority: .utility) {
-                Thumbnails.load(url: job.url)
-            }.value
+            thumbnail = await ThumbnailDiskCache.shared.loadAsync(url: job.url)
         }
     }
 

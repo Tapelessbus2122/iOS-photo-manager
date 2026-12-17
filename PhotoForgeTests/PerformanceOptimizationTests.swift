@@ -546,6 +546,290 @@ final class PerformanceOptimizationTests: XCTestCase {
         XCTAssertFalse(batchPaths.contains(otherXML.standardizedFileURL.path))
     }
 
+    // MARK: - Wave 2 Tests
+
+    func testPhotoFileFormatFastStringSlicingParity() {
+        let cases: [(input: String, expectedExt: String, expectedStem: String)] = [
+            ("IMG_1234.CR3", "CR3", "IMG_1234"),
+            ("/DCIM/100EOS5D/shot.arw", "ARW", "shot"),
+            ("/dir/folder/photo.jpeg///", "JPEG", "photo"),
+            (".DS_Store", "", ".DS_Store"),
+            (".hidden.jpg", "JPG", ".hidden"),
+            ("image.", "", "image."),
+            ("car.24h.spa.dng", "DNG", "car.24h.spa"),
+            ("README", "", "README"),
+            ("", "", ""),
+            ("/", "", ""),
+            ("///folder///file.nef/", "NEF", "file")
+        ]
+
+        for entry in cases {
+            XCTAssertEqual(
+                PhotoFileFormat.extensionUpper(of: entry.input),
+                entry.expectedExt,
+                "Extension mismatch for \(entry.input)"
+            )
+            XCTAssertEqual(
+                PhotoFileFormat.stem(of: entry.input),
+                entry.expectedStem,
+                "Stem mismatch for \(entry.input)"
+            )
+        }
+
+        XCTAssertTrue(PhotoFileFormat.isRAW("/tmp/burst/CAR_0001.CR3///"))
+        XCTAssertTrue(PhotoFileFormat.isCompanion("/tmp/burst/CAR_0001.jpeg"))
+        XCTAssertTrue(PhotoFileFormat.isPhoto("/tmp/burst/.hidden.tif"))
+        XCTAssertTrue(PhotoFileFormat.isSidecar("frame.xmp"))
+        XCTAssertFalse(PhotoFileFormat.isRAW(".DS_Store"))
+    }
+
+    func testMotorsportBurstAnalyzerSinglePassAndConcurrency() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("BurstWave2-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        var inputs: [MotorsportBurstInput] = []
+        let patternedIndices = Set([1, 4])
+
+        for idx in 0..<6 {
+            let fileURL = tempDir.appendingPathComponent("burst_\(idx).jpg")
+            if patternedIndices.contains(idx) {
+                try writeHighContrastJPEG(width: 160, height: 120, to: fileURL)
+            } else {
+                try writeSyntheticJPEG(width: 160, height: 120, to: fileURL)
+            }
+            let timestamp = idx < 4
+                ? baseDate.addingTimeInterval(Double(idx) * 0.2)
+                : baseDate.addingTimeInterval(15.0 + Double(idx - 4) * 0.2)
+            inputs.append(MotorsportBurstInput(id: "b\(idx)", url: fileURL, captureDate: timestamp))
+        }
+
+        let groups = await MotorsportBurstAnalyzer.analyze(inputs, groupingInterval: 1.0)
+        XCTAssertEqual(groups.count, 2)
+        XCTAssertEqual(Set(groups[0].photos.map(\.id)), Set(["b0", "b1", "b2", "b3"]))
+        XCTAssertEqual(Set(groups[1].photos.map(\.id)), Set(["b4", "b5"]))
+        XCTAssertEqual(groups[0].suggestedPhoto?.id, "b1")
+        XCTAssertEqual(groups[0].photos.first?.id, "b1")
+        XCTAssertEqual(groups[1].suggestedPhoto?.id, "b4")
+        XCTAssertEqual(groups[1].photos.first?.id, "b4")
+
+        for group in groups {
+            XCTAssertEqual(group.unscoredCount, 0)
+            XCTAssertEqual(group.suggestedPhoto?.rank, 1)
+            for photo in group.photos {
+                XCTAssertNotNil(photo.sharpness)
+                XCTAssertNotNil(photo.exposureQuality)
+                XCTAssertNotNil(photo.recommendationScore)
+                if photo.id == "b1" || photo.id == "b4" {
+                    XCTAssertNotNil(photo.panningSignal)
+                }
+            }
+        }
+
+        let sharpCenter = try XCTUnwrap(groups[0].photos.first { $0.id == "b1" }?.sharpness)
+        let flatNeighbor = try XCTUnwrap(groups[0].photos.first { $0.id == "b0" }?.sharpness)
+        XCTAssertGreaterThan(sharpCenter, flatNeighbor)
+    }
+
+    func testPhotoImageAnalyzerSelectiveOverlays() async throws {
+        let image = try makeContrastAndClippingTestImage(width: 120, height: 90)
+
+        let histogramOnly = try XCTUnwrap(
+            await PhotoImageAnalyzer.analyze(
+                image,
+                maxDimension: 120,
+                includeClipping: false,
+                includeFocusPeaking: false
+            )
+        )
+        XCTAssertFalse(histogramOnly.histogram.luminance.isEmpty)
+        XCTAssertGreaterThan(histogramOnly.histogram.highlightClipPercent, 0)
+        XCTAssertGreaterThan(histogramOnly.histogram.shadowClipPercent, 0)
+        XCTAssertNil(histogramOnly.clippingOverlay)
+        XCTAssertNil(histogramOnly.focusPeakingOverlay)
+
+        let clippingOnly = try XCTUnwrap(
+            await PhotoImageAnalyzer.analyze(
+                image,
+                maxDimension: 120,
+                includeClipping: true,
+                includeFocusPeaking: false
+            )
+        )
+        XCTAssertNotNil(clippingOnly.clippingOverlay)
+        XCTAssertNil(clippingOnly.focusPeakingOverlay)
+
+        let peakingOnly = try XCTUnwrap(
+            await PhotoImageAnalyzer.analyze(
+                image,
+                maxDimension: 120,
+                includeClipping: false,
+                includeFocusPeaking: true
+            )
+        )
+        XCTAssertNil(peakingOnly.clippingOverlay)
+        XCTAssertNotNil(peakingOnly.focusPeakingOverlay)
+
+        let both = try XCTUnwrap(await PhotoImageAnalyzer.analyze(image, maxDimension: 120))
+        XCTAssertNotNil(both.clippingOverlay)
+        XCTAssertNotNil(both.focusPeakingOverlay)
+    }
+
+    func testPhotoFocusSharpnessAnalyzerAndFastUprightCropLoupe() async throws {
+        let width = 360
+        let height = 240
+        let colorSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        // Left half dark neutral gray, right half bright white with dark crisp grid lines
+        ctx.setFillColor(red: 0.12, green: 0.12, blue: 0.12, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width / 2, height: height))
+        ctx.setFillColor(red: 0.94, green: 0.94, blue: 0.94, alpha: 1.0)
+        ctx.fill(CGRect(x: width / 2, y: 0, width: width / 2, height: height))
+        ctx.setFillColor(red: 0.05, green: 0.05, blue: 0.05, alpha: 1.0)
+        for x in stride(from: width / 2, to: width, by: 8) {
+            ctx.fill(CGRect(x: x, y: 0, width: 2, height: height))
+        }
+
+        let cgImage = try XCTUnwrap(ctx.makeImage())
+        let upright = UIImage(cgImage: cgImage, scale: 1, orientation: .up)
+
+        let result = try XCTUnwrap(await PhotoFocusSharpnessAnalyzer.analyze(upright))
+        XCTAssertGreaterThan(result.rawVariance, 0)
+        XCTAssertGreaterThan(result.sharpnessScore, 0)
+
+        let leftPatch = try XCTUnwrap(
+            PhotoFocusSharpnessAnalyzer.cropLoupePatch(
+                from: upright,
+                normalizedCenter: CGPoint(x: 0.15, y: 0.5),
+                outputPixelSize: 180,
+                magnification: 1.5
+            )
+        )
+        let rightPatch = try XCTUnwrap(
+            PhotoFocusSharpnessAnalyzer.cropLoupePatch(
+                from: upright,
+                normalizedCenter: CGPoint(x: 0.85, y: 0.5),
+                outputPixelSize: 180,
+                magnification: 1.5
+            )
+        )
+        XCTAssertEqual(leftPatch.cgImage?.width, 180)
+        XCTAssertEqual(leftPatch.cgImage?.height, 180)
+        XCTAssertGreaterThan(try meanLuminance(of: rightPatch), try meanLuminance(of: leftPatch) + 40)
+
+        // Non-upright orientation fallback should also produce a valid 180x180 patch.
+        let rotated = UIImage(cgImage: cgImage, scale: 1, orientation: .right)
+        let rotatedPatch = try XCTUnwrap(
+            PhotoFocusSharpnessAnalyzer.cropLoupePatch(
+                from: rotated,
+                normalizedCenter: CGPoint(x: 0.5, y: 0.5),
+                outputPixelSize: 180,
+                magnification: 1.0
+            )
+        )
+        XCTAssertEqual(rotatedPatch.cgImage?.width, 180)
+        XCTAssertEqual(rotatedPatch.cgImage?.height, 180)
+    }
+
+    func testGearSearchWordBoundaryAndFormatDecimal() {
+        XCTAssertEqual(GearSpecs.formatDecimal(0.0), "0")
+        XCTAssertEqual(GearSpecs.formatDecimal(-0.0), "0")
+        XCTAssertEqual(GearSpecs.formatDecimal(-0.0001, maxFractionDigits: 2), "0")
+        XCTAssertEqual(GearSpecs.formatDecimal(2.0), "2")
+        XCTAssertEqual(GearSpecs.formatDecimal(1.50), "1.5")
+        XCTAssertEqual(GearSpecs.formatDecimal(1.234, maxFractionDigits: 2), "1.23")
+        XCTAssertEqual(GearSpecs.formatDecimal(100.0), "100")
+
+        let filter = GearSearchFilter(brands: ["RED"])
+        let redBody = GearCatalogEntry(brand: "", name: "RED V-Raptor 8K", category: .cameraBody)
+        let infrared = GearCatalogEntry(brand: "", name: "Infrared Filter 77mm", category: .accessories)
+        let punctuated = GearCatalogEntry(brand: "", name: "Cinema Rig (RED) V2", category: .accessories)
+        let exactLower = GearCatalogEntry(brand: "", name: "red", category: .cameraBody)
+        let underscoreSuffix = GearCatalogEntry(brand: "", name: "red_v1", category: .cameraBody)
+
+        XCTAssertTrue(filter.matches(catalogEntry: redBody))
+        XCTAssertFalse(filter.matches(catalogEntry: infrared))
+        XCTAssertTrue(filter.matches(catalogEntry: punctuated))
+        XCTAssertTrue(filter.matches(catalogEntry: exactLower))
+        XCTAssertFalse(filter.matches(catalogEntry: underscoreSuffix))
+    }
+
+    func testDenoiseTilePreviewStrengthReblend() throws {
+        let tile = 32
+        let pixelCount = tile * tile
+        let originalPlane = [Float](repeating: 0.08, count: 3 * pixelCount)
+        let denoisedPlane = [Float](repeating: 0.72, count: 3 * pixelCount)
+        let basePreview = try makeSolidUIImage(width: tile, height: tile, white: 0.1)
+
+        let planes = DenoiseTilePreviewPlanes(
+            tile: tile,
+            originalPlane: originalPlane,
+            rawDenoisedPlane: denoisedPlane,
+            exifOrientation: 1,
+            exifISO: 3200,
+            effectiveISO: 3200,
+            originalImage: basePreview
+        )
+
+        let zeroBlend = try TiledDenoiser.renderBlendedPreview(planes: planes, strength: 0.0)
+        let halfBlend = try TiledDenoiser.renderBlendedPreview(planes: planes, strength: 0.5)
+        let fullBlend = try TiledDenoiser.renderBlendedPreview(planes: planes, strength: 1.0)
+
+        XCTAssertTrue(zeroBlend.original === basePreview)
+        let l0 = try meanLuminance(of: zeroBlend.denoised)
+        let l50 = try meanLuminance(of: halfBlend.denoised)
+        let l100 = try meanLuminance(of: fullBlend.denoised)
+
+        XCTAssertLessThan(l0, l50)
+        XCTAssertLessThan(l50, l100)
+    }
+
+    @MainActor
+    func testThemeDateShortStringAndPhotoAnnotationCoalescedFlush() throws {
+        let sampleDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let formatted1 = sampleDate.shortString
+        let formatted2 = sampleDate.shortString
+        XCTAssertFalse(formatted1.isEmpty)
+        XCTAssertEqual(formatted1, formatted2)
+
+        let uniqueID = UUID().uuidString
+        let uniqueTag = "Wave2Flush-\(uniqueID)"
+        let item = RemoteItem(
+            name: "wave2-\(uniqueID).jpg",
+            path: "wave2-test-\(uniqueID)/wave2-\(uniqueID).jpg",
+            isDirectory: false,
+            size: 128,
+            modified: nil
+        )
+        defer {
+            try? PhotoAnnotationStore.removeAnnotations(for: [item], in: .local)
+            PhotoAnnotationStore.flushPendingPersistence()
+        }
+
+        let annotation = PhotoAnnotation(rating: 5, driver: uniqueTag)
+        try PhotoAnnotationStore.save(annotation, for: item, in: .local)
+        XCTAssertEqual(PhotoAnnotationStore.annotation(for: item, in: .local).driver, uniqueTag)
+
+        PhotoAnnotationStore.flushPendingPersistence()
+        let catalogURL = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("PhotoForge", isDirectory: true)
+            .appendingPathComponent("photo-catalog.json")
+        let data = try Data(contentsOf: catalogURL)
+        let persistedText = try XCTUnwrap(String(data: data, encoding: .utf8))
+        XCTAssertTrue(persistedText.contains(uniqueTag))
+    }
+
     // MARK: - Helpers
 
     private func writeSyntheticJPEG(width: Int, height: Int, to url: URL) throws {
@@ -570,6 +854,105 @@ final class PerformanceOptimizationTests: XCTestCase {
         ))
         CGImageDestinationAddImage(dest, cgImage, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
         XCTAssertTrue(CGImageDestinationFinalize(dest))
+    }
+
+    private func writeHighContrastJPEG(width: Int, height: Int, to url: URL) throws {
+        let colorSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(red: 0.05, green: 0.05, blue: 0.05, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        ctx.setFillColor(red: 0.95, green: 0.95, blue: 0.95, alpha: 1.0)
+        for y in stride(from: 0, to: height, by: 8) {
+            for x in stride(from: (y / 8).isMultiple(of: 2) ? 0 : 4, to: width, by: 8) {
+                ctx.fill(CGRect(x: x, y: y, width: 4, height: 4))
+            }
+        }
+        let cgImage = try XCTUnwrap(ctx.makeImage())
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithURL(
+            url as CFURL,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ))
+        CGImageDestinationAddImage(dest, cgImage, [kCGImageDestinationLossyCompressionQuality: 0.95] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+    }
+
+    private func makeContrastAndClippingTestImage(width: Int, height: Int) throws -> UIImage {
+        let colorSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let third = width / 3
+        ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: third, height: height))
+        ctx.setFillColor(red: 0.5, green: 0.5, blue: 0.5, alpha: 1)
+        ctx.fill(CGRect(x: third, y: 0, width: third, height: height))
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ctx.fill(CGRect(x: third * 2, y: 0, width: width - third * 2, height: height))
+        for x in stride(from: third, to: third * 2, by: 4) {
+            ctx.setFillColor(red: 0.05, green: 0.9, blue: 0.05, alpha: 1)
+            ctx.fill(CGRect(x: x, y: 0, width: 2, height: height))
+        }
+        let cgImage = try XCTUnwrap(ctx.makeImage())
+        return UIImage(cgImage: cgImage)
+    }
+
+    private func makeSolidUIImage(width: Int, height: Int, white: CGFloat) throws -> UIImage {
+        let colorSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(red: white, green: white, blue: white, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        return UIImage(cgImage: try XCTUnwrap(ctx.makeImage()))
+    }
+
+    private func meanLuminance(of image: UIImage) throws -> Double {
+        let cgImage = try XCTUnwrap(image.cgImage)
+        let w = cgImage.width
+        let h = cgImage.height
+        var bytes = [UInt8](repeating: 0, count: w * h * 4)
+        let colorSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let ok = bytes.withUnsafeMutableBytes { buf -> Bool in
+            guard let ctx = CGContext(
+                data: buf.baseAddress,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: w * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            ) else { return false }
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        XCTAssertTrue(ok)
+        var sum = 0.0
+        for i in stride(from: 0, to: bytes.count, by: 4) {
+            sum += (Double(bytes[i]) + Double(bytes[i + 1]) + Double(bytes[i + 2])) / 3.0
+        }
+        return sum / Double(w * h)
     }
 
     private func inspectImage(at url: URL) throws -> (width: Int, height: Int, depth: Int) {

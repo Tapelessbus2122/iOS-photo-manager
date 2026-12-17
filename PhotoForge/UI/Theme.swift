@@ -98,10 +98,17 @@ extension Int64 {
 }
 
 extension Date {
-    var shortString: String {
+    private static let shortFormatterLock = NSLock()
+    private static let shortFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateStyle = .medium
         formatter.timeStyle = .short
-        return formatter.string(from: self)
+        return formatter
+    }()
+
+    var shortString: String {
+        Self.shortFormatterLock.lock()
+        defer { Self.shortFormatterLock.unlock() }
+        return Self.shortFormatter.string(from: self)
     }
 }

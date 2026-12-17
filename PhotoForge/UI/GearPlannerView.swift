@@ -669,11 +669,24 @@ struct GearPlannerView: View {
         }
     }
 
+    private static let currencyFormatterLock = NSLock()
+    private static var currencyFormatters: [String: NumberFormatter] = [:]
+
     private static func formattedCurrency(_ amount: Double, code: String) -> String {
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .currency
-        formatter.currencyCode = code
-        return formatter.string(from: NSNumber(value: amount)) ?? "\(code) \(String(format: "%.2f", amount))"
+        currencyFormatterLock.lock()
+        let formatter: NumberFormatter
+        if let cached = currencyFormatters[code] {
+            formatter = cached
+        } else {
+            let created = NumberFormatter()
+            created.numberStyle = .currency
+            created.currencyCode = code
+            currencyFormatters[code] = created
+            formatter = created
+        }
+        let result = formatter.string(from: NSNumber(value: amount))
+        currencyFormatterLock.unlock()
+        return result ?? "\(code) \(String(format: "%.2f", amount))"
     }
 }
 
@@ -1219,12 +1232,19 @@ struct GearPackingChecklistDetailView: View {
         .background(Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: 8))
     }
 
+    private static let solarTimeFormatterLock = NSLock()
+    private static let solarTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+
     private func formatSolarTime(_ date: Date?, in timeZone: TimeZone) -> String {
         guard let date else { return "—" }
-        let formatter = DateFormatter()
-        formatter.timeZone = timeZone
-        formatter.dateFormat = "HH:mm"
-        return formatter.string(from: date)
+        Self.solarTimeFormatterLock.lock()
+        defer { Self.solarTimeFormatterLock.unlock() }
+        Self.solarTimeFormatter.timeZone = timeZone
+        return Self.solarTimeFormatter.string(from: date)
     }
 
     private func summaryCard(_ list: GearPackingList) -> some View {

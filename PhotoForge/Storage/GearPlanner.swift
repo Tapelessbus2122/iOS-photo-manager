@@ -323,17 +323,27 @@ struct GearSpecs: Codable, Hashable, Sendable {
     }
 
     static func formatDecimal(_ value: Double, maxFractionDigits: Int = 2) -> String {
-        let rounded = (value * pow(10.0, Double(maxFractionDigits))).rounded() / pow(10.0, Double(maxFractionDigits))
+        let factor = pow(10.0, Double(max(0, maxFractionDigits)))
+        let rounded = (value * factor).rounded() / factor
+        if abs(rounded) < 1e-9 {
+            return "0"
+        }
         if abs(rounded - rounded.rounded()) < 0.0001 {
             return String(Int(rounded.rounded()))
         }
-        let formatter = NumberFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.minimumFractionDigits = 0
-        formatter.maximumFractionDigits = maxFractionDigits
-        formatter.numberStyle = .decimal
-        formatter.usesGroupingSeparator = false
-        return formatter.string(from: NSNumber(value: rounded)) ?? "\(rounded)"
+        guard maxFractionDigits > 0 else {
+            return String(Int(rounded.rounded()))
+        }
+        var text = String(format: "%.\(maxFractionDigits)f", rounded)
+        if text.contains(".") {
+            while text.last == "0" {
+                text.removeLast()
+            }
+            if text.last == "." {
+                text.removeLast()
+            }
+        }
+        return text
     }
 
     static func formatCapacityGB(_ gb: Int) -> String {
@@ -1652,11 +1662,15 @@ final class GearPlannerStore: ObservableObject {
             }
     }
 
-    func exportInsuranceCSV() throws -> URL {
-        let dateFormatter = DateFormatter()
-        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
-        dateFormatter.dateFormat = "yyyy-MM-dd"
+    private static let insuranceDateFormatterLock = NSLock()
+    private static let insuranceDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }()
 
+    func exportInsuranceCSV() throws -> URL {
         var rows: [String] = [
             "Brand,Name,Category,Quantity,Serial Number,Purchase Date,Unit Price,Total Value,Currency,Weight (g),Specs,Notes"
         ]
@@ -1664,7 +1678,14 @@ final class GearPlannerStore: ObservableObject {
         for item in inventory {
             let unitPrice = item.purchasePrice.map { String(format: "%.2f", $0) } ?? ""
             let totalValue = item.totalInsuredValue > 0 ? String(format: "%.2f", item.totalInsuredValue) : ""
-            let purchaseDate = item.purchaseDate.map { dateFormatter.string(from: $0) } ?? ""
+            let purchaseDate: String
+            if let date = item.purchaseDate {
+                Self.insuranceDateFormatterLock.lock()
+                purchaseDate = Self.insuranceDateFormatter.string(from: date)
+                Self.insuranceDateFormatterLock.unlock()
+            } else {
+                purchaseDate = ""
+            }
             let weight = item.weightGrams.map(String.init) ?? ""
             let specsText = item.specs.inlineSummary(for: item.category, maxItems: 8)
             let columns: [String] = [

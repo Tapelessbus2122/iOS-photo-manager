@@ -151,16 +151,16 @@ struct MotorsportView: View {
     @State private var gridMode = true
 
     private var filteredPhotos: [MotorsportPhoto] {
-        library.photos.filter { photo in
-            let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-            let searchable = [
-                photo.url.lastPathComponent,
-                photo.metadata.driver,
-                photo.metadata.carNumber,
-                photo.metadata.carClass,
-                photo.metadata.position
-            ].joined(separator: " ")
-            guard query.isEmpty || searchable.localizedCaseInsensitiveContains(query) else { return false }
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return library.photos.filter { photo in
+            if !query.isEmpty {
+                let matchesQuery = photo.url.lastPathComponent.localizedCaseInsensitiveContains(query)
+                    || photo.metadata.driver.localizedCaseInsensitiveContains(query)
+                    || photo.metadata.carNumber.localizedCaseInsensitiveContains(query)
+                    || photo.metadata.carClass.localizedCaseInsensitiveContains(query)
+                    || photo.metadata.position.localizedCaseInsensitiveContains(query)
+                if !matchesQuery { return false }
+            }
             guard ratingFilter == nil || photo.metadata.rating == ratingFilter else { return false }
             switch colorFilter {
             case .all:
@@ -1561,9 +1561,9 @@ private struct MotorsportGridTile: View {
         .padding(7)
         .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(selected ? Theme.accentSoft : Theme.surface))
         .task(id: photo.id) {
-            thumbnail = await Task.detached(priority: .utility) {
-                Thumbnails.load(url: photo.url, maxPixel: 240)
-            }.value
+            let loaded = await ThumbnailDiskCache.shared.loadAsync(url: photo.url, maxPixel: 240)
+            guard !Task.isCancelled else { return }
+            thumbnail = loaded
         }
     }
 }
@@ -1694,9 +1694,9 @@ private struct MotorsportPhotoRow: View {
         .padding(.vertical, 3)
         .listRowBackground(selected ? Theme.accentSoft : Theme.surface)
         .task(id: photo.id) {
-            thumbnail = await Task.detached(priority: .utility) {
-                Thumbnails.load(url: photo.url, maxPixel: 240)
-            }.value
+            let loaded = await ThumbnailDiskCache.shared.loadAsync(url: photo.url, maxPixel: 240)
+            guard !Task.isCancelled else { return }
+            thumbnail = loaded
         }
     }
 }
@@ -3148,18 +3148,32 @@ private struct MotorsportTracksideMapView: View {
         return calendar.isDate(lhs, inSameDayAs: rhs)
     }
 
-    private func formatDayLabel(_ date: Date) -> String {
+    private static let trackFormatterLock = NSLock()
+    private static let dayLabelFormatter: DateFormatter = {
         let formatter = DateFormatter()
-        formatter.timeZone = resolvedTimeZone
         formatter.dateFormat = "E MMM d"
-        return formatter.string(from: date)
+        return formatter
+    }()
+    private static let trackTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+
+    private func formatDayLabel(_ date: Date) -> String {
+        let timeZone = resolvedTimeZone
+        Self.trackFormatterLock.lock()
+        defer { Self.trackFormatterLock.unlock() }
+        Self.dayLabelFormatter.timeZone = timeZone
+        return Self.dayLabelFormatter.string(from: date)
     }
 
     private func formatTime(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.timeZone = resolvedTimeZone
-        formatter.dateFormat = "HH:mm"
-        return formatter.string(from: date)
+        let timeZone = resolvedTimeZone
+        Self.trackFormatterLock.lock()
+        defer { Self.trackFormatterLock.unlock() }
+        Self.trackTimeFormatter.timeZone = timeZone
+        return Self.trackTimeFormatter.string(from: date)
     }
 
     private func moonRiseSetText(_ lunar: LunarSnapshot) -> String {
@@ -3612,9 +3626,9 @@ private struct MotorsportBurstScoreTile: View {
             }
         }
         .task(id: photo.id) {
-            image = await Task.detached(priority: .utility) {
-                Thumbnails.load(url: photo.input.url, maxPixel: 180)
-            }.value
+            let loaded = await ThumbnailDiskCache.shared.loadAsync(url: photo.input.url, maxPixel: 180)
+            guard !Task.isCancelled else { return }
+            image = loaded
         }
     }
 }
@@ -3976,9 +3990,9 @@ private struct MotorsportPositionCoverageTile: View {
         .padding(7)
         .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10))
         .task(id: photo.id) {
-            image = await Task.detached(priority: .utility) {
-                Thumbnails.load(url: photo.url, maxPixel: 240)
-            }.value
+            let loaded = await ThumbnailDiskCache.shared.loadAsync(url: photo.url, maxPixel: 240)
+            guard !Task.isCancelled else { return }
+            image = loaded
         }
     }
 }
@@ -4149,6 +4163,8 @@ private struct MotorsportPreviewTile: View {
     @State private var loupePoint = CGPoint(x: 0.5, y: 0.5)
     @State private var loupePatch: UIImage?
     @State private var isAnalyzing = false
+    @State private var analysisTask: Task<Void, Never>?
+    @State private var focusTask: Task<Void, Never>?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -4286,21 +4302,27 @@ private struct MotorsportPreviewTile: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: photo.id) {
+            analysisTask?.cancel()
+            analysisTask = nil
+            focusTask?.cancel()
+            focusTask = nil
             isLoading = true
             analysis = nil
             focusResult = nil
             loupePatch = nil
             isAnalyzing = false
-            image = await Task.detached(priority: .utility) {
-                Thumbnails.load(url: photo.url, maxPixel: 1600)
-            }.value
+            let loadedImage = await ThumbnailDiskCache.shared.loadAsync(url: photo.url, maxPixel: 1600)
+            guard !Task.isCancelled else { return }
+            image = loadedImage
             isLoading = false
             isAnalyzing = false
             ensureAnalysisIfNeeded()
-            if let loadedImage = image {
+            if let loadedImage {
                 let expectedID = photo.id
-                Task {
-                    if let res = await PhotoFocusSharpnessAnalyzer.analyze(loadedImage), photo.id == expectedID {
+                focusTask = Task {
+                    if let res = await PhotoFocusSharpnessAnalyzer.analyze(loadedImage),
+                       !Task.isCancelled,
+                       photo.id == expectedID {
                         focusResult = res
                         loupePoint = res.normalizedFocusPoint
                         if showFocusLoupe { refreshLoupePatch() }
@@ -4313,6 +4335,13 @@ private struct MotorsportPreviewTile: View {
         .onChange(of: showFocusPeaking) { _, _ in ensureAnalysisIfNeeded() }
         .onChange(of: showFocusLoupe) { _, nowOn in
             if nowOn { refreshLoupePatch() }
+        }
+        .onDisappear {
+            analysisTask?.cancel()
+            analysisTask = nil
+            focusTask?.cancel()
+            focusTask = nil
+            isAnalyzing = false
         }
     }
 
@@ -4332,12 +4361,22 @@ private struct MotorsportPreviewTile: View {
     @MainActor
     private func ensureAnalysisIfNeeded() {
         guard showHistogram || showClipping || showFocusPeaking else { return }
-        guard analysis == nil, !isAnalyzing, let currentImage = image else { return }
+        let needsClipping = showClipping && analysis?.clippingOverlay == nil
+        let needsFocus = showFocusPeaking && analysis?.focusPeakingOverlay == nil
+        if analysis != nil && !needsClipping && !needsFocus { return }
+        guard let currentImage = image else { return }
+        analysisTask?.cancel()
         isAnalyzing = true
         let expectedID = photo.id
-        Task {
-            let result = await PhotoImageAnalyzer.analyze(currentImage)
-            guard photo.id == expectedID else { return }
+        let includeClipping = showClipping
+        let includeFocusPeaking = showFocusPeaking
+        analysisTask = Task {
+            let result = await PhotoImageAnalyzer.analyze(
+                currentImage,
+                includeClipping: includeClipping,
+                includeFocusPeaking: includeFocusPeaking
+            )
+            guard !Task.isCancelled, photo.id == expectedID else { return }
             analysis = result
             isAnalyzing = false
         }

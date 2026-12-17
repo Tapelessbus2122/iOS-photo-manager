@@ -509,11 +509,7 @@ struct GearSearchFilter: Equatable, Hashable, Sendable {
                 if !trimmedBrand.isEmpty {
                     return trimmedBrand.caseInsensitiveCompare(selected) == .orderedSame
                 }
-                let escaped = NSRegularExpression.escapedPattern(for: selected)
-                return name.range(
-                    of: "\\b\(escaped)\\b",
-                    options: [.regularExpression, .caseInsensitive]
-                ) != nil
+                return Self.containsWholeWord(selected, in: name)
             }
             if !matchedBrand {
                 return false
@@ -824,5 +820,40 @@ struct GearSearchFilter: Equatable, Hashable, Sendable {
             return "≤ \(high)\(unit)"
         }
         return nil
+    }
+
+    private static func containsWholeWord(_ needle: String, in haystack: String) -> Bool {
+        let trimmed = needle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !haystack.isEmpty else { return false }
+
+        @inline(__always)
+        func isWordChar(_ ch: Character) -> Bool {
+            ch.isLetter || ch.isNumber || ch == "_"
+        }
+
+        var searchStart = haystack.startIndex
+        while searchStart < haystack.endIndex,
+              let range = haystack.range(of: trimmed, options: [.caseInsensitive], range: searchStart..<haystack.endIndex) {
+            let startOK: Bool
+            if range.lowerBound == haystack.startIndex {
+                startOK = true
+            } else {
+                let prev = haystack.index(before: range.lowerBound)
+                startOK = !isWordChar(haystack[prev])
+            }
+
+            let endOK: Bool
+            if range.upperBound == haystack.endIndex {
+                endOK = true
+            } else {
+                endOK = !isWordChar(haystack[range.upperBound])
+            }
+
+            if startOK && endOK {
+                return true
+            }
+            searchStart = haystack.index(after: range.lowerBound)
+        }
+        return false
     }
 }
