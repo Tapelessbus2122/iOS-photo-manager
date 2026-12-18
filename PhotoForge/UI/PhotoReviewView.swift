@@ -1884,6 +1884,13 @@ struct PhotoReviewView: View {
             metadata = loaded.1
             captureDate = loaded.2
             exifCoordinate = loaded.3
+            if let reading = loaded.4, let count = reading.shutterCount {
+                _ = GearPlannerStore.shared.recordShutterCountReading(
+                    cameraModel: reading.cameraModel,
+                    serialNumber: reading.serialNumber,
+                    shutterCount: count
+                )
+            }
             updateGPXMatch()
             refreshFocusAnalysis(for: loaded.0)
             if !adjustments.isIdentity {
@@ -1897,7 +1904,7 @@ struct PhotoReviewView: View {
         }
     }
 
-    nonisolated private static func makePreview(url: URL) throws -> (UIImage, [(String, String)], Date?, CLLocationCoordinate2D?) {
+    nonisolated private static func makePreview(url: URL) throws -> (UIImage, [(String, String)], Date?, CLLocationCoordinate2D?, SonyShutterCountReader.Reading?) {
         let noCache = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithURL(url as CFURL, noCache) else {
             throw CocoaError(.fileReadCorruptFile)
@@ -1928,6 +1935,7 @@ struct PhotoReviewView: View {
         let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
         let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
         let gps = properties[kCGImagePropertyGPSDictionary] as? [CFString: Any] ?? [:]
+        let reading = SonyShutterCountReader.read(from: url)
         let captureDate = Self.captureDate(
             from: exif[kCGImagePropertyExifDateTimeOriginal] as? String,
             subsecond: exif["SubsecTimeOriginal" as CFString].map { String(describing: $0) }
@@ -1942,6 +1950,10 @@ struct PhotoReviewView: View {
         let model = tiff[kCGImagePropertyTIFFModel] as? String
         add("Camera", [make, model].compactMap { $0 }.joined(separator: " "))
         add("Lens", exif[kCGImagePropertyExifLensModel])
+        add("Body serial", reading?.serialNumber)
+        if let count = reading?.shutterCount {
+            add("Shutter count", count.formatted())
+        }
         add("Captured", exif[kCGImagePropertyExifDateTimeOriginal] ?? tiff[kCGImagePropertyTIFFDateTime])
         add("Exposure", exif[kCGImagePropertyExifExposureTime].map { "\($0)s" })
         add("Aperture", exif[kCGImagePropertyExifFNumber].map { "f/\($0)" })
@@ -1961,7 +1973,7 @@ struct PhotoReviewView: View {
             }
             add("GPS", "\(signedLatitude), \(signedLongitude)")
         }
-        return (UIImage(cgImage: thumbnail), rows, captureDate, coordinate)
+        return (UIImage(cgImage: thumbnail), rows, captureDate, coordinate, reading)
     }
 
     private func updateGPXMatch() {

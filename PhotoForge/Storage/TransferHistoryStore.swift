@@ -34,11 +34,21 @@ struct TransferHistoryEntry: Identifiable, Codable, Hashable, Sendable {
     var cancelled: Bool
     var presetName: String? = nil
     var errorSummary: String? = nil
+    var primaryManifestID: UUID? = nil
+    var secondaryManifestID: UUID? = nil
+    var primaryManifestSidecarPath: String? = nil
+    var secondaryManifestSidecarPath: String? = nil
+
+    var hasManifest: Bool {
+        primaryManifestID != nil || secondaryManifestID != nil
+    }
 
     enum CodingKeys: String, CodingKey {
         case id, startedAt, finishedAt, kind, sourceTitle, destinationTitle
         case secondaryDestinationTitle, filesTransferred, filesFailed, bytesTransferred
         case verifiedFiles, sha256Verified, cancelled, presetName, errorSummary
+        case primaryManifestID, secondaryManifestID
+        case primaryManifestSidecarPath, secondaryManifestSidecarPath
     }
 
     init(
@@ -56,7 +66,11 @@ struct TransferHistoryEntry: Identifiable, Codable, Hashable, Sendable {
         sha256Verified: Bool = false,
         cancelled: Bool = false,
         presetName: String? = nil,
-        errorSummary: String? = nil
+        errorSummary: String? = nil,
+        primaryManifestID: UUID? = nil,
+        secondaryManifestID: UUID? = nil,
+        primaryManifestSidecarPath: String? = nil,
+        secondaryManifestSidecarPath: String? = nil
     ) {
         self.id = id
         self.startedAt = startedAt
@@ -73,6 +87,10 @@ struct TransferHistoryEntry: Identifiable, Codable, Hashable, Sendable {
         self.cancelled = cancelled
         self.presetName = presetName
         self.errorSummary = errorSummary
+        self.primaryManifestID = primaryManifestID
+        self.secondaryManifestID = secondaryManifestID
+        self.primaryManifestSidecarPath = primaryManifestSidecarPath
+        self.secondaryManifestSidecarPath = secondaryManifestSidecarPath
     }
 
     init(from decoder: Decoder) throws {
@@ -92,6 +110,10 @@ struct TransferHistoryEntry: Identifiable, Codable, Hashable, Sendable {
         cancelled = try container.decodeIfPresent(Bool.self, forKey: .cancelled) ?? false
         presetName = try container.decodeIfPresent(String.self, forKey: .presetName)
         errorSummary = try container.decodeIfPresent(String.self, forKey: .errorSummary)
+        primaryManifestID = try container.decodeIfPresent(UUID.self, forKey: .primaryManifestID)
+        secondaryManifestID = try container.decodeIfPresent(UUID.self, forKey: .secondaryManifestID)
+        primaryManifestSidecarPath = try container.decodeIfPresent(String.self, forKey: .primaryManifestSidecarPath)
+        secondaryManifestSidecarPath = try container.decodeIfPresent(String.self, forKey: .secondaryManifestSidecarPath)
     }
 }
 

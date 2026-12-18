@@ -142,6 +142,12 @@ struct GearPlannerView: View {
                     }
                     .disabled(gearPlanner.inventory.isEmpty)
                     Button {
+                        exportCarnetPDF()
+                    } label: {
+                        Label("Export Carnet / Insurance PDF", systemImage: "doc.richtext")
+                    }
+                    .disabled(gearPlanner.inventory.isEmpty)
+                    Button {
                         showImporter = true
                     } label: {
                         Label("Import Gear & Lists", systemImage: "square.and.arrow.down")
@@ -537,10 +543,29 @@ struct GearPlannerView: View {
                                                 .font(.system(size: 11, design: .rounded))
                                                 .foregroundStyle(Theme.textSecondary)
 
-                                                if item.isTrackablePowerItem {
-                                                    let status = BatteryChargeStatus(chargePercent: item.lowestChargePercent)
-                                                    HStack(spacing: 6) {
-                                                        Pill(text: item.chargeSummaryText, tone: status.color)
+                                                if item.isTrackablePowerItem
+                                                    || !item.firmwareVersion.isEmpty
+                                                    || item.shutterCount != nil
+                                                    || Self.maintenancePillInfo(for: item) != nil {
+                                                    ScrollView(.horizontal, showsIndicators: false) {
+                                                        HStack(spacing: 6) {
+                                                            if item.isTrackablePowerItem {
+                                                                let status = BatteryChargeStatus(chargePercent: item.lowestChargePercent)
+                                                                Pill(text: item.chargeSummaryText, tone: status.color)
+                                                            }
+                                                            if !item.firmwareVersion.isEmpty {
+                                                                Pill(text: "FW \(item.firmwareVersion)", tone: Theme.textSecondary)
+                                                            }
+                                                            if let shots = item.shutterCount {
+                                                                let ratio = item.shutterLifeRatio ?? 0
+                                                                let tone: Color = ratio >= 1.0 ? Theme.danger : (ratio >= 0.8 ? .orange : Theme.accent)
+                                                                let pct = item.shutterLifeRatio.map { " (\(Int(($0 * 100).rounded()))%)" } ?? ""
+                                                                Pill(text: "\(shots.formatted()) shots\(pct)", tone: tone)
+                                                            }
+                                                            if let svc = Self.maintenancePillInfo(for: item) {
+                                                                Pill(text: svc.text, tone: svc.tone)
+                                                            }
+                                                        }
                                                     }
                                                     .padding(.top, 2)
                                                 }
@@ -667,6 +692,29 @@ struct GearPlannerView: View {
             statusAlertTitle = "CSV Export Failed"
             statusAlertMessage = error.localizedDescription
         }
+    }
+
+    private func exportCarnetPDF() {
+        do {
+            exportURL = try GearCarnetPDFExporter.export(items: gearPlanner.inventory)
+            showExporter = true
+        } catch {
+            statusAlertTitle = "PDF Export Failed"
+            statusAlertMessage = error.localizedDescription
+        }
+    }
+
+    private static func maintenancePillInfo(for item: GearItem) -> (text: String, tone: Color)? {
+        guard let dueDate = item.latestMaintenanceDueDate else { return nil }
+        let now = Date()
+        if dueDate < now {
+            return ("Service Overdue", Theme.danger)
+        }
+        let thirtyDaysAhead = Calendar.current.date(byAdding: .day, value: 30, to: now) ?? now.addingTimeInterval(30 * 86400)
+        if dueDate <= thirtyDaysAhead {
+            return ("Service Due", .orange)
+        }
+        return nil
     }
 
     private static let currencyFormatterLock = NSLock()
@@ -1877,7 +1925,15 @@ private struct GearLockerItemEditorSheet: View {
     @State private var currencyCode: String
     @State private var hasPurchaseDate: Bool
     @State private var purchaseDate: Date
+    @State private var firmwareVersion: String
+    @State private var shutterCountText: String
+    @State private var shutterCountUpdatedAt: Date?
+    @State private var ratedShutterLifeText: String
+    @State private var maintenanceLog: [GearMaintenanceRecord]
     @State private var showDatabasePicker = false
+    @State private var showShutterImagePicker = false
+    @State private var shutterImportMessage: String?
+    @State private var showAddMaintenanceSheet = false
 
     init(item: GearItem?) {
         self.item = item
@@ -1895,6 +1951,11 @@ private struct GearLockerItemEditorSheet: View {
         _currencyCode = State(initialValue: item?.currencyCode ?? "USD")
         _hasPurchaseDate = State(initialValue: item?.purchaseDate != nil)
         _purchaseDate = State(initialValue: item?.purchaseDate ?? Date())
+        _firmwareVersion = State(initialValue: item?.firmwareVersion ?? "")
+        _shutterCountText = State(initialValue: item?.shutterCount.map(String.init) ?? "")
+        _shutterCountUpdatedAt = State(initialValue: item?.shutterCountUpdatedAt)
+        _ratedShutterLifeText = State(initialValue: item?.ratedShutterLife.map(String.init) ?? "")
+        _maintenanceLog = State(initialValue: item?.maintenanceLog ?? [])
     }
 
     var body: some View {
@@ -1945,6 +2006,71 @@ private struct GearLockerItemEditorSheet: View {
                     }
                 }
 
+                Section("Firmware & Shutter Health") {
+                    TextField("Firmware version (e.g. v3.01)", text: $firmwareVersion)
+                        .autocorrectionDisabled()
+                    if category == .cameraBody || !shutterCountText.isEmpty || !ratedShutterLifeText.isEmpty {
+                        TextField("Shutter count (optional)", text: $shutterCountText)
+                            .keyboardType(.numberPad)
+                        TextField("Rated shutter life (e.g. 500000)", text: $ratedShutterLifeText)
+                            .keyboardType(.numberPad)
+                        Button {
+                            showShutterImagePicker = true
+                        } label: {
+                            Label("Read Shutter Count from RAW / JPG", systemImage: "camera.metering.spot")
+                                .foregroundStyle(Theme.accent)
+                        }
+                        if let shutterImportMessage {
+                            Text(shutterImportMessage)
+                                .font(.system(size: 11, design: .rounded))
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                    }
+                }
+
+                Section {
+                    if maintenanceLog.isEmpty {
+                        Text("No service records logged.")
+                            .font(.system(size: 12, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                    } else {
+                        ForEach(maintenanceLog) { record in
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack {
+                                    Text(record.kind.title)
+                                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                                    Spacer()
+                                    Text(record.date.formatted(date: .abbreviated, time: .omitted))
+                                        .font(.system(size: 11, design: .rounded))
+                                        .foregroundStyle(Theme.textSecondary)
+                                }
+                                if !record.summary.isEmpty {
+                                    Text(record.summary)
+                                        .font(.system(size: 12, design: .rounded))
+                                        .foregroundStyle(Theme.textSecondary)
+                                }
+                                if let due = record.nextServiceDueDate {
+                                    Text("Next due: \(due.formatted(date: .abbreviated, time: .omitted))")
+                                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                                        .foregroundStyle(due < Date() ? Theme.danger : Theme.accent)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                        .onDelete { offsets in
+                            maintenanceLog.remove(atOffsets: offsets)
+                        }
+                    }
+                    Button {
+                        showAddMaintenanceSheet = true
+                    } label: {
+                        Label("Log Maintenance / Service", systemImage: "wrench.and.screwdriver")
+                            .foregroundStyle(Theme.accent)
+                    }
+                } header: {
+                    Text("Maintenance & Service Log")
+                }
+
                 Section("Notes") {
                     TextField("Battery slot, rain hood, mount note…", text: $notes, axis: .vertical)
                         .lineLimit(2...4)
@@ -1968,6 +2094,16 @@ private struct GearLockerItemEditorSheet: View {
                     Button("Save") {
                         let weight = Int(weightText.trimmingCharacters(in: .whitespacesAndNewlines))
                         let price = Double(priceText.replacingOccurrences(of: ",", with: ".").trimmingCharacters(in: .whitespacesAndNewlines))
+                        let parsedShutter = Int(shutterCountText.trimmingCharacters(in: .whitespacesAndNewlines))
+                        let parsedRated = Int(ratedShutterLifeText.trimmingCharacters(in: .whitespacesAndNewlines))
+                        let resolvedUpdatedAt: Date?
+                        if let parsedShutter, parsedShutter > 0 {
+                            resolvedUpdatedAt = parsedShutter == item?.shutterCount
+                                ? (item?.shutterCountUpdatedAt ?? shutterCountUpdatedAt ?? Date())
+                                : (shutterCountUpdatedAt ?? Date())
+                        } else {
+                            resolvedUpdatedAt = nil
+                        }
                         let updated = GearItem(
                             id: item?.id ?? UUID(),
                             name: name,
@@ -1983,7 +2119,12 @@ private struct GearLockerItemEditorSheet: View {
                             purchaseDate: hasPurchaseDate ? purchaseDate : nil,
                             purchasePrice: price,
                             currencyCode: currencyCode,
-                            batteryUnits: item?.batteryUnits ?? []
+                            batteryUnits: item?.batteryUnits ?? [],
+                            firmwareVersion: firmwareVersion,
+                            shutterCount: parsedShutter,
+                            shutterCountUpdatedAt: resolvedUpdatedAt,
+                            ratedShutterLife: parsedRated,
+                            maintenanceLog: maintenanceLog
                         )
                         gearPlanner.upsertInventoryItem(updated)
                         dismiss()
@@ -2001,9 +2142,118 @@ private struct GearLockerItemEditorSheet: View {
                     notes = picked.notes
                     catalogID = picked.id
                     specs = picked.specs
+                    if ratedShutterLifeText.isEmpty,
+                       let suggestedLife = SonyShutterCountReader.defaultRatedShutterLife(for: picked.modelCode) {
+                        ratedShutterLifeText = String(suggestedLife)
+                    }
+                }
+            }
+            .sheet(isPresented: $showShutterImagePicker) {
+                DocumentPicker(
+                    multiple: false,
+                    onPick: { urls in
+                        showShutterImagePicker = false
+                        if let first = urls.first {
+                            readShutterFromPickedFile(first)
+                        }
+                    },
+                    onCancel: {
+                        showShutterImagePicker = false
+                    }
+                )
+            }
+            .sheet(isPresented: $showAddMaintenanceSheet) {
+                GearMaintenanceRecordSheet(
+                    currentShutterCount: Int(shutterCountText.trimmingCharacters(in: .whitespacesAndNewlines))
+                ) { newRecord in
+                    maintenanceLog.insert(newRecord, at: 0)
+                    maintenanceLog.sort { $0.date > $1.date }
                 }
             }
         }
+    }
+
+    private func readShutterFromPickedFile(_ url: URL) {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        guard let reading = SonyShutterCountReader.read(from: url) else {
+            shutterImportMessage = "No EXIF or MakerNote shutter count found in \(url.lastPathComponent)."
+            return
+        }
+        if serialNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let serial = reading.serialNumber, !serial.isEmpty {
+            serialNumber = serial
+        }
+        if ratedShutterLifeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let rated = SonyShutterCountReader.defaultRatedShutterLife(for: reading.cameraModel) {
+            ratedShutterLifeText = String(rated)
+        }
+        if let count = reading.shutterCount {
+            shutterCountText = String(count)
+            shutterCountUpdatedAt = Date()
+            let modelLabel = reading.cameraModel ?? "Camera"
+            let tagLabel = reading.sourceTag.map { " (\($0))" } ?? ""
+            shutterImportMessage = "Read \(count.formatted()) actuations from \(modelLabel)\(tagLabel)."
+        } else {
+            shutterImportMessage = "Read camera info (\(reading.cameraModel ?? "Unknown")), but no mechanical shutter tag was present (electronic-only or unsupported format)."
+        }
+    }
+}
+
+private struct GearMaintenanceRecordSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let currentShutterCount: Int?
+    let onSave: (GearMaintenanceRecord) -> Void
+
+    @State private var kind: GearMaintenanceKind = .sensorClean
+    @State private var date = Date()
+    @State private var summary = ""
+    @State private var hasNextDueDate = false
+    @State private var nextDueDate = Calendar.current.date(byAdding: .month, value: 6, to: Date()) ?? Date()
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Service Details") {
+                    Picker("Service Type", selection: $kind) {
+                        ForEach(GearMaintenanceKind.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                    DatePicker("Service Date", selection: $date, displayedComponents: .date)
+                    TextField("Notes (e.g. Sony Pro Support wet clean)", text: $summary, axis: .vertical)
+                        .lineLimit(2...4)
+                }
+
+                Section("Next Service Reminder") {
+                    Toggle("Set next due date", isOn: $hasNextDueDate)
+                    if hasNextDueDate {
+                        DatePicker("Next Due", selection: $nextDueDate, displayedComponents: .date)
+                    }
+                }
+            }
+            .navigationTitle("Log Maintenance")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        let record = GearMaintenanceRecord(
+                            date: date,
+                            kind: kind,
+                            summary: summary.trimmingCharacters(in: .whitespacesAndNewlines),
+                            nextServiceDueDate: hasNextDueDate ? nextDueDate : nil,
+                            shutterCountAtService: currentShutterCount
+                        )
+                        onSave(record)
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium])
     }
 }
 

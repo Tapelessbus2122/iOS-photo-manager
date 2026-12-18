@@ -63,7 +63,18 @@ private enum DatabaseSeriesFilter: Identifiable {
     case smallRigAccessories
     case cameraCages
     case actionCages
+    case lensFilters
     case teleconverters
+
+    // Support sub-filters
+    case tripods
+    case monopods
+    case supportHeads
+
+    // Audio sub-filters
+    case wirelessMics
+    case shotgunMics
+    case sonyMIMics
 
     var id: String {
         switch self {
@@ -111,7 +122,14 @@ private enum DatabaseSeriesFilter: Identifiable {
         case .smallRigAccessories: return "smallRigAccessories"
         case .cameraCages: return "cameraCages"
         case .actionCages: return "actionCages"
+        case .lensFilters: return "lensFilters"
         case .teleconverters: return "teleconverters"
+        case .tripods: return "tripods"
+        case .monopods: return "monopods"
+        case .supportHeads: return "supportHeads"
+        case .wirelessMics: return "wirelessMics"
+        case .shotgunMics: return "shotgunMics"
+        case .sonyMIMics: return "sonyMIMics"
         }
     }
 
@@ -161,7 +179,14 @@ private enum DatabaseSeriesFilter: Identifiable {
         case .smallRigAccessories: return "SmallRig"
         case .cameraCages: return "Camera Cages"
         case .actionCages: return "Action Cages"
+        case .lensFilters: return "Lens Filters"
         case .teleconverters: return "Teleconverters"
+        case .tripods: return "Tripods"
+        case .monopods: return "Monopods"
+        case .supportHeads: return "Heads & Gimbals"
+        case .wirelessMics: return "Wireless Kits"
+        case .shotgunMics: return "Shotgun Mics"
+        case .sonyMIMics: return "Sony MI Shoe"
         }
     }
 
@@ -186,8 +211,12 @@ private enum DatabaseSeriesFilter: Identifiable {
             return [.all, .pgytechReaders, .sonyReaders]
         case .tablets:
             return [.all, .ipadPro, .ipadAir, .ipadStandard, .ipadMini]
+        case .support:
+            return [.all, .tripods, .monopods, .supportHeads]
+        case .audio:
+            return [.all, .wirelessMics, .shotgunMics, .sonyMIMics]
         case .accessories:
-            return [.all, .smallRigAccessories, .cameraCages, .actionCages, .teleconverters]
+            return [.all, .smallRigAccessories, .cameraCages, .actionCages, .lensFilters, .teleconverters]
         default:
             return []
         }
@@ -284,8 +313,22 @@ private enum DatabaseSeriesFilter: Identifiable {
             return entry.series == "Camera Cage"
         case .actionCages:
             return entry.series == "Action Camera Cage"
+        case .lensFilters:
+            return entry.series == "Lens Filter" || entry.series == "Filter Adapter"
         case .teleconverters:
             return entry.series == "Teleconverter"
+        case .tripods:
+            return entry.series == "Tripod"
+        case .monopods:
+            return entry.series == "Monopod"
+        case .supportHeads:
+            return entry.series == "Support Head"
+        case .wirelessMics:
+            return entry.series == "Wireless Mic"
+        case .shotgunMics:
+            return entry.series == "Shotgun Mic"
+        case .sonyMIMics:
+            return entry.brand == "Sony" && entry.category == .audio
         }
     }
 }

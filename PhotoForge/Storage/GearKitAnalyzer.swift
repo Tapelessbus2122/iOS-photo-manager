@@ -120,8 +120,11 @@ enum GearKitAnalyzer {
         analyzeBatteries(bodies: bodies, powerEntries: powerEntries, issues: &issues)
         analyzeBatteryChargeReadiness(list: list, inventory: inventory, now: now, issues: &issues)
         analyzeLensMounts(bodies: bodies, lenses: lenses, issues: &issues)
+        analyzeFilters(lenses: lenses, accessories: list.entries.filter { $0.category == .accessories }, issues: &issues)
         analyzeMediaAndReaders(bodies: bodies, cards: cards, readers: readers, issues: &issues)
         analyzeBurstSpeed(bodies: bodies, cards: cards, issues: &issues)
+        analyzeSupportLoadCapacity(list: list, issues: &issues)
+        analyzeMaintenanceAndShutterHealth(list: list, inventory: inventory, now: now, issues: &issues)
         analyzeAirlinePower(list: list, issues: &issues)
         analyzeCarryOnWeight(list: list, issues: &issues)
         if let lightContext {
@@ -517,6 +520,182 @@ enum GearKitAnalyzer {
             title: "Over bag weight limit by \(GearPackingList.formattedWeight(over))",
             detail: "Estimated kit weight is \(GearPackingList.formattedWeight(total)) vs \(GearPackingList.formattedWeight(maxGrams)) limit."
         ))
+    }
+
+    private static func analyzeFilters(
+        lenses: [GearChecklistEntry],
+        accessories: [GearChecklistEntry],
+        issues: inout [GearKitIssue]
+    ) {
+        let lensThreads = Set(lenses.compactMap { entry -> Int? in
+            guard let mm = entry.specs.filterThreadMM, mm > 0 else { return nil }
+            return Int(mm.rounded())
+        })
+        guard !lensThreads.isEmpty else { return }
+
+        let adapterEntries = accessories.filter { entry in
+            entry.name.localizedCaseInsensitiveContains("step-up")
+                || entry.name.localizedCaseInsensitiveContains("step up")
+                || entry.name.localizedCaseInsensitiveContains("adapter ring")
+                || entry.specs.interfaceType.localizedCaseInsensitiveContains("step-up")
+                || entry.specs.interfaceType.localizedCaseInsensitiveContains("->")
+        }
+
+        let hasUniversalStepUpUpTo82 = adapterEntries.contains { entry in
+            let combined = "\(entry.name) \(entry.specs.interfaceType) \(entry.notes)".lowercased()
+            return combined.contains("step-up") || combined.contains("step up")
+        }
+
+        let adapterSourceThreads = Set(adapterEntries.compactMap { entry -> Int? in
+            guard let mm = entry.specs.filterThreadMM, mm > 0 else { return nil }
+            return Int(mm.rounded())
+        })
+
+        let filters = accessories.filter { entry in
+            guard let mm = entry.specs.filterThreadMM, mm > 0 else { return false }
+            let isPureAdapter = entry.name.localizedCaseInsensitiveContains("adapter ring")
+                || entry.name.localizedCaseInsensitiveContains("base ring")
+            return !isPureAdapter
+        }
+
+        for filter in filters {
+            guard let rawFilterMM = filter.specs.filterThreadMM else { continue }
+            let filterMM = Int(rawFilterMM.rounded())
+            if lensThreads.contains(filterMM) { continue }
+
+            let smallerLenses = lensThreads.filter { $0 < filterMM }
+            let bridgedByStepUp = !smallerLenses.isEmpty && (
+                hasUniversalStepUpUpTo82
+                    || smallerLenses.contains(where: { adapterSourceThreads.contains($0) })
+            )
+            if bridgedByStepUp { continue }
+
+            let threadList = lensThreads.sorted().map { "\($0)mm" }.joined(separator: ", ")
+            issues.append(GearKitIssue(
+                id: "filter-fit-\(filter.id.uuidString)",
+                severity: .warning,
+                title: "Filter size mismatch: \(filter.name) (\(filterMM)mm)",
+                detail: "Packed lenses use \(threadList) filter threads with no matching lens or step-up adapter ring."
+            ))
+        }
+    }
+
+    private static func analyzeSupportLoadCapacity(
+        list: GearPackingList,
+        issues: inout [GearKitIssue]
+    ) {
+        let supports = list.entries.filter {
+            $0.category == .support && ($0.specs.maxLoadKg ?? 0) > 0
+        }
+        guard !supports.isEmpty else { return }
+
+        let maxBodyGrams = list.entries
+            .filter { $0.category == .cameraBody }
+            .compactMap(\.weightGrams)
+            .max() ?? 0
+        let maxLensGrams = list.entries
+            .filter { $0.category == .lens }
+            .compactMap(\.weightGrams)
+            .max() ?? 0
+        let rigKg = Double(maxBodyGrams + maxLensGrams) / 1000.0
+        guard rigKg > 0 else { return }
+
+        for support in supports {
+            guard let maxLoadKg = support.specs.maxLoadKg, maxLoadKg > 0 else { continue }
+            if rigKg > maxLoadKg {
+                issues.append(GearKitIssue(
+                    id: "support-overload-\(support.id.uuidString)",
+                    severity: .warning,
+                    title: "Support load exceeded: \(support.name)",
+                    detail: "Heaviest body + lens rig is \(String(format: "%.2f", rigKg)) kg vs \(GearSpecs.formatDecimal(maxLoadKg, maxFractionDigits: 1)) kg rated payload."
+                ))
+            } else if rigKg >= maxLoadKg * 0.75 {
+                issues.append(GearKitIssue(
+                    id: "support-near-limit-\(support.id.uuidString)",
+                    severity: .info,
+                    title: "Support near payload limit: \(support.name)",
+                    detail: "Mounted rig (\(String(format: "%.2f", rigKg)) kg) uses \(Int(((rigKg / maxLoadKg) * 100).rounded()))% of \(GearSpecs.formatDecimal(maxLoadKg, maxFractionDigits: 1)) kg rated load."
+                ))
+            }
+        }
+    }
+
+    private static func analyzeMaintenanceAndShutterHealth(
+        list: GearPackingList,
+        inventory: [GearItem],
+        now: Date,
+        issues: inout [GearKitIssue]
+    ) {
+        guard !inventory.isEmpty else { return }
+
+        var matchedByID: [UUID: GearItem] = [:]
+        for entry in list.entries {
+            if let gearID = entry.gearItemID,
+               let match = inventory.first(where: { $0.id == gearID }) {
+                matchedByID[match.id] = match
+                continue
+            }
+            let targetName = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !targetName.isEmpty else { continue }
+            if let match = inventory.first(where: {
+                $0.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .localizedCaseInsensitiveCompare(targetName) == .orderedSame
+            }) {
+                matchedByID[match.id] = match
+            }
+        }
+
+        let upcomingCutoff = Calendar.current.date(byAdding: .day, value: 14, to: now) ?? now.addingTimeInterval(14 * 86400)
+        for item in matchedByID.values {
+            // Check latest record per maintenance kind so newer services clear older due dates.
+            let latestByKind = Dictionary(grouping: item.maintenanceLog, by: \.kind)
+                .compactMapValues { records in
+                    records.max(by: { $0.date < $1.date })
+                }
+
+            for (kind, record) in latestByKind {
+                guard let dueDate = record.nextServiceDueDate else { continue }
+                if dueDate < now {
+                    let days = max(1, Calendar.current.dateComponents([.day], from: dueDate, to: now).day ?? 1)
+                    issues.append(GearKitIssue(
+                        id: "maintenance-overdue-\(item.id.uuidString)-\(kind.rawValue)",
+                        severity: .warning,
+                        title: "Maintenance overdue on \(item.name)",
+                        detail: "\(kind.title) was due \(days) day\(days == 1 ? "" : "s") ago."
+                    ))
+                } else if dueDate <= upcomingCutoff {
+                    let days = max(0, Calendar.current.dateComponents([.day], from: now, to: dueDate).day ?? 0)
+                    issues.append(GearKitIssue(
+                        id: "maintenance-soon-\(item.id.uuidString)-\(kind.rawValue)",
+                        severity: .info,
+                        title: "Upcoming maintenance for \(item.name)",
+                        detail: "\(kind.title) due in \(days) day\(days == 1 ? "" : "s")."
+                    ))
+                }
+            }
+
+            if item.category == .cameraBody,
+               let count = item.shutterCount,
+               let rated = item.ratedShutterLife,
+               rated > 0 {
+                let ratio = Double(count) / Double(rated)
+                if ratio >= 1.0 {
+                    issues.append(GearKitIssue(
+                        id: "shutter-past-rated-\(item.id.uuidString)",
+                        severity: .warning,
+                        title: "Shutter past rated life on \(item.name)",
+                        detail: "\(count.formatted()) / \(rated.formatted()) actuations (\(Int((ratio * 100).rounded()))%). Consider packing a backup body."
+                    ))
+                } else if ratio >= 0.80 {
+                    issues.append(GearKitIssue(
+                        id: "shutter-high-\(item.id.uuidString)",
+                        severity: .info,
+                        title: "High shutter count on \(item.name) (\(Int((ratio * 100).rounded()))%)",
+                        detail: "\(count.formatted()) of \(rated.formatted()) rated shutter actuations logged."
+                    ))
+                }
+            }
+        }
     }
 
     // MARK: - Normalization Helpers

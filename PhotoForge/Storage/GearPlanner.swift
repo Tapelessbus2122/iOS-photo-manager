@@ -766,6 +766,67 @@ struct GearCatalogEntry: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
+enum GearMaintenanceKind: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case sensorClean = "sensor_clean"
+    case shutterService = "shutter_service"
+    case calibration
+    case firmwareUpdate = "firmware_update"
+    case repair
+    case inspection
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .sensorClean: return "Sensor Cleaning"
+        case .shutterService: return "Shutter Service"
+        case .calibration: return "Calibration / AF Tune"
+        case .firmwareUpdate: return "Firmware Update"
+        case .repair: return "Repair"
+        case .inspection: return "Inspection"
+        }
+    }
+}
+
+struct GearMaintenanceRecord: Identifiable, Codable, Hashable, Sendable {
+    var id: UUID = UUID()
+    var date: Date
+    var kind: GearMaintenanceKind
+    var summary: String
+    var nextServiceDueDate: Date? = nil
+    var shutterCountAtService: Int? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id, date, kind, summary, nextServiceDueDate, shutterCountAtService
+    }
+
+    init(
+        id: UUID = UUID(),
+        date: Date = Date(),
+        kind: GearMaintenanceKind,
+        summary: String,
+        nextServiceDueDate: Date? = nil,
+        shutterCountAtService: Int? = nil
+    ) {
+        self.id = id
+        self.date = date
+        self.kind = kind
+        self.summary = summary
+        self.nextServiceDueDate = nextServiceDueDate
+        self.shutterCountAtService = shutterCountAtService
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        date = try c.decodeIfPresent(Date.self, forKey: .date) ?? Date()
+        kind = try c.decodeIfPresent(GearMaintenanceKind.self, forKey: .kind) ?? .inspection
+        summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        nextServiceDueDate = try c.decodeIfPresent(Date.self, forKey: .nextServiceDueDate)
+        shutterCountAtService = try c.decodeIfPresent(Int.self, forKey: .shutterCountAtService)
+    }
+}
+
 struct GearItem: Identifiable, Codable, Hashable, Sendable {
     var id: UUID = UUID()
     var name: String
@@ -782,8 +843,21 @@ struct GearItem: Identifiable, Codable, Hashable, Sendable {
     var purchasePrice: Double? = nil
     var currencyCode: String = "USD"
     var batteryUnits: [GearBatteryUnit] = []
+    var firmwareVersion: String = ""
+    var shutterCount: Int? = nil
+    var shutterCountUpdatedAt: Date? = nil
+    var ratedShutterLife: Int? = nil
+    var maintenanceLog: [GearMaintenanceRecord] = []
     var updatedAt: Date = Date()
     var syncClock: HybridLogicalClock? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, category, defaultQuantity, weightGrams, notes, isEssential
+        case brand, catalogID, specs, serialNumber, purchaseDate, purchasePrice
+        case currencyCode, batteryUnits, firmwareVersion, shutterCount
+        case shutterCountUpdatedAt, ratedShutterLife, maintenanceLog
+        case updatedAt, syncClock
+    }
 
     init(id: UUID = UUID(),
          name: String,
@@ -800,6 +874,11 @@ struct GearItem: Identifiable, Codable, Hashable, Sendable {
          purchasePrice: Double? = nil,
          currencyCode: String = "USD",
          batteryUnits: [GearBatteryUnit] = [],
+         firmwareVersion: String = "",
+         shutterCount: Int? = nil,
+         shutterCountUpdatedAt: Date? = nil,
+         ratedShutterLife: Int? = nil,
+         maintenanceLog: [GearMaintenanceRecord] = [],
          updatedAt: Date = Date(),
          syncClock: HybridLogicalClock? = nil) {
         self.id = id
@@ -818,6 +897,11 @@ struct GearItem: Identifiable, Codable, Hashable, Sendable {
         let trimmedCurrency = currencyCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         self.currencyCode = trimmedCurrency.isEmpty ? "USD" : trimmedCurrency
         self.batteryUnits = batteryUnits
+        self.firmwareVersion = firmwareVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.shutterCount = shutterCount.flatMap { $0 > 0 ? $0 : nil }
+        self.shutterCountUpdatedAt = shutterCountUpdatedAt
+        self.ratedShutterLife = ratedShutterLife.flatMap { $0 > 0 ? $0 : nil }
+        self.maintenanceLog = maintenanceLog.sorted { $0.date > $1.date }
         self.updatedAt = updatedAt
         self.syncClock = syncClock
     }
@@ -842,6 +926,13 @@ struct GearItem: Identifiable, Codable, Hashable, Sendable {
             .uppercased()
         currencyCode = decodedCurrency.isEmpty ? "USD" : decodedCurrency
         batteryUnits = try c.decodeIfPresent([GearBatteryUnit].self, forKey: .batteryUnits) ?? []
+        firmwareVersion = (try c.decodeIfPresent(String.self, forKey: .firmwareVersion) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        shutterCount = try c.decodeIfPresent(Int.self, forKey: .shutterCount).flatMap { $0 > 0 ? $0 : nil }
+        shutterCountUpdatedAt = try c.decodeIfPresent(Date.self, forKey: .shutterCountUpdatedAt)
+        ratedShutterLife = try c.decodeIfPresent(Int.self, forKey: .ratedShutterLife).flatMap { $0 > 0 ? $0 : nil }
+        maintenanceLog = (try c.decodeIfPresent([GearMaintenanceRecord].self, forKey: .maintenanceLog) ?? [])
+            .sorted { $0.date > $1.date }
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .distantPast
         syncClock = try c.decodeIfPresent(HybridLogicalClock.self, forKey: .syncClock)
     }
@@ -851,8 +942,17 @@ struct GearItem: Identifiable, Codable, Hashable, Sendable {
         return purchasePrice * Double(max(1, defaultQuantity))
     }
 
+    var latestMaintenanceDueDate: Date? {
+        maintenanceLog.compactMap(\.nextServiceDueDate).min()
+    }
+
+    var shutterLifeRatio: Double? {
+        guard let shutterCount, let ratedShutterLife, ratedShutterLife > 0 else { return nil }
+        return Double(shutterCount) / Double(ratedShutterLife)
+    }
+
     var searchableText: String {
-        [brand, name, category.title, notes, serialNumber, specs.searchableText]
+        [brand, name, category.title, notes, serialNumber, firmwareVersion, specs.searchableText]
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .joined(separator: " ")
     }
@@ -1450,6 +1550,13 @@ final class GearPlannerStore: ObservableObject {
         normalized.purchasePrice = item.purchasePrice.flatMap { $0 >= 0 ? $0 : nil }
         let trimmedCurrency = item.currencyCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         normalized.currencyCode = trimmedCurrency.isEmpty ? "USD" : trimmedCurrency
+        normalized.firmwareVersion = item.firmwareVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        normalized.shutterCount = item.shutterCount.flatMap { $0 > 0 ? $0 : nil }
+        normalized.ratedShutterLife = item.ratedShutterLife.flatMap { $0 > 0 ? $0 : nil }
+        normalized.maintenanceLog = item.maintenanceLog.sorted { $0.date > $1.date }
+        if normalized.shutterCount != nil && normalized.shutterCountUpdatedAt == nil {
+            normalized.shutterCountUpdatedAt = existingIndex.flatMap { inventory[$0].shutterCountUpdatedAt } ?? Date()
+        }
         if normalized.isTrackablePowerItem {
             let sourceUnits = normalized.batteryUnits.isEmpty
                 ? (existingIndex.map { inventory[$0].batteryUnits } ?? [])
@@ -1470,6 +1577,64 @@ final class GearPlannerStore: ObservableObject {
         }
         sortInventory()
         persist()
+    }
+
+    /// Updates a matching camera body in Gear Locker using high-water-mark rules.
+    /// Matches by non-empty serial number first, or by unique model match if only one body of that model exists.
+    @discardableResult
+    func recordShutterCountReading(
+        cameraModel: String?,
+        serialNumber: String?,
+        shutterCount: Int,
+        recordedAt: Date = Date()
+    ) -> GearItem? {
+        guard shutterCount > 0 else { return nil }
+        let bodies = inventory.enumerated().filter { $0.element.category == .cameraBody }
+        guard !bodies.isEmpty else { return nil }
+
+        let trimmedSerial = (serialNumber ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let matchedIndex: Int?
+        if !trimmedSerial.isEmpty,
+           let bySerial = bodies.first(where: {
+               $0.element.serialNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+                   .caseInsensitiveCompare(trimmedSerial) == .orderedSame
+           }) {
+            matchedIndex = bySerial.offset
+        } else if let model = cameraModel, !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let modelMatches = bodies.filter { _, body in
+                let catalogCode = body.catalogID.flatMap { BuiltInGearDatabase.byID[$0]?.modelCode } ?? ""
+                return SonyShutterCountReader.modelAliasesMatch(
+                    exifModel: model,
+                    itemName: body.name,
+                    modelCode: catalogCode
+                )
+            }
+            if modelMatches.count == 1 {
+                matchedIndex = modelMatches[0].offset
+            } else {
+                matchedIndex = nil
+            }
+        } else {
+            matchedIndex = nil
+        }
+
+        guard let targetIndex = matchedIndex else { return nil }
+        var body = inventory[targetIndex]
+        if let existingCount = body.shutterCount, shutterCount <= existingCount {
+            return body
+        }
+
+        body.shutterCount = shutterCount
+        body.shutterCountUpdatedAt = recordedAt
+        if body.ratedShutterLife == nil {
+            body.ratedShutterLife = SonyShutterCountReader.defaultRatedShutterLife(for: cameraModel)
+        }
+        body.updatedAt = recordedAt
+        body.syncClock = recordSyncChange("inventory/\(body.id.uuidString)") ?? body.syncClock
+        inventory[targetIndex] = body
+        sortInventory()
+        persist()
+        return body
     }
 
     // MARK: - Power & Battery Charge Tracking
