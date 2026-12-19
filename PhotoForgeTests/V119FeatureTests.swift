@@ -393,7 +393,7 @@ final class V119FeatureTests: XCTestCase {
                 for y in stride(from: 64, to: 176, by: tile) {
                     for x in stride(from: 96, to: 224, by: tile) {
                         let even = ((x / tile) + (y / tile)).isMultiple(of: 2)
-                        (even ? UIColor.white : UIColor.black).setFill()
+                        (even ? UIColor(white: 0.85, alpha: 1) : UIColor(white: 0.15, alpha: 1)).setFill()
                         ctx.fill(CGRect(x: x, y: y, width: tile, height: tile))
                     }
                 }

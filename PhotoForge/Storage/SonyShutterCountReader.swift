@@ -473,7 +473,7 @@ enum SonyShutterCountReader {
                     return value
                 }
             }
-            index += 1
+            index += 4
         }
         return nil
     }

@@ -191,6 +191,8 @@ struct MotorsportBurstGroup: Identifiable {
 }
 
 enum MotorsportBurstAnalyzer {
+    private static let visionLock = NSLock()
+
     private struct Metrics: Sendable {
         let input: MotorsportBurstInput
         let globalSharpness: Double?
@@ -410,10 +412,10 @@ enum MotorsportBurstAnalyzer {
             let height = image.height
             guard width > 4, height > 4 else { return nil }
 
-            let subject = detectSubjectBox(in: image, width: width, height: height, profile: profile)
             let bytesPerPixel = 4
             let pixelCount = width * height
             var pixels = [UInt8](repeating: 0, count: pixelCount * bytesPerPixel)
+            var visionCGImage: CGImage?
             let rendered = pixels.withUnsafeMutableBytes { buffer -> Bool in
                 guard let context = CGContext(
                     data: buffer.baseAddress,
@@ -428,9 +430,12 @@ enum MotorsportBurstAnalyzer {
                     return false
                 }
                 context.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
+                visionCGImage = context.makeImage()
                 return true
             }
             guard rendered else { return nil }
+
+            let subject = detectSubjectBox(in: visionCGImage ?? image, width: width, height: height, profile: profile)
 
             var luminance = [Float](repeating: 0, count: pixelCount)
             var clippedPixels = 0
@@ -554,6 +559,10 @@ enum MotorsportBurstAnalyzer {
             confidence: 0.0
         )
         guard width >= 32, height >= 32 else { return fallback }
+
+        // Vision is serialized; ImageIO decode, rendering, and vDSP math remain parallel.
+        visionLock.lock()
+        defer { visionLock.unlock() }
 
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
 
