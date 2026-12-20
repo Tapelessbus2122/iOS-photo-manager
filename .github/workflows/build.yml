@@ -110,7 +110,7 @@ jobs:
     needs: check
     if: needs.check.outputs.needs_build == 'true'
     runs-on: xcode-27
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -120,23 +120,69 @@ jobs:
           xcodebuild -version
           xcrun simctl list runtimes
 
-      - uses: actions/setup-python@v5
+      - name: Select and pre-boot iOS simulator
+        run: |
+          set -euo pipefail
+          SIM_INFO=$(python3 -c '
+          import json, subprocess
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          fallback = None
+          for runtime, devices in sorted(data.get("devices", {}).items(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for d in devices:
+                  name = d.get("name", "")
+                  if d.get("isAvailable") and "iPhone" in name:
+                      if fallback is None:
+                          fallback = (d["udid"], name)
+                      if "Duo" not in name and "Fold" not in name:
+                          print(d["udid"] + "\t" + name)
+                          raise SystemExit(0)
+          if fallback is not None:
+              print(fallback[0] + "\t" + fallback[1])
+              raise SystemExit(0)
+          raise SystemExit("No available iPhone simulator found")
+          ')
+          SIM_ID="${SIM_INFO%%$'\t'*}"
+          SIM_NAME="${SIM_INFO#*$'\t'}"
+          echo "Using simulator: $SIM_ID ($SIM_NAME)"
+          echo "SIM_ID=$SIM_ID" >> "$GITHUB_ENV"
+          xcrun simctl boot "$SIM_ID" >/dev/null 2>&1 || true
+
+      - name: Cache Core ML models
+        id: models-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            PhotoForge/Models/TreeNetDenoise.mlpackage
+            PhotoForge/Models/TreeNetDenoiseLight.mlpackage
+            PhotoForge/Models/TreeNetDenoiseSuperLight.mlpackage
+            PhotoForge/Models/TreeNetDenoiseHeavy.mlpackage
+          key: coreml-models-v1-${{ hashFiles('scripts/convert_models.py') }}
+
+      - if: steps.models-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
       - name: Install conversion tools
+        if: steps.models-cache.outputs.cache-hit != 'true'
         run: |
           python -m pip install --upgrade pip
           python -m pip install coremltools onnx "torch==2.7.0" "torchvision==0.22.0" onnx2torch numpy
 
       - name: Convert RawForge ONNX models to Core ML
+        if: steps.models-cache.outputs.cache-hit != 'true'
         run: python scripts/convert_models.py
 
       - name: Show bundled models
         run: ls -la PhotoForge/Models
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
 
       - name: Generate project
         run: xcodegen generate
@@ -144,21 +190,19 @@ jobs:
       - name: Verify models are in the project
         run: grep -c "mlpackage" PhotoForge.xcodeproj/project.pbxproj
 
+      - name: Cache SwiftPM source checkouts
+        uses: actions/cache@v4
+        with:
+          path: .spm-cache
+          key: spm-checkouts-v1-${{ hashFiles('project.yml') }}
+          restore-keys: |
+            spm-checkouts-v1-
+
       - name: Run unit tests
         run: |
           set -o pipefail
-          SIM_ID=$(python -c '
-          import json, subprocess
-          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
-          for runtime, devices in sorted(data.get("devices", {}).items(), reverse=True):
-              if "iOS" not in runtime:
-                  continue
-              for d in devices:
-                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
-                      print(d["udid"])
-                      raise SystemExit(0)
-          ')
-          echo "Using simulator: $SIM_ID"
+          [ -n "${SIM_ID:-}" ] || { echo "SIM_ID is not set" >&2; exit 1; }
+          echo "Testing on simulator: $SIM_ID"
           xcodebuild \
             -project PhotoForge.xcodeproj \
             -scheme PhotoForge \
@@ -166,6 +210,10 @@ jobs:
             -sdk iphonesimulator \
             -destination "id=$SIM_ID" \
             -derivedDataPath build-tests \
+            -clonedSourcePackagesDirPath .spm-cache \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 120 \
+            -maximum-test-execution-time-allowance 180 \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
@@ -181,6 +229,7 @@ jobs:
             -sdk iphoneos \
             -destination "generic/platform=iOS" \
             -derivedDataPath build \
+            -clonedSourcePackagesDirPath .spm-cache \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \

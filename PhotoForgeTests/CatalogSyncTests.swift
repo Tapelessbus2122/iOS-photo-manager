@@ -473,9 +473,16 @@ final class CatalogSyncTests: XCTestCase {
         engine.recordLocalChange(entityKind: .workflow, entityKey: workflowKey, isDelete: true)
         engine.recordLocalChange(entityKind: .gearPlanner, entityKey: gearKey, isDelete: true)
 
-        for index in 0..<2_100 {
-            engine.recordLocalChange(entityKind: .photoAnnotation, entityKey: "photo-\(index)")
+        let routineEntries = (0..<2_100).map { index in
+            (
+                entityKind: SyncEntityKind.photoAnnotation,
+                entityKey: "photo-\(index)",
+                isDelete: false,
+                relativeFilePath: String?.none,
+                sha256: String?.none
+            )
         }
+        engine.recordLocalChanges(routineEntries)
 
         XCTAssertLessThanOrEqual(engine.changelog.count, 2_000)
         XCTAssertTrue(engine.changelog.contains {

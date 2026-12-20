@@ -4,6 +4,26 @@ import Foundation
 import ImageIO
 import Vision
 
+enum VisionWorkQueue {
+    /// Dedicated serial GCD queue backed by libdispatch's overcommit pool.
+    /// Vision's `VNImageRequestHandler.perform` internally enqueues GCD work and
+    /// blocks the calling thread on a dispatch group; running it on Swift Concurrency's
+    /// fixed-width cooperative pool deadlocks once all pool threads are occupied.
+    private static let queue = DispatchQueue(
+        label: "com.tapelessbus.photoforge.vision",
+        qos: .userInitiated
+    )
+
+    static func run<T>(_ work: @escaping () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                let result = autoreleasepool { work() }
+                continuation.resume(returning: result)
+            }
+        }
+    }
+}
+
 enum BurstScoringProfile: String, CaseIterable, Identifiable, Codable, Sendable {
     case motorsportPanning
     case freezeAction
@@ -191,8 +211,6 @@ struct MotorsportBurstGroup: Identifiable {
 }
 
 enum MotorsportBurstAnalyzer {
-    private static let visionLock = NSLock()
-
     private struct Metrics: Sendable {
         let input: MotorsportBurstInput
         let globalSharpness: Double?
@@ -219,7 +237,7 @@ enum MotorsportBurstAnalyzer {
             }
         }
 
-        let groupedMetrics = await Task.detached(priority: .utility) { () -> [[Metrics]] in
+        let groupedMetrics = await Task.detached(priority: .userInitiated) { () -> [[Metrics]] in
             var slots: [[Metrics?]] = candidateGroups.map { Array(repeating: nil, count: $0.count) }
             await withTaskGroup(of: (Int, Int, Metrics).self) { group in
                 var nextIndex = 0
@@ -228,7 +246,7 @@ enum MotorsportBurstAnalyzer {
                     let taskItem = flattened[nextIndex]
                     nextIndex += 1
                     group.addTask {
-                        let metric = computeMetric(for: taskItem.input, profile: profile)
+                        let metric = await computeMetric(for: taskItem.input, profile: profile)
                         return (taskItem.groupIndex, taskItem.photoIndex, metric)
                     }
                 }
@@ -238,7 +256,7 @@ enum MotorsportBurstAnalyzer {
                         let taskItem = flattened[nextIndex]
                         nextIndex += 1
                         group.addTask {
-                            let metric = computeMetric(for: taskItem.input, profile: profile)
+                            let metric = await computeMetric(for: taskItem.input, profile: profile)
                             return (taskItem.groupIndex, taskItem.photoIndex, metric)
                         }
                     }
@@ -250,8 +268,8 @@ enum MotorsportBurstAnalyzer {
         return groupedMetrics.map { makeGroup($0, profile: profile) }
     }
 
-    private static func computeMetric(for input: MotorsportBurstInput, profile: BurstScoringProfile) -> Metrics {
-        let values = imageMetrics(at: input.url, profile: profile)
+    private static func computeMetric(for input: MotorsportBurstInput, profile: BurstScoringProfile) async -> Metrics {
+        let values = await imageMetrics(at: input.url, profile: profile)
         return Metrics(
             input: input,
             globalSharpness: values?.globalSharpness,
@@ -381,7 +399,23 @@ enum MotorsportBurstAnalyzer {
         let normalizedSubjectBox: CGRect
     }
 
-    private static func imageMetrics(at url: URL, profile: BurstScoringProfile) -> RawImageMetrics? {
+    private struct DecodedBurstFrame {
+        let width: Int
+        let height: Int
+        let visionImage: CGImage
+        let luminance: [Float]
+        let clippedPixels: Int
+    }
+
+    private static func imageMetrics(at url: URL, profile: BurstScoringProfile) async -> RawImageMetrics? {
+        guard let frame = decodeAndRender(at: url) else { return nil }
+        let subject = await VisionWorkQueue.run {
+            detectSubjectBox(in: frame.visionImage, width: frame.width, height: frame.height, profile: profile)
+        }
+        return computeLaplacianMetrics(from: frame, subject: subject)
+    }
+
+    private static func decodeAndRender(at url: URL) -> DecodedBurstFrame? {
         autoreleasepool {
             guard let source = CGImageSourceCreateWithURL(
                 url as CFURL,
@@ -435,8 +469,6 @@ enum MotorsportBurstAnalyzer {
             }
             guard rendered else { return nil }
 
-            let subject = detectSubjectBox(in: visionCGImage ?? image, width: width, height: height, profile: profile)
-
             var luminance = [Float](repeating: 0, count: pixelCount)
             var clippedPixels = 0
             pixels.withUnsafeBufferPointer { pixelPtr in
@@ -454,97 +486,116 @@ enum MotorsportBurstAnalyzer {
                 }
             }
 
-            let box = subject.box
-            let xStart = max(1, min(width - 2, Int(floor(box.minX * Double(width)))))
-            let xEnd = max(xStart + 1, min(width - 1, Int(ceil(box.maxX * Double(width)))))
-            let yStart = max(1, min(height - 2, Int(floor(box.minY * Double(height)))))
-            let yEnd = max(yStart + 1, min(height - 1, Int(ceil(box.maxY * Double(height)))))
+            return DecodedBurstFrame(
+                width: width,
+                height: height,
+                visionImage: visionCGImage ?? image,
+                luminance: luminance,
+                clippedPixels: clippedPixels
+            )
+        }
+    }
 
-            var allSum = 0.0
-            var allSqSum = 0.0
-            var allCount = 0
+    private static func computeLaplacianMetrics(
+        from frame: DecodedBurstFrame,
+        subject: (box: CGRect, kind: BurstSubjectTargetKind, confidence: Double)
+    ) -> RawImageMetrics? {
+        let width = frame.width
+        let height = frame.height
+        let pixelCount = width * height
+        let luminance = frame.luminance
+        let clippedPixels = frame.clippedPixels
 
-            var subjSum = 0.0
-            var subjSqSum = 0.0
-            var subjCount = 0
+        let box = subject.box
+        let xStart = max(1, min(width - 2, Int(floor(box.minX * Double(width)))))
+        let xEnd = max(xStart + 1, min(width - 1, Int(ceil(box.maxX * Double(width)))))
+        let yStart = max(1, min(height - 2, Int(floor(box.minY * Double(height)))))
+        let yEnd = max(yStart + 1, min(height - 1, Int(ceil(box.maxY * Double(height)))))
 
-            var laplacianRow = [Float](repeating: 0, count: width)
-            luminance.withUnsafeBufferPointer { lumBuf in
-                let lumPtr = lumBuf.baseAddress!
-                laplacianRow.withUnsafeMutableBufferPointer { lapBuf in
-                    let lapPtr = lapBuf.baseAddress!
-                    let interiorLen = vDSP_Length(width - 2)
-                    let subjCols = xEnd - xStart
-                    let subjLen = vDSP_Length(max(0, subjCols))
+        var allSum = 0.0
+        var allSqSum = 0.0
+        var allCount = 0
 
-                    for y in 1..<(height - 1) {
-                        let row = y * width
-                        for x in 1..<(width - 1) {
-                            let idx = row + x
-                            lapPtr[x] = 4 * lumPtr[idx]
-                                - lumPtr[idx - 1]
-                                - lumPtr[idx + 1]
-                                - lumPtr[idx - width]
-                                - lumPtr[idx + width]
-                        }
+        var subjSum = 0.0
+        var subjSqSum = 0.0
+        var subjCount = 0
 
-                        var rowSum: Float = 0
-                        var rowSqSum: Float = 0
-                        vDSP_sve(lapPtr + 1, 1, &rowSum, interiorLen)
-                        vDSP_svesq(lapPtr + 1, 1, &rowSqSum, interiorLen)
-                        allSum += Double(rowSum)
-                        allSqSum += Double(rowSqSum)
-                        allCount += (width - 2)
+        var laplacianRow = [Float](repeating: 0, count: width)
+        luminance.withUnsafeBufferPointer { lumBuf in
+            let lumPtr = lumBuf.baseAddress!
+            laplacianRow.withUnsafeMutableBufferPointer { lapBuf in
+                let lapPtr = lapBuf.baseAddress!
+                let interiorLen = vDSP_Length(width - 2)
+                let subjCols = xEnd - xStart
+                let subjLen = vDSP_Length(max(0, subjCols))
 
-                        if y >= yStart && y < yEnd && subjCols > 0 {
-                            var sSum: Float = 0
-                            var sSqSum: Float = 0
-                            vDSP_sve(lapPtr + xStart, 1, &sSum, subjLen)
-                            vDSP_svesq(lapPtr + xStart, 1, &sSqSum, subjLen)
-                            subjSum += Double(sSum)
-                            subjSqSum += Double(sSqSum)
-                            subjCount += subjCols
-                        }
+                for y in 1..<(height - 1) {
+                    let row = y * width
+                    for x in 1..<(width - 1) {
+                        let idx = row + x
+                        lapPtr[x] = 4 * lumPtr[idx]
+                            - lumPtr[idx - 1]
+                            - lumPtr[idx + 1]
+                            - lumPtr[idx - width]
+                            - lumPtr[idx + width]
+                    }
+
+                    var rowSum: Float = 0
+                    var rowSqSum: Float = 0
+                    vDSP_sve(lapPtr + 1, 1, &rowSum, interiorLen)
+                    vDSP_svesq(lapPtr + 1, 1, &rowSqSum, interiorLen)
+                    allSum += Double(rowSum)
+                    allSqSum += Double(rowSqSum)
+                    allCount += (width - 2)
+
+                    if y >= yStart && y < yEnd && subjCols > 0 {
+                        var sSum: Float = 0
+                        var sSqSum: Float = 0
+                        vDSP_sve(lapPtr + xStart, 1, &sSum, subjLen)
+                        vDSP_svesq(lapPtr + xStart, 1, &sSqSum, subjLen)
+                        subjSum += Double(sSum)
+                        subjSqSum += Double(sSqSum)
+                        subjCount += subjCols
                     }
                 }
             }
-
-            guard allCount > 0 else { return nil }
-            let allMean = allSum / Double(allCount)
-            let globalVariance = max(0, allSqSum / Double(allCount) - allMean * allMean)
-
-            let subjectVariance: Double
-            if subjCount > 0 {
-                let sMean = subjSum / Double(subjCount)
-                subjectVariance = max(0, subjSqSum / Double(subjCount) - sMean * sMean)
-            } else {
-                subjectVariance = globalVariance
-            }
-
-            let bgCount = allCount - subjCount
-            let panningSignal: Double?
-            if subjCount > 0, bgCount > 0 {
-                let bgSum = allSum - subjSum
-                let bgSqSum = allSqSum - subjSqSum
-                let bMean = bgSum / Double(bgCount)
-                let bgVariance = max(0, bgSqSum / Double(bgCount) - bMean * bMean)
-                let total = subjectVariance + bgVariance
-                panningSignal = total > 0 ? subjectVariance / total : nil
-            } else {
-                panningSignal = nil
-            }
-
-            let exposureQuality = 1 - Double(clippedPixels) / Double(pixelCount)
-            return RawImageMetrics(
-                globalSharpness: globalVariance,
-                subjectSharpness: subjectVariance,
-                exposureQuality: exposureQuality,
-                panningSignal: panningSignal,
-                subjectConfidence: subject.confidence,
-                subjectTargetKind: subject.kind,
-                normalizedSubjectBox: box
-            )
         }
+
+        guard allCount > 0 else { return nil }
+        let allMean = allSum / Double(allCount)
+        let globalVariance = max(0, allSqSum / Double(allCount) - allMean * allMean)
+
+        let subjectVariance: Double
+        if subjCount > 0 {
+            let sMean = subjSum / Double(subjCount)
+            subjectVariance = max(0, subjSqSum / Double(subjCount) - sMean * sMean)
+        } else {
+            subjectVariance = globalVariance
+        }
+
+        let bgCount = allCount - subjCount
+        let panningSignal: Double?
+        if subjCount > 0, bgCount > 0 {
+            let bgSum = allSum - subjSum
+            let bgSqSum = allSqSum - subjSqSum
+            let bMean = bgSum / Double(bgCount)
+            let bgVariance = max(0, bgSqSum / Double(bgCount) - bMean * bMean)
+            let total = subjectVariance + bgVariance
+            panningSignal = total > 0 ? subjectVariance / total : nil
+        } else {
+            panningSignal = nil
+        }
+
+        let exposureQuality = 1 - Double(clippedPixels) / Double(pixelCount)
+        return RawImageMetrics(
+            globalSharpness: globalVariance,
+            subjectSharpness: subjectVariance,
+            exposureQuality: exposureQuality,
+            panningSignal: panningSignal,
+            subjectConfidence: subject.confidence,
+            subjectTargetKind: subject.kind,
+            normalizedSubjectBox: box
+        )
     }
 
     private static func detectSubjectBox(
@@ -559,10 +610,6 @@ enum MotorsportBurstAnalyzer {
             confidence: 0.0
         )
         guard width >= 32, height >= 32 else { return fallback }
-
-        // Vision is serialized; ImageIO decode, rendering, and vDSP math remain parallel.
-        visionLock.lock()
-        defer { visionLock.unlock() }
 
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
 

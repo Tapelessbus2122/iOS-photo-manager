@@ -151,10 +151,12 @@ targets:
         CODE_SIGN_STYLE: Manual
         DEVELOPMENT_TEAM: ""
         ENABLE_BITCODE: NO
-        SWIFT_OPTIMIZATION_LEVEL: "-O"
       configs:
         Debug:
           ENABLE_TESTABILITY: YES
+          SWIFT_OPTIMIZATION_LEVEL: "-Onone"
+        Release:
+          SWIFT_OPTIMIZATION_LEVEL: "-O"
     scheme:
       testTargets:
         - PhotoForgeTests

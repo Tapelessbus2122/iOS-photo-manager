@@ -17,9 +17,9 @@ struct MotorsportCarNumberSuggestion: Identifiable, Sendable {
 
 enum MotorsportCarNumberRecognizer {
     static func suggest(for inputs: [MotorsportCarNumberInput]) async -> [MotorsportCarNumberSuggestion] {
-        await Task.detached(priority: .utility) {
+        await VisionWorkQueue.run {
             inputs.map(suggestions(for:))
-        }.value
+        }
     }
 
     private static func suggestions(for input: MotorsportCarNumberInput) -> MotorsportCarNumberSuggestion {

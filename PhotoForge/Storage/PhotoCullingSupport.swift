@@ -251,9 +251,9 @@ struct PhotoFocusSharpnessResult: Sendable {
 
 enum PhotoFocusSharpnessAnalyzer {
     static func analyze(_ image: UIImage, maxDimension: Int = 512) async -> PhotoFocusSharpnessResult? {
-        await Task.detached(priority: .utility) {
+        await VisionWorkQueue.run {
             analyzeSync(image, maxDimension: maxDimension)
-        }.value
+        }
     }
 
     static func analyzeSync(_ image: UIImage, maxDimension: Int = 512) -> PhotoFocusSharpnessResult? {
