@@ -19,7 +19,7 @@ permissions:
   actions: read
 
 env:
-  VERSION: "1.19.0"
+  VERSION: "1.19.1"
 
 jobs:
   check:
@@ -347,12 +347,10 @@ jobs:
 
             **Install:** the IPA is not code signed. Sideload it with AltStore, Sideloadly or Xcode using your own Apple ID, or sign it with your team before installing. In LiveContainer, turn on "Fix File Picker" (and leave "(Legacy) Fix File Picker" off) in PhotoForge's settings so external drives can be added.
 
-            **What's new in v1.19.0**
-            - **Smarter Culling & Auto-Selection:** Vision subject-aware Burst Assist (`Motorsport Panning`, `Freeze Action`, and `Portrait / Eyes` scoring profiles; `Face` / `Subject` / `Center` target badges; advisory `"Soft"` indicator), explicit per-burst and batch `"Apply Picks"` confirmation sheets (`4★` or `5★`, optional non-winner reject defaulting OFF), and full Undo (restoring ratings and rejected flags) in both Files and Motorsport.
-            - **ASC MHL & CSV Checksum Offload Manifests + Verify Tool:** Automatically writes ASC MHL v1.1 XML and RFC-4180 CSV SHA-256 manifests to destination `_manifests/` sidecars and archives them locally whenever SHA-256 verification runs during Backup, Move, Dual Backup, and Motorsport Dual Backup, with `"Verify Offload Now"` and `.mhl`/`.csv` export in Transfer History rows plus `"Verify External .mhl / .csv…"` in the Transfer History toolbar.
-            - **Expanded Built-In Gear Database to 500 Items:** Added 14 Tripods/Monopods/Heads, 17 Lens Filters & Step-Up Rings, and 13 Audio/Microphones (500 built-in items total) along with one-tap `Lens Filters`, `Tripods`, `Monopods`, `Support Heads`, `Wireless Mics`, `Shotgun Mics`, and `Sony MI Mics` quick-filter pills.
-            - **Camera Health & Gear Locker Telemetry:** Decodes encrypted Sony MakerNote (`0x9050` / `0x940F`) shutter counts from `ARW` / `JPG` / `HIF`, shows `"Shutter count"` and `"Body serial"` in Photo Review EXIF with automatic high-water-mark Gear Locker sync, adds manual `"Read Shutter Count from RAW / JPG"` import, tracks firmware version, rated shutter life, and maintenance service logs on Gear Locker items, exports printable **ATA Carnet & Insurance PDFs**, and adds Gear Kit Intelligence checks for filter-thread fit, support load capacity, overdue/upcoming service, and shutter-life milestones.
-            - **Vision Concurrency Fix:** Dedicated off-cooperative-pool Vision queue eliminates thread-pool deadlocks during concurrent burst and sharpness analysis.
+            **What's new in v1.19.1**
+            - **Expanded Built-In Gear Database to 654 Items (+154 New Items):** Fills every gear category across Portable SSDs & Pro Card Readers (Samsung T7 Shield/T9, SanDisk Extreme/Pro V2, Lexar ARMOR 700/SL500/Pro Go, Crucial X9/X10 Pro, OWC Express 1M2/1M2 80G, ProGrade Digital USB4/3.2 & Angelbird readers), Weather Protection & Bags/Cases (Think Tank Hydrophobia & Airport International V3.0, Peak Design Shell/Everyday/Travel packs, Shimoda Action X, Lowepro, PGYTECH OneMo 2, Pelican Air/Protector), Lighting (Sony HVL-F60RM2/F46RM/F28RM, Godox V1Pro/V100/AD100Pro II/AD200Pro II/AD300Pro/X3-S/XProII-S, Profoto A10, Aputure/amaran/SmallRig/Zhiyun/Nanlite LEDs), Battery Chargers & Field Power (multi-bay camera chargers from SmallRig/Tilta/Nitecore/llano/ISDT/Sony/GoPro/Insta360, high-wattage GaN USB-C wall/desktop chargers from Anker/UGREEN/Apple/Sharge/Xiaomi, mini V-Mount batteries, and additional camera batteries), Gimbals & Pocket/360/Action Cameras (DJI RS 4/5 & Osmo Pocket 3/360, Zhiyun, FeiyuTech, Insta360 X4/X5/Ace Pro 2, GoPro HERO13), Additional Sony E-Mount Lenses (Viltrox, Samyang, ZEISS Batis, Laowa), Straps/Rigging/Cleaning Tools, and External Field Monitors & Wireless Video (Atomos, SmallHD, Portkeys, Hollyland Pyro).
+            - **New Quick-Filter Pills & Enhanced Spec Cards:** Added category sub-filters for Lighting, Weather & Protection, Drives & Readers (Portable SSDs vs. Card Readers), Power (Battery Chargers, GaN / Wall, V-Mount), Gimbals, 360 / Pocket cameras, new lens brands, Monitors, Wireless Video, Straps & Clips, Rigging & Tools, and Cleaning, plus improved spec chips and detail rows for charger ports, lighting interfaces, storage materials, and monitor displays.
+            - **Kit Analyzer & Power Tracker Compatibility:** Preserves all Gear Kit Intelligence and Power & Charge Tracker invariants (SSDs excluded from card-reader checks, GaN wall adapters excluded from battery-model filters and charge tracking, fixed-lens pocket/360 cameras exempt from interchangeable-mount checks) with 176 passing unit tests.
 
             **Contents**
             - Batch RAW → 16-bit linear DNG denoise using TreeNetDenoise, Light, SuperLight and Heavy (Core ML, on-device)
@@ -419,5 +417,6 @@ jobs:
             - Shoot Health monitor with safe Android bridge auto-recovery, checklist-aware energy and battery planner, and app-wide performance and power optimizations across background jobs, networking, Catalog Sync, Core ML denoising, LUTs, culling, analysis, and SwiftUI rendering
             - Expanded Built-In Gear Database to 456 items (+11 Xiaomi power banks, +22 SmallRig Sony/DJI camera cages, and Xiaomi/SmallRig quick-filter pills)
             - Vision subject-aware Burst Assist with Apply Picks & Undo, automatic ASC MHL v1.1 / CSV SHA-256 offload manifests & verifier, 500-item Built-In Gear Database (+tripods, lens filters, microphones), Sony MakerNote shutter-count telemetry, maintenance logs, printable Carnet / Insurance PDF export, and expanded Gear Kit Intelligence checks
+            - Expanded Built-In Gear Database to 654 items (+154 items across portable SSDs, pro card readers, rain covers/bags/cases, flashes/LEDs, camera & GaN chargers, mini V-Mount & action batteries, gimbals, pocket/360/action cameras, Viltrox/Samyang/ZEISS Batis/Laowa E-mount lenses, straps/rigging/cleaning tools, and field monitors/wireless video) with expanded quick-filter pills and spec cards
 
 
