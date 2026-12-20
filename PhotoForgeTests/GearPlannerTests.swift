@@ -1391,6 +1391,7 @@ final class GearPlannerTests: XCTestCase {
         )
         let legacyTemplate = GearKitTemplate(
             name: "Legacy Template",
+            summary: "Legacy charger migration test",
             entries: [
                 GearChecklistEntry(name: "Template Charger", category: .power, specs: GearSpecs(powerKind: .charger))
             ],
