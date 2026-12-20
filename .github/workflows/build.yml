@@ -19,7 +19,7 @@ permissions:
   actions: read
 
 env:
-  VERSION: "1.18.1"
+  VERSION: "1.19.0"
 
 jobs:
   check:
@@ -110,7 +110,7 @@ jobs:
     needs: check
     if: needs.check.outputs.needs_build == 'true'
     runs-on: xcode-27
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -120,23 +120,40 @@ jobs:
           xcodebuild -version
           xcrun simctl list runtimes
 
-      - uses: actions/setup-python@v5
+      - name: Cache Core ML models
+        id: models-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            PhotoForge/Models/TreeNetDenoise.mlpackage
+            PhotoForge/Models/TreeNetDenoiseLight.mlpackage
+            PhotoForge/Models/TreeNetDenoiseSuperLight.mlpackage
+            PhotoForge/Models/TreeNetDenoiseHeavy.mlpackage
+          key: coreml-models-v1-${{ hashFiles('scripts/convert_models.py') }}
+
+      - if: steps.models-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
       - name: Install conversion tools
+        if: steps.models-cache.outputs.cache-hit != 'true'
         run: |
           python -m pip install --upgrade pip
           python -m pip install coremltools onnx "torch==2.7.0" "torchvision==0.22.0" onnx2torch numpy
 
       - name: Convert RawForge ONNX models to Core ML
+        if: steps.models-cache.outputs.cache-hit != 'true'
         run: python scripts/convert_models.py
 
       - name: Show bundled models
         run: ls -la PhotoForge/Models
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
 
       - name: Generate project
         run: xcodegen generate
@@ -144,21 +161,48 @@ jobs:
       - name: Verify models are in the project
         run: grep -c "mlpackage" PhotoForge.xcodeproj/project.pbxproj
 
-      - name: Run unit tests
+      - name: Cache SwiftPM source checkouts
+        uses: actions/cache@v4
+        with:
+          path: .spm-cache
+          key: spm-checkouts-v1-${{ hashFiles('project.yml') }}
+          restore-keys: |
+            spm-checkouts-v1-
+
+      - name: Select and pre-boot iOS simulator
         run: |
-          set -o pipefail
-          SIM_ID=$(python -c '
+          set -euo pipefail
+          SIM_INFO=$(python3 -c '
           import json, subprocess
           data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          fallback = None
           for runtime, devices in sorted(data.get("devices", {}).items(), reverse=True):
               if "iOS" not in runtime:
                   continue
               for d in devices:
-                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
-                      print(d["udid"])
-                      raise SystemExit(0)
+                  name = d.get("name", "")
+                  if d.get("isAvailable") and "iPhone" in name:
+                      if fallback is None:
+                          fallback = (d["udid"], name)
+                      if "Duo" not in name and "Fold" not in name:
+                          print(d["udid"] + "\t" + name)
+                          raise SystemExit(0)
+          if fallback is not None:
+              print(fallback[0] + "\t" + fallback[1])
+              raise SystemExit(0)
+          raise SystemExit("No available iPhone simulator found")
           ')
-          echo "Using simulator: $SIM_ID"
+          SIM_ID="${SIM_INFO%%$'\t'*}"
+          SIM_NAME="${SIM_INFO#*$'\t'}"
+          echo "Using simulator: $SIM_ID ($SIM_NAME)"
+          echo "SIM_ID=$SIM_ID" >> "$GITHUB_ENV"
+          xcrun simctl boot "$SIM_ID" >/dev/null 2>&1 || true
+
+      - name: Run unit tests
+        run: |
+          set -o pipefail
+          [ -n "${SIM_ID:-}" ] || { echo "SIM_ID is not set" >&2; exit 1; }
+          echo "Testing on simulator: $SIM_ID"
           xcodebuild \
             -project PhotoForge.xcodeproj \
             -scheme PhotoForge \
@@ -166,10 +210,21 @@ jobs:
             -sdk iphonesimulator \
             -destination "id=$SIM_ID" \
             -derivedDataPath build-tests \
+            -clonedSourcePackagesDirPath .spm-cache \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 120 \
+            -maximum-test-execution-time-allowance 180 \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             test 2>&1 | tee test.log
+
+      - name: Shut down iOS simulator
+        if: always()
+        run: |
+          if [ -n "${SIM_ID:-}" ]; then
+            xcrun simctl shutdown "$SIM_ID" >/dev/null 2>&1 || true
+          fi
 
       - name: Build
         run: |
@@ -181,6 +236,7 @@ jobs:
             -sdk iphoneos \
             -destination "generic/platform=iOS" \
             -derivedDataPath build \
+            -clonedSourcePackagesDirPath .spm-cache \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
@@ -291,12 +347,12 @@ jobs:
 
             **Install:** the IPA is not code signed. Sideload it with AltStore, Sideloadly or Xcode using your own Apple ID, or sign it with your team before installing. In LiveContainer, turn on "Fix File Picker" (and leave "(Legacy) Fix File Picker" off) in PhotoForge's settings so external drives can be added.
 
-            **What's new in v1.18.1**
-            - Expanded the Built-In Gear Database to 456 items:
-              - Added 11 Xiaomi power banks (`212W HyperCharge 25,000mAh`, `165W 20,000mAh` & `10,000mAh` with integrated cable, `Mi 50W 20,000mAh`, `33W 20,000mAh` Integrated Cable, `33W 10,000mAh` Pocket Edition Pro, `10,000mAh 22.5W Lite`, `18W 30,000mAh` 111 Wh, `Ultra Slim 5,000mAh 20W`, `UltraThin Magnetic 5,000mAh 15W`, and `33W Magnetic 10,000mAh` Integrated Cable) with Watt-hour, wattage, airline-limit, and Power & Charge Tracker support.
-              - Added 22 SmallRig camera cages covering Sony Alpha full-frame (`α7 V / α7R V / α7 IV / α7S III / α1`, `α1 II / α9 III`, `α7 III / α7R III / α9`, `α7C II / α7CR`, `α7C`), Sony Cinema Line & Vlog (`FX3 / FX3A / FX30`, `FX2`, `ZV-E1`), Sony APS-C (`α6700`, `α6600`, `α6400 / α6500 / α6300 / α6100`, `ZV-E10 II`, `ZV-E10`), and DJI Osmo Action (`Action 6`, `Action 5 Pro / 4 / 3`, `Action 2`) with camera-fit specs, mounting interfaces, and material details.
-            - Added one-tap **Xiaomi** power filter and **SmallRig**, **Camera Cages**, **Action Cages**, and **Teleconverters** accessories filter pills in the Gear Database view.
-            - Includes v1.18.0's app-wide performance and power optimizations, Shoot Health monitor, and checklist-aware energy planner.
+            **What's new in v1.19.0**
+            - **Smarter Culling & Auto-Selection:** Vision subject-aware Burst Assist (`Motorsport Panning`, `Freeze Action`, and `Portrait / Eyes` scoring profiles; `Face` / `Subject` / `Center` target badges; advisory `"Soft"` indicator), explicit per-burst and batch `"Apply Picks"` confirmation sheets (`4★` or `5★`, optional non-winner reject defaulting OFF), and full Undo (restoring ratings and rejected flags) in both Files and Motorsport.
+            - **ASC MHL & CSV Checksum Offload Manifests + Verify Tool:** Automatically writes ASC MHL v1.1 XML and RFC-4180 CSV SHA-256 manifests to destination `_manifests/` sidecars and archives them locally whenever SHA-256 verification runs during Backup, Move, Dual Backup, and Motorsport Dual Backup, with `"Verify Offload Now"` and `.mhl`/`.csv` export in Transfer History rows plus `"Verify External .mhl / .csv…"` in the Transfer History toolbar.
+            - **Expanded Built-In Gear Database to 500 Items:** Added 14 Tripods/Monopods/Heads, 17 Lens Filters & Step-Up Rings, and 13 Audio/Microphones (500 built-in items total) along with one-tap `Lens Filters`, `Tripods`, `Monopods`, `Support Heads`, `Wireless Mics`, `Shotgun Mics`, and `Sony MI Mics` quick-filter pills.
+            - **Camera Health & Gear Locker Telemetry:** Decodes encrypted Sony MakerNote (`0x9050` / `0x940F`) shutter counts from `ARW` / `JPG` / `HIF`, shows `"Shutter count"` and `"Body serial"` in Photo Review EXIF with automatic high-water-mark Gear Locker sync, adds manual `"Read Shutter Count from RAW / JPG"` import, tracks firmware version, rated shutter life, and maintenance service logs on Gear Locker items, exports printable **ATA Carnet & Insurance PDFs**, and adds Gear Kit Intelligence checks for filter-thread fit, support load capacity, overdue/upcoming service, and shutter-life milestones.
+            - **Vision Concurrency Fix:** Dedicated off-cooperative-pool Vision queue eliminates thread-pool deadlocks during concurrent burst and sharpness analysis.
 
             **Contents**
             - Batch RAW → 16-bit linear DNG denoise using TreeNetDenoise, Light, SuperLight and Heavy (Core ML, on-device)
@@ -362,5 +418,6 @@ jobs:
             - Optional Android preview hub (auto/manual preview refresh and direct Inbox download of selected originals or 4★+ keepers with receipt-sync retry) and causal cross-device sync for workflows, Gear Locker items, checklists, templates, and battery state
             - Shoot Health monitor with safe Android bridge auto-recovery, checklist-aware energy and battery planner, and app-wide performance and power optimizations across background jobs, networking, Catalog Sync, Core ML denoising, LUTs, culling, analysis, and SwiftUI rendering
             - Expanded Built-In Gear Database to 456 items (+11 Xiaomi power banks, +22 SmallRig Sony/DJI camera cages, and Xiaomi/SmallRig quick-filter pills)
+            - Vision subject-aware Burst Assist with Apply Picks & Undo, automatic ASC MHL v1.1 / CSV SHA-256 offload manifests & verifier, 500-item Built-In Gear Database (+tripods, lens filters, microphones), Sony MakerNote shutter-count telemetry, maintenance logs, printable Carnet / Insurance PDF export, and expanded Gear Kit Intelligence checks
 
 

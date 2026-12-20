@@ -522,8 +522,8 @@ final class GearPlannerTests: XCTestCase {
             entries.count,
             SonyGearDatabase.allEntries.count + ThirdPartyGearDatabase.allEntries.count + ExtendedGearDatabase.allEntries.count
         )
-        XCTAssertEqual(ExtendedGearDatabase.allEntries.count, 110)
-        XCTAssertEqual(entries.count, 456)
+        XCTAssertEqual(ExtendedGearDatabase.allEntries.count, 154)
+        XCTAssertEqual(entries.count, 500)
         XCTAssertEqual(BuiltInGearDatabase.byID.count, entries.count)
         XCTAssertEqual(Set(entries.map(\.id)).count, entries.count)
 
@@ -685,6 +685,38 @@ final class GearPlannerTests: XCTestCase {
         XCTAssertTrue(a7vCage.specs.searchableText.contains("α7R V"))
         XCTAssertTrue(a7vCage.specs.searchableText.contains("Aluminum Alloy"))
         XCTAssertEqual(a7vCage.specs.customSpecs.first?.id, SonyGearDatabase.deterministicUUID(seed: "ext.cage.smallrig-3667c.fits"))
+
+        let supports = ExtendedGearDatabase.tripodsAndSupport
+        XCTAssertEqual(supports.count, 14)
+        for support in supports {
+            XCTAssertEqual(support.category, .support)
+            XCTAssertGreaterThan(support.weightGrams ?? 0, 0)
+            XCTAssertGreaterThan(support.specs.maxLoadKg ?? 0, 0)
+        }
+        for code in ["PD-TT-CB-5", "GM4542", "LF-PG-1"] {
+            XCTAssertEqual(byModelCode[code]?.category, .support, "Missing support item \(code)")
+        }
+
+        let filters = ExtendedGearDatabase.lensFilters
+        XCTAssertEqual(filters.count, 17)
+        for filter in filters {
+            XCTAssertEqual(filter.category, .accessories)
+            XCTAssertGreaterThan(filter.weightGrams ?? 0, 0)
+        }
+        for code in ["PP-PMVND2-82", "FW-V2-VNDCPL-82", "NISI-JM82-VNDKIT", "KF-STEP-18PC"] {
+            XCTAssertEqual(byModelCode[code]?.category, .accessories, "Missing filter item \(code)")
+        }
+
+        let mics = ExtendedGearDatabase.audioMicrophones
+        XCTAssertEqual(mics.count, 13)
+        for mic in mics {
+            XCTAssertEqual(mic.category, .audio)
+            XCTAssertGreaterThan(mic.weightGrams ?? 0, 0)
+            XCTAssertFalse(mic.specs.polarPattern.isEmpty)
+        }
+        for code in ["RODE-WLPRO", "ECM-M1", "DJI-MIC2-KIT", "DJI-MICMINI2-KIT"] {
+            XCTAssertEqual(byModelCode[code]?.category, .audio, "Missing audio item \(code)")
+        }
 
         let m5Pro = try XCTUnwrap(byModelCode["IPAD-PRO-13-M5"])
         let tabletChips = m5Pro.specs.summaryChips(for: .tablets)
@@ -1021,5 +1053,63 @@ final class GearPlannerTests: XCTestCase {
         lockerCombo.reset()
         XCTAssertFalse(lockerCombo.isActive)
         XCTAssertEqual(lockerCombo.activeFilterCount, 0)
+    }
+
+    func testGearItemHealthCodableBackwardCompatibility() throws {
+        let legacyID = UUID()
+        let legacyJSON = """
+        {
+          "id": "\(legacyID.uuidString)",
+          "name": "Legacy Sony Body",
+          "category": "cameraBody",
+          "defaultQuantity": 1,
+          "weightGrams": 650,
+          "serialNumber": "LEGACY-001"
+        }
+        """
+        let decoder = JSONDecoder()
+        let decodedLegacy = try decoder.decode(GearItem.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decodedLegacy.id, legacyID)
+        XCTAssertEqual(decodedLegacy.name, "Legacy Sony Body")
+        XCTAssertEqual(decodedLegacy.serialNumber, "LEGACY-001")
+        XCTAssertEqual(decodedLegacy.firmwareVersion, "")
+        XCTAssertNil(decodedLegacy.shutterCount)
+        XCTAssertNil(decodedLegacy.shutterCountUpdatedAt)
+        XCTAssertNil(decodedLegacy.ratedShutterLife)
+        XCTAssertTrue(decodedLegacy.maintenanceLog.isEmpty)
+
+        let now = Date(timeIntervalSince1970: 1_760_300_000)
+        let due = now.addingTimeInterval(30 * 86_400)
+        let modern = GearItem(
+            id: UUID(),
+            name: "Sony α1 II",
+            category: .cameraBody,
+            brand: "Sony",
+            serialNumber: "SN-9000",
+            firmwareVersion: "v2.00",
+            shutterCount: 12_345,
+            shutterCountUpdatedAt: now,
+            ratedShutterLife: 500_000,
+            maintenanceLog: [
+                GearMaintenanceRecord(
+                    date: now,
+                    kind: .sensorClean,
+                    summary: "Wet clean before race",
+                    nextServiceDueDate: due,
+                    shutterCountAtService: 12_345
+                )
+            ]
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .iso8601
+        let data = try encoder.encode(modern)
+        let roundTripped = try decoder.decode(GearItem.self, from: data)
+        XCTAssertEqual(roundTripped.firmwareVersion, "v2.00")
+        XCTAssertEqual(roundTripped.shutterCount, 12_345)
+        XCTAssertEqual(roundTripped.ratedShutterLife, 500_000)
+        XCTAssertEqual(roundTripped.maintenanceLog.count, 1)
+        XCTAssertEqual(roundTripped.maintenanceLog.first?.kind, .sensorClean)
+        XCTAssertEqual(roundTripped.maintenanceLog.first?.shutterCountAtService, 12_345)
     }
 }

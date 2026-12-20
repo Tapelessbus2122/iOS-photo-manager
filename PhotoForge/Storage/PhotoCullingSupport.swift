@@ -251,9 +251,9 @@ struct PhotoFocusSharpnessResult: Sendable {
 
 enum PhotoFocusSharpnessAnalyzer {
     static func analyze(_ image: UIImage, maxDimension: Int = 512) async -> PhotoFocusSharpnessResult? {
-        await Task.detached(priority: .utility) {
+        await VisionWorkQueue.run {
             analyzeSync(image, maxDimension: maxDimension)
-        }.value
+        }
     }
 
     static func analyzeSync(_ image: UIImage, maxDimension: Int = 512) -> PhotoFocusSharpnessResult? {
@@ -582,6 +582,18 @@ struct FilesBurstGroup: Identifiable {
         }
         return items.filter { $0.id != suggestedID }
     }
+
+    func pickPlan(
+        profile: BurstScoringProfile,
+        winnerStarRating: Int = 5,
+        rejectNonWinners: Bool = false
+    ) -> BurstPickPlan {
+        burstGroup.pickPlan(
+            profile: profile,
+            winnerStarRating: winnerStarRating,
+            rejectNonWinners: rejectNonWinners
+        )
+    }
 }
 
 enum FilesBurstScanner {
@@ -604,7 +616,8 @@ enum FilesBurstScanner {
     static func scan(
         items: [RemoteItem],
         location: StorageLocation,
-        groupingInterval: TimeInterval
+        groupingInterval: TimeInterval,
+        profile: BurstScoringProfile = .motorsportPanning
     ) async -> [FilesBurstGroup] {
         guard location.isLocalFilesystem else { return [] }
 
@@ -663,7 +676,11 @@ enum FilesBurstScanner {
             return slots.compactMap { $0 }
         }.value
 
-        let groups = await MotorsportBurstAnalyzer.analyze(inputs, groupingInterval: groupingInterval)
+        let groups = await MotorsportBurstAnalyzer.analyze(
+            inputs,
+            groupingInterval: groupingInterval,
+            profile: profile
+        )
         let byID = Dictionary(resolved.map { ($0.item.id, $0.item) }, uniquingKeysWith: { first, _ in first })
         return groups.compactMap { group in
             let rankedItems = group.photos.compactMap { byID[$0.id] }

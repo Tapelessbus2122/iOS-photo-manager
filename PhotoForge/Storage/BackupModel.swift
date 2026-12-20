@@ -875,6 +875,9 @@ final class BackupModel: ObservableObject {
             activeManagedJobID = nil
         }
 
+        var primaryManifestEntries: [OffloadManifestEntry] = []
+        var secondaryManifestEntries: [OffloadManifestEntry] = []
+
         if !primaryPlan.files.isEmpty || mode == .move {
             outcome = await transferLeg(
                 files: primaryPlan.files,
@@ -887,7 +890,8 @@ final class BackupModel: ObservableObject {
                 indexOffset: 0,
                 totalPlannedFiles: max(totalPlannedFiles, primaryPlan.files.count),
                 initialOutcome: outcome,
-                jobContext: jobContext
+                jobContext: jobContext,
+                manifestEntries: &primaryManifestEntries
             )
         }
 
@@ -909,8 +913,64 @@ final class BackupModel: ObservableObject {
                 indexOffset: primaryPlan.files.count,
                 totalPlannedFiles: max(totalPlannedFiles, primaryPlan.files.count + secondaryPlan.files.count),
                 initialOutcome: outcome,
-                jobContext: jobContext
+                jobContext: jobContext,
+                manifestEntries: &secondaryManifestEntries
             )
+        }
+
+        let historyKind: TransferHistoryKind = mode == .move
+            ? .move
+            : (secondaryDestination != nil ? .dualBackup : .backup)
+
+        var primaryManifestID: UUID? = nil
+        var secondaryManifestID: UUID? = nil
+        var primarySidecarPath: String? = nil
+        var secondarySidecarPath: String? = nil
+
+        if verifyCopies && !primaryManifestEntries.isEmpty {
+            let root = Self.normalizedPath(primaryPath, in: primaryDestination)
+            let manifest = OffloadManifest(
+                transferKind: historyKind,
+                sourceTitle: source.title,
+                destinationTitle: primaryDestination.title,
+                destinationRootPath: root,
+                destinationLocationKind: Self.locationKindString(primaryDestination),
+                externalDriveID: primaryDestination.drive?.id,
+                entries: primaryManifestEntries
+            )
+            primaryManifestID = manifest.id
+            try? OffloadManifestStore.shared.save(manifest)
+            let held = acquire(primaryDestination)
+            let sidecars = await OffloadManifestStore.writeDestinationSidecars(
+                manifest: manifest,
+                destination: primaryDestination,
+                rootPath: root
+            )
+            if held { release(primaryDestination) }
+            primarySidecarPath = sidecars.mhlPath
+        }
+
+        if verifyCopies && !secondaryManifestEntries.isEmpty, let secondaryDestination {
+            let root = Self.normalizedPath(secondaryPath, in: secondaryDestination)
+            let manifest = OffloadManifest(
+                transferKind: historyKind,
+                sourceTitle: source.title,
+                destinationTitle: secondaryDestination.title,
+                destinationRootPath: root,
+                destinationLocationKind: Self.locationKindString(secondaryDestination),
+                externalDriveID: secondaryDestination.drive?.id,
+                entries: secondaryManifestEntries
+            )
+            secondaryManifestID = manifest.id
+            try? OffloadManifestStore.shared.save(manifest)
+            let held = acquire(secondaryDestination)
+            let sidecars = await OffloadManifestStore.writeDestinationSidecars(
+                manifest: manifest,
+                destination: secondaryDestination,
+                rootPath: root
+            )
+            if held { release(secondaryDestination) }
+            secondarySidecarPath = sidecars.mhlPath
         }
 
         if let drive = primaryDestination.drive {
@@ -938,9 +998,6 @@ final class BackupModel: ObservableObject {
             BackupPresetStore.shared.recordRun(presetID: activePresetID, summary: summary)
         }
 
-        let historyKind: TransferHistoryKind = mode == .move
-            ? .move
-            : (secondaryDestination != nil ? .dualBackup : .backup)
         let errorSummary: String? = outcome.failures.isEmpty
             ? nil
             : outcome.failures.prefix(3).map { "\($0.path): \($0.message)" }.joined(separator: "; ")
@@ -959,7 +1016,11 @@ final class BackupModel: ObservableObject {
                 sha256Verified: verifyCopies && outcome.verifiedFiles > 0,
                 cancelled: outcome.cancelled,
                 presetName: activePresetName,
-                errorSummary: errorSummary
+                errorSummary: errorSummary,
+                primaryManifestID: primaryManifestID,
+                secondaryManifestID: secondaryManifestID,
+                primaryManifestSidecarPath: primarySidecarPath,
+                secondaryManifestSidecarPath: secondarySidecarPath
             )
         )
         AppDiagnostics.record("backup.finished mode=\(mode.rawValue) copied=\(outcome.copied) failed=\(outcome.failures.count) cancelled=\(outcome.cancelled) removed_folders=\(outcome.removedFolders)")
@@ -977,6 +1038,14 @@ final class BackupModel: ObservableObject {
         return .finished(subtitle: "\(verb) \(outcome.copied) files (\(outcome.copiedBytes.byteString))")
     }
 
+    private static func locationKindString(_ location: StorageLocation) -> String {
+        switch location {
+        case .local: return "local"
+        case .external: return "external"
+        case .server: return "server"
+        }
+    }
+
     private func transferLeg(
         files: [BackupFile],
         sourceFolders: [BackupSourceFolder],
@@ -988,7 +1057,8 @@ final class BackupModel: ObservableObject {
         indexOffset: Int,
         totalPlannedFiles: Int,
         initialOutcome: BackupResult,
-        jobContext: JobExecutionContext?
+        jobContext: JobExecutionContext?,
+        manifestEntries: inout [OffloadManifestEntry]
     ) async -> BackupResult {
         var outcome = initialOutcome
         let root = Self.normalizedPath(rawDestinationPath, in: destination)
@@ -1033,13 +1103,29 @@ final class BackupModel: ObservableObject {
                     nil
                 )
                 do {
+                    let manifestEntry: OffloadManifestEntry?
                     switch mode {
                     case .backup:
-                        try await copy(file, index: globalIndex, source: source, destination: destination,
-                                       root: root, rootURL: rootURL)
+                        manifestEntry = try await copy(
+                            file,
+                            index: globalIndex,
+                            source: source,
+                            destination: destination,
+                            root: root,
+                            rootURL: rootURL
+                        )
                     case .move:
-                        try await move(file, index: globalIndex, source: source, destination: destination,
-                                       root: root, rootURL: rootURL)
+                        manifestEntry = try await move(
+                            file,
+                            index: globalIndex,
+                            source: source,
+                            destination: destination,
+                            root: root,
+                            rootURL: rootURL
+                        )
+                    }
+                    if let manifestEntry {
+                        manifestEntries.append(manifestEntry)
                     }
                     outcome.verifiedFiles = verifiedFiles
                     outcome.copied += 1
@@ -1084,18 +1170,19 @@ final class BackupModel: ObservableObject {
     /// devices the file is copied first and the original is removed only
     /// once the copy is complete.
     private func move(_ file: BackupFile, index: Int, source: StorageLocation, destination: StorageLocation,
-                      root: String, rootURL: URL?) async throws {
+                      root: String, rootURL: URL?) async throws -> OffloadManifestEntry? {
         if source == destination,
            try await renameWithinLocation(file, location: source, root: root, rootURL: rootURL) {
             progress.currentFraction = 1
-            return
+            return nil
         }
-        try await copy(file, index: index, source: source, destination: destination, root: root, rootURL: rootURL)
+        let manifestEntry = try await copy(file, index: index, source: source, destination: destination, root: root, rootURL: rootURL)
         do {
             try await removeSourceFile(file, source: source)
         } catch {
             throw SourceNotRemovedError(underlying: error)
         }
+        return manifestEntry
     }
 
     /// Returns false when the server cannot rename across the two paths (for
@@ -1202,7 +1289,7 @@ final class BackupModel: ObservableObject {
     }
 
     private func copy(_ file: BackupFile, index: Int, source: StorageLocation, destination: StorageLocation,
-                      root: String, rootURL: URL?) async throws {
+                      root: String, rootURL: URL?) async throws -> OffloadManifestEntry? {
         let partialName = Self.partialName(for: file.name)
 
         if let rootURL {
@@ -1239,9 +1326,17 @@ final class BackupModel: ObservableObject {
             }
             if verifyCopies {
                 do {
-                    try await verifyCopy(sourcePath: file.sourcePath, source: source,
-                                         destinationPath: finalURL.path, destination: destination)
+                    let verifiedHash = try await verifyCopy(sourcePath: file.sourcePath, source: source,
+                                                            destinationPath: finalURL.path, destination: destination)
                     verifiedFiles += 1
+                    let modDate = (try? finalURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+                    return OffloadManifestEntry(
+                        relativePath: file.relativePath,
+                        sizeBytes: file.size,
+                        sha256: verifiedHash.lowercased(),
+                        fileModificationDate: modDate,
+                        hashDate: Date()
+                    )
                 } catch let verificationError {
                     do {
                         try FileManager.default.removeItem(at: finalURL)
@@ -1251,11 +1346,11 @@ final class BackupModel: ObservableObject {
                     throw verificationError
                 }
             }
-            return
+            return nil
         }
 
         // Destination is a server.
-        guard case .server(let destinationProfile) = destination else { return }
+        guard case .server(let destinationProfile) = destination else { return nil }
         let destinationProvider = provider(destinationProfile)
         let folderPath = try await ensureRemoteFolder(file.folder, root: root, provider: destinationProvider)
         let partialPath = RemotePath.join(folderPath, partialName)
@@ -1305,10 +1400,17 @@ final class BackupModel: ObservableObject {
             }
             if verifyCopies {
                 do {
-                    try await verifyCopy(sourcePath: file.sourcePath, source: source,
-                                         destinationPath: finalPath, destination: destination,
-                                         knownSourceURL: downloadedSourceTemp)
+                    let verifiedHash = try await verifyCopy(sourcePath: file.sourcePath, source: source,
+                                                            destinationPath: finalPath, destination: destination,
+                                                            knownSourceURL: downloadedSourceTemp)
                     verifiedFiles += 1
+                    return OffloadManifestEntry(
+                        relativePath: file.relativePath,
+                        sizeBytes: file.size,
+                        sha256: verifiedHash.lowercased(),
+                        fileModificationDate: nil,
+                        hashDate: Date()
+                    )
                 } catch let verificationError {
                     do {
                         try await destinationProvider.remove(path: finalPath, isDirectory: false)
@@ -1318,6 +1420,7 @@ final class BackupModel: ObservableObject {
                     throw verificationError
                 }
             }
+            return nil
         } catch {
             if !destinationProvider.supportsResumableUpload {
                 try? await destinationProvider.remove(path: partialPath, isDirectory: false)
@@ -1328,7 +1431,7 @@ final class BackupModel: ObservableObject {
 
     private func verifyCopy(sourcePath: String, source: StorageLocation,
                             destinationPath: String, destination: StorageLocation,
-                            knownSourceURL: URL? = nil) async throws {
+                            knownSourceURL: URL? = nil) async throws -> String {
         let sourceURL: URL
         let removeSourceURL: Bool
         if let knownSourceURL {
@@ -1347,6 +1450,7 @@ final class BackupModel: ObservableObject {
         guard sourceHash == destinationHash else {
             throw RemoteError.protocolError("SHA-256 verification failed for \(RemotePath.lastComponent(sourcePath)).")
         }
+        return sourceHash
     }
 
     private func verificationURL(path: String, in location: StorageLocation) async throws -> (URL, Bool) {

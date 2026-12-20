@@ -3334,7 +3334,8 @@ private struct MotorsportBurstCompareSelection: Identifiable {
 
 private struct MotorsportBurstUndoState {
     let message: String
-    let previousRejectedByID: [String: Bool]
+    let isPickAction: Bool
+    let snapshotsByID: [String: (rating: Int, rejected: Bool)]
 }
 
 private struct MotorsportBurstAssistView: View {
@@ -3343,22 +3344,28 @@ private struct MotorsportBurstAssistView: View {
     let photos: [MotorsportBurstInput]
 
     @State private var groupingInterval = 1.0
+    @State private var scoringProfile: BurstScoringProfile = .motorsportPanning
     @State private var groups: [MotorsportBurstGroup] = []
     @State private var isAnalyzing = false
     @State private var analysisRequest = UUID()
     @State private var regroupTask: Task<Void, Never>?
     @State private var compareSelection: MotorsportBurstCompareSelection?
     @State private var pendingRejectGroup: (index: Int, group: MotorsportBurstGroup)?
+    @State private var activePickPlan: BurstPickPlan?
+    @State private var plannedWinnerStars = 5
+    @State private var plannedRejectNonWinners = false
     @State private var undoState: MotorsportBurstUndoState?
 
     var body: some View {
+        let photoByID = Dictionary(library.photos.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     if let undoState {
                         HStack(spacing: 10) {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(Theme.danger)
+                            Image(systemName: undoState.isPickAction ? "star.circle.fill" : "xmark.circle.fill")
+                                .foregroundStyle(undoState.isPickAction ? Theme.accent : Theme.danger)
                             Text(undoState.message)
                                 .font(.system(size: 12, weight: .semibold, design: .rounded))
                                 .foregroundStyle(Theme.textPrimary)
@@ -3374,9 +3381,21 @@ private struct MotorsportBurstAssistView: View {
                         .background(Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: 12))
                     }
 
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 10) {
                         Text("Group consecutive frames by capture-time gap.")
                             .font(.system(size: 13, weight: .medium, design: .rounded))
+
+                        Picker("Scoring Profile", selection: $scoringProfile) {
+                            ForEach(BurstScoringProfile.allCases) { profile in
+                                Text(profile.shortLabel).tag(profile)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+
+                        Text(scoringProfile.description)
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+
                         Slider(value: $groupingInterval, in: 0.2...5, step: 0.1)
                         HStack {
                             Text("Grouping interval")
@@ -3386,7 +3405,7 @@ private struct MotorsportBurstAssistView: View {
                         }
                         .font(.system(size: 12, design: .rounded))
                         .foregroundStyle(Theme.textSecondary)
-                        Text("A small on-device preview estimates burst-relative sharpness, clipping, and center-versus-edge detail as a panning cue. The center heuristic can miss off-center cars, so treat every ranking as advisory.")
+                        Text("On-device Vision locates the subject or face and measures subject-versus-background sharpness. Rankings are advisory.")
                             .font(.system(size: 11, design: .rounded))
                             .foregroundStyle(Theme.textSecondary)
                     }
@@ -3396,7 +3415,7 @@ private struct MotorsportBurstAssistView: View {
                     if isAnalyzing {
                         HStack(spacing: 10) {
                             ProgressView().tint(Theme.accent)
-                            Text("Analyzing previews…")
+                            Text("Analyzing previews with Vision…")
                                 .font(.system(size: 12, design: .rounded))
                                 .foregroundStyle(Theme.textSecondary)
                         }
@@ -3407,6 +3426,34 @@ private struct MotorsportBurstAssistView: View {
                                                systemImage: "square.stack.3d.up",
                                                description: Text("Try a wider interval or review a session with closer-together frames."))
                     } else {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(groups.count) burst\(groups.count == 1 ? "" : "s") detected")
+                                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(Theme.textPrimary)
+                                Text("Profile: \(scoringProfile.label)")
+                                    .font(.system(size: 11, design: .rounded))
+                                    .foregroundStyle(Theme.textSecondary)
+                            }
+                            Spacer()
+                            Button {
+                                plannedRejectNonWinners = false
+                                activePickPlan = MotorsportBurstGroup.batchPickPlan(
+                                    groups: groups,
+                                    profile: scoringProfile,
+                                    winnerStarRating: plannedWinnerStars,
+                                    rejectNonWinners: false
+                                )
+                            } label: {
+                                Label("Apply All Picks", systemImage: "star.leadinghalf.filled")
+                                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Theme.accent)
+                        }
+                        .padding(12)
+                        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
+
                         ForEach(groups.indices, id: \.self) { index in
                             let group = groups[index]
                             let burstPhotos = matchedPhotos(for: group)
@@ -3422,11 +3469,21 @@ private struct MotorsportBurstAssistView: View {
                                         .foregroundStyle(Theme.textSecondary)
                                 }
                                 if let suggested = group.suggestedPhoto {
-                                    Label("Suggested keeper: \(suggested.input.url.lastPathComponent)",
-                                          systemImage: "sparkles")
-                                        .font(.system(size: 11, weight: .semibold, design: .rounded))
-                                        .foregroundStyle(Theme.accent)
-                                        .lineLimit(1)
+                                    HStack(spacing: 6) {
+                                        Label("Suggested keeper: \(suggested.input.url.lastPathComponent)",
+                                              systemImage: "sparkles")
+                                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                            .foregroundStyle(Theme.accent)
+                                            .lineLimit(1)
+                                        if suggested.isAdvisorySoft {
+                                            Text("Soft")
+                                                .font(.system(size: 10, weight: .bold, design: .rounded))
+                                                .foregroundStyle(.orange)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(.orange.opacity(0.16), in: Capsule())
+                                        }
+                                    }
                                 } else {
                                     Text("No frame could be ranked from its preview.")
                                         .font(.system(size: 11, design: .rounded))
@@ -3435,7 +3492,13 @@ private struct MotorsportBurstAssistView: View {
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     HStack(alignment: .top, spacing: 8) {
                                         ForEach(group.photos) { photo in
-                                            MotorsportBurstScoreTile(photo: photo)
+                                            let catalogPhoto = photoByID[photo.id]
+                                            MotorsportBurstScoreTile(
+                                                photo: photo,
+                                                rating: catalogPhoto?.metadata.rating ?? 0,
+                                                rejected: catalogPhoto?.metadata.rejected ?? false,
+                                                showPanningMetric: scoringProfile == .motorsportPanning
+                                            )
                                         }
                                     }
                                 }
@@ -3446,7 +3509,7 @@ private struct MotorsportBurstAssistView: View {
                                 }
 
                                 if !burstPhotos.isEmpty {
-                                    HStack(spacing: 10) {
+                                    HStack(spacing: 8) {
                                         if burstPhotos.count >= 2 {
                                             let targets = Array(burstPhotos.prefix(4))
                                             Button {
@@ -3459,11 +3522,30 @@ private struct MotorsportBurstAssistView: View {
                                             .buttonStyle(SecondaryButtonStyle())
                                         }
 
+                                        if group.suggestedPhoto != nil {
+                                            Button {
+                                                plannedRejectNonWinners = false
+                                                activePickPlan = group.pickPlan(
+                                                    profile: scoringProfile,
+                                                    winnerStarRating: plannedWinnerStars,
+                                                    rejectNonWinners: false
+                                                )
+                                            } label: {
+                                                Label("Apply Pick", systemImage: "star.fill")
+                                                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                                    .foregroundStyle(Theme.accent)
+                                                    .padding(.vertical, 10)
+                                                    .padding(.horizontal, 12)
+                                                    .background(Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: 12))
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+
                                         if !nonWinners.isEmpty {
                                             Button(role: .destructive) {
                                                 pendingRejectGroup = (index, group)
                                             } label: {
-                                                Label("Reject Rest (\(nonWinners.count))", systemImage: "xmark.circle")
+                                                Label("Reject (\(nonWinners.count))", systemImage: "xmark.circle")
                                                     .font(.system(size: 12, weight: .semibold, design: .rounded))
                                                     .foregroundStyle(Theme.danger)
                                                     .padding(.vertical, 10)
@@ -3493,6 +3575,9 @@ private struct MotorsportBurstAssistView: View {
             .sheet(item: $compareSelection) { selection in
                 MotorsportComparisonView(photos: selection.photos)
             }
+            .sheet(item: $activePickPlan) { plan in
+                applyPicksSheet(plan: plan)
+            }
             .alert(
                 "Reject \(pendingRejectGroup.map { nonWinnerIDs(in: $0.group).count } ?? 0) non-winning frames?",
                 isPresented: Binding(
@@ -3518,14 +3603,71 @@ private struct MotorsportBurstAssistView: View {
         }
         .task { await analyze() }
         .onChange(of: groupingInterval) { _, _ in
-            analysisRequest = UUID()
-            regroupTask?.cancel()
-            regroupTask = Task {
-                try? await Task.sleep(nanoseconds: 300_000_000)
-                guard !Task.isCancelled else { return }
-                await analyze()
+            scheduleAnalyze()
+        }
+        .onChange(of: scoringProfile) { _, _ in
+            scheduleAnalyze()
+        }
+    }
+
+    private func scheduleAnalyze() {
+        analysisRequest = UUID()
+        regroupTask?.cancel()
+        regroupTask = Task {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+            await analyze()
+        }
+    }
+
+    private func applyPicksSheet(plan: BurstPickPlan) -> some View {
+        NavigationStack {
+            Form {
+                Section("Selection Summary") {
+                    LabeledContent("Scoring profile", value: plan.profile.label)
+                    LabeledContent("Bursts covered", value: "\(plan.burstCount)")
+                    LabeledContent("Top picks to star", value: "\(plan.winnerCount)")
+                    LabeledContent("Non-winning frames", value: "\(plan.nonWinnerCount)")
+                }
+
+                Section("Winner Rating") {
+                    Picker("Assign rating to winners", selection: $plannedWinnerStars) {
+                        Text("4 ★ Keep").tag(4)
+                        Text("5 ★ Top Pick").tag(5)
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                Section {
+                    Toggle("Also reject non-winning frames", isOn: $plannedRejectNonWinners)
+                    Text(plannedRejectNonWinners
+                         ? "Non-winning frames (including linked RAW/companion pairs) will be flagged Rejected. You can Undo immediately after."
+                         : "Recommended: leave off to keep all frames intact while starring only the top pick in each burst.")
+                        .font(.system(size: 12, design: .rounded))
+                        .foregroundStyle(Theme.textSecondary)
+                } header: {
+                    Text("Non-Winners")
+                }
+            }
+            .navigationTitle("Confirm Auto-Picks")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { activePickPlan = nil }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Apply") {
+                        applyPickPlan(
+                            plan,
+                            winnerStars: plannedWinnerStars,
+                            rejectNonWinners: plannedRejectNonWinners
+                        )
+                        activePickPlan = nil
+                    }
+                }
             }
         }
+        .presentationDetents([.medium])
     }
 
     private func matchedPhotos(for group: MotorsportBurstGroup) -> [MotorsportPhoto] {
@@ -3538,18 +3680,49 @@ private struct MotorsportBurstAssistView: View {
         return group.photos.map(\.id).filter { $0 != topID }
     }
 
+    private func applyPickPlan(_ plan: BurstPickPlan, winnerStars: Int, rejectNonWinners: Bool) {
+        let winnerSet = Set(plan.winnerIDs)
+        let rejectedSet = rejectNonWinners ? Set(plan.nonWinnerIDs).subtracting(winnerSet) : Set<String>()
+        let allIDs = winnerSet.union(rejectedSet)
+        guard !allIDs.isEmpty else { return }
+
+        var snapshots: [String: (rating: Int, rejected: Bool)] = [:]
+        for photo in library.photos where allIDs.contains(photo.id) {
+            snapshots[photo.id] = (rating: photo.metadata.rating, rejected: photo.metadata.rejected)
+        }
+
+        do {
+            try library.applyBurstDecision(
+                winnerIDs: winnerSet,
+                winnerRating: winnerStars,
+                rejectedIDs: rejectedSet
+            )
+            let rejectSuffix = !rejectedSet.isEmpty
+                ? " & rejected \(rejectedSet.count) other\(rejectedSet.count == 1 ? "" : "s")"
+                : ""
+            undoState = MotorsportBurstUndoState(
+                message: "Applied \(winnerStars)★ to \(winnerSet.count) pick\(winnerSet.count == 1 ? "" : "s")\(rejectSuffix).",
+                isPickAction: true,
+                snapshotsByID: snapshots
+            )
+        } catch {
+            library.errorMessage = error.localizedDescription
+        }
+    }
+
     private func rejectRest(in group: MotorsportBurstGroup, burstNumber: Int) {
         let ids = Set(nonWinnerIDs(in: group))
         guard !ids.isEmpty else { return }
-        var previousStates: [String: Bool] = [:]
+        var snapshots: [String: (rating: Int, rejected: Bool)] = [:]
         for photo in library.photos where ids.contains(photo.id) {
-            previousStates[photo.id] = photo.metadata.rejected
+            snapshots[photo.id] = (rating: photo.metadata.rating, rejected: photo.metadata.rejected)
         }
         do {
             try library.setRejected(true, for: ids)
             undoState = MotorsportBurstUndoState(
                 message: "Rejected \(ids.count) frame\(ids.count == 1 ? "" : "s") in Burst \(burstNumber).",
-                previousRejectedByID: previousStates
+                isPickAction: false,
+                snapshotsByID: snapshots
             )
         } catch {
             library.errorMessage = error.localizedDescription
@@ -3557,11 +3730,8 @@ private struct MotorsportBurstAssistView: View {
     }
 
     private func revertUndo(_ state: MotorsportBurstUndoState) {
-        let toRestoreTrue = Set(state.previousRejectedByID.filter(\.value).keys)
-        let toRestoreFalse = Set(state.previousRejectedByID.filter { !$0.value }.keys)
         do {
-            if !toRestoreTrue.isEmpty { try library.setRejected(true, for: toRestoreTrue) }
-            if !toRestoreFalse.isEmpty { try library.setRejected(false, for: toRestoreFalse) }
+            try library.restoreBurstSnapshots(state.snapshotsByID)
             undoState = nil
         } catch {
             library.errorMessage = error.localizedDescription
@@ -3572,7 +3742,11 @@ private struct MotorsportBurstAssistView: View {
         let request = UUID()
         analysisRequest = request
         isAnalyzing = true
-        let result = await MotorsportBurstAnalyzer.analyze(photos, groupingInterval: groupingInterval)
+        let result = await MotorsportBurstAnalyzer.analyze(
+            photos,
+            groupingInterval: groupingInterval,
+            profile: scoringProfile
+        )
         guard analysisRequest == request else { return }
         groups = result
         isAnalyzing = false
@@ -3581,23 +3755,75 @@ private struct MotorsportBurstAssistView: View {
 
 private struct MotorsportBurstScoreTile: View {
     let photo: MotorsportBurstPhotoScore
+    let rating: Int
+    let rejected: Bool
+    let showPanningMetric: Bool
     @State private var image: UIImage?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Group {
-                if let image {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    Rectangle()
-                        .fill(Theme.surfaceRaised)
-                        .overlay(Image(systemName: "photo").foregroundStyle(Theme.textSecondary))
+            ZStack {
+                Group {
+                    if let image {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        Rectangle()
+                            .fill(Theme.surfaceRaised)
+                            .overlay(Image(systemName: "photo").foregroundStyle(Theme.textSecondary))
+                    }
                 }
+                .frame(width: 112, height: 78)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                VStack {
+                    HStack {
+                        if let kind = photo.subjectTargetKind {
+                            Label(kind.badgeLabel, systemImage: kind.symbolName)
+                                .font(.system(size: 8, weight: .semibold, design: .rounded))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(.black.opacity(0.65), in: Capsule())
+                        }
+                        Spacer()
+                        if rejected {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 13))
+                                .foregroundStyle(Theme.danger)
+                                .padding(3)
+                                .background(.black.opacity(0.65), in: Circle())
+                        } else if rating > 0 {
+                            HStack(spacing: 2) {
+                                Image(systemName: "star.fill")
+                                    .font(.system(size: 8))
+                                Text("\(rating)")
+                                    .font(.system(size: 9, weight: .bold, design: .rounded).monospacedDigit())
+                            }
+                            .foregroundStyle(Theme.accent)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(.black.opacity(0.65), in: Capsule())
+                        }
+                    }
+                    Spacer()
+                    if photo.isAdvisorySoft {
+                        HStack {
+                            Text("Soft")
+                                .font(.system(size: 8, weight: .bold, design: .rounded))
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(.black.opacity(0.75), in: Capsule())
+                            Spacer()
+                        }
+                    }
+                }
+                .padding(4)
             }
             .frame(width: 112, height: 78)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+
             if let rank = photo.rank {
                 Text(rank == 1 ? "Top suggestion" : "Rank \(rank)")
                     .font(.system(size: 10, weight: .semibold, design: .rounded))
@@ -3618,8 +3844,8 @@ private struct MotorsportBurstScoreTile: View {
                     .foregroundStyle(Theme.textSecondary)
                     .lineLimit(1)
             }
-            if let panningSignal = photo.panningSignal {
-                Text("Center/edge cue \(Int((panningSignal * 100).rounded()))")
+            if showPanningMetric, let panningSignal = photo.panningSignal {
+                Text("Pan cue \(Int((panningSignal * 100).rounded()))%")
                     .font(.system(size: 9, design: .rounded))
                     .foregroundStyle(Theme.textSecondary)
                     .lineLimit(1)

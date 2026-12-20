@@ -1884,9 +1884,129 @@ final class MotorsportLibrary: ObservableObject {
         try updateMetadata(for: [photoID]) { $0.rejected = rejected }
     }
 
+    func setRating(_ rating: Int, for photoIDs: Set<String>) throws {
+        guard !photoIDs.isEmpty else { return }
+        let clamped = min(5, max(0, rating))
+        try updateMetadata(for: photoIDs) { $0.rating = clamped }
+    }
+
     func setRejected(_ rejected: Bool, for photoIDs: Set<String>) throws {
         guard !photoIDs.isEmpty else { return }
         try updateMetadata(for: photoIDs) { $0.rejected = rejected }
+    }
+
+    func applyBurstDecision(
+        winnerIDs: Set<String>,
+        winnerRating: Int,
+        rejectedIDs: Set<String>
+    ) throws {
+        guard !winnerIDs.isEmpty || !rejectedIDs.isEmpty else { return }
+        guard let eventIndex = events.firstIndex(where: { $0.id == selectedEventID }),
+              let sessionIndex = events[eventIndex].sessions.firstIndex(where: { $0.id == selectedSessionID }) else {
+            throw MotorsportFileError.noEventOrSession
+        }
+        let expandedWinners = expandedPhotoIDs(winnerIDs)
+        let expandedRejected = expandedPhotoIDs(rejectedIDs).subtracting(expandedWinners)
+        let allIDs = expandedWinners.union(expandedRejected)
+        guard !allIDs.isEmpty else { return }
+
+        let event = events[eventIndex]
+        let session = event.sessions[sessionIndex]
+        var reviewUpdates: [(item: RemoteItem, annotation: PhotoAnnotation)] = []
+        let nowHLC = CatalogSyncEngine.currentHLCNow()
+        let clampedRating = min(5, max(0, winnerRating))
+
+        for photoID in allIDs {
+            let name = URL(fileURLWithPath: photoID).lastPathComponent
+            let previousMetadata = events[eventIndex].sessions[sessionIndex].annotations[name]
+            var metadata = previousMetadata ?? MotorsportPhotoMetadata()
+            let item = RemoteItem(name: name, path: photoID, isDirectory: false, size: 0, modified: nil)
+            var annotation = PhotoAnnotationStore.annotation(for: item, in: .local)
+            if let stored = PhotoAnnotationStore.storedAnnotation(for: item, in: .local) {
+                metadata.rating = stored.rating
+                metadata.rejected = stored.rejected
+                metadata.driver = stored.driver
+                metadata.carNumber = stored.carNumber
+                metadata.position = stored.corner
+                annotation = stored
+            }
+            if expandedWinners.contains(photoID) {
+                metadata.rating = clampedRating
+                metadata.rejected = false
+            } else if expandedRejected.contains(photoID) {
+                metadata.rejected = true
+            }
+            metadata = SyncConflictMerger.stampModifiedMetadata(
+                previous: previousMetadata,
+                current: metadata,
+                clock: nowHLC
+            )
+            events[eventIndex].sessions[sessionIndex].annotations[name] = metadata
+            annotation.rating = metadata.rating
+            annotation.rejected = metadata.rejected
+            annotation.event = event.name
+            annotation.track = event.track
+            annotation.session = session.name
+            annotation.driver = metadata.driver
+            annotation.carNumber = metadata.carNumber
+            annotation.corner = metadata.position
+            reviewUpdates.append((item: item, annotation: annotation))
+        }
+        try PhotoAnnotationStore.save(reviewUpdates, in: .local)
+        try persist()
+        try refreshPhotos()
+    }
+
+    func restoreBurstSnapshots(_ snapshots: [String: (rating: Int, rejected: Bool)]) throws {
+        guard !snapshots.isEmpty else { return }
+        guard let eventIndex = events.firstIndex(where: { $0.id == selectedEventID }),
+              let sessionIndex = events[eventIndex].sessions.firstIndex(where: { $0.id == selectedSessionID }) else {
+            throw MotorsportFileError.noEventOrSession
+        }
+        let event = events[eventIndex]
+        let session = event.sessions[sessionIndex]
+        var expandedSnapshots: [String: (rating: Int, rejected: Bool)] = [:]
+        for (photoID, state) in snapshots {
+            for targetID in expandedPhotoIDs([photoID]) {
+                expandedSnapshots[targetID] = state
+            }
+        }
+        var reviewUpdates: [(item: RemoteItem, annotation: PhotoAnnotation)] = []
+        let nowHLC = CatalogSyncEngine.currentHLCNow()
+
+        for (photoID, state) in expandedSnapshots {
+            let name = URL(fileURLWithPath: photoID).lastPathComponent
+            let previousMetadata = events[eventIndex].sessions[sessionIndex].annotations[name]
+            var metadata = previousMetadata ?? MotorsportPhotoMetadata()
+            let item = RemoteItem(name: name, path: photoID, isDirectory: false, size: 0, modified: nil)
+            var annotation = PhotoAnnotationStore.annotation(for: item, in: .local)
+            if let stored = PhotoAnnotationStore.storedAnnotation(for: item, in: .local) {
+                metadata.driver = stored.driver
+                metadata.carNumber = stored.carNumber
+                metadata.position = stored.corner
+                annotation = stored
+            }
+            metadata.rating = min(5, max(0, state.rating))
+            metadata.rejected = state.rejected
+            metadata = SyncConflictMerger.stampModifiedMetadata(
+                previous: previousMetadata,
+                current: metadata,
+                clock: nowHLC
+            )
+            events[eventIndex].sessions[sessionIndex].annotations[name] = metadata
+            annotation.rating = metadata.rating
+            annotation.rejected = metadata.rejected
+            annotation.event = event.name
+            annotation.track = event.track
+            annotation.session = session.name
+            annotation.driver = metadata.driver
+            annotation.carNumber = metadata.carNumber
+            annotation.corner = metadata.position
+            reviewUpdates.append((item: item, annotation: annotation))
+        }
+        try PhotoAnnotationStore.save(reviewUpdates, in: .local)
+        try persist()
+        try refreshPhotos()
     }
 
     func applyTags(_ metadata: MotorsportPhotoMetadata,
@@ -2763,6 +2883,11 @@ final class MotorsportLibrary: ObservableObject {
         var summary = MotorsportBackupSummary()
         var bytesTransferred: Int64 = 0
         var cancelled = false
+        var primaryManifestID: UUID? = nil
+        var secondaryManifestID: UUID? = nil
+        var primarySidecarPath: String? = nil
+        var secondarySidecarPath: String? = nil
+        let sourceTitle = "\(event.name) · \(session.name)"
 
         outer: for (targetIndex, target) in targets.enumerated() {
             let targetName = "\(target.location.title) · Copy \(targetIndex + 1)"
@@ -2791,6 +2916,7 @@ final class MotorsportLibrary: ObservableObject {
             let targetFolderPath = try await ensureDestinationFolder(components,
                                                                      basePath: target.path,
                                                                      location: target.location)
+            var legEntries: [OffloadManifestEntry] = []
             for (index, sourceURL) in files.enumerated() {
                 if Task.isCancelled || jobContext?.taskHandle.isCancelled == true {
                     cancelled = true
@@ -2819,14 +2945,56 @@ final class MotorsportLibrary: ObservableObject {
                                                                     digest: digest,
                                                                     to: targetFolderPath,
                                                                     location: target.location)
+                    let fileSize = fileSizes[sourceURL] ?? 0
+                    let modDate = try? sourceURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+                    legEntries.append(
+                        OffloadManifestEntry(
+                            relativePath: sourceURL.lastPathComponent,
+                            sizeBytes: fileSize,
+                            sha256: digest.lowercased(),
+                            fileModificationDate: modDate,
+                            hashDate: Date()
+                        )
+                    )
                     if alreadyPresent {
                         summary.alreadyVerified += 1
                     } else {
                         summary.verifiedCopies += 1
-                        bytesTransferred += fileSizes[sourceURL] ?? 0
+                        bytesTransferred += fileSize
                     }
                 } catch {
                     summary.failures.append("\(targetName) / \(sourceURL.lastPathComponent): \(error.localizedDescription)")
+                }
+            }
+
+            if !legEntries.isEmpty {
+                let kindString: String
+                switch target.location {
+                case .local: kindString = "local"
+                case .external: kindString = "external"
+                case .server: kindString = "server"
+                }
+                let manifest = OffloadManifest(
+                    transferKind: .motorsportDualBackup,
+                    sourceTitle: sourceTitle,
+                    destinationTitle: target.location.title,
+                    destinationRootPath: targetFolderPath,
+                    destinationLocationKind: kindString,
+                    externalDriveID: target.location.drive?.id,
+                    entries: legEntries
+                )
+                try? OffloadManifestStore.shared.save(manifest)
+                let sidecars = await OffloadManifestStore.writeDestinationSidecars(
+                    manifest: manifest,
+                    destination: target.location,
+                    rootPath: targetFolderPath
+                )
+                if targetIndex == 0 {
+                    primaryManifestID = manifest.id
+                    primarySidecarPath = sidecars.mhlPath
+                } else {
+                    secondaryManifestID = manifest.id
+                    secondarySidecarPath = sidecars.mhlPath
                 }
             }
         }
@@ -2839,7 +3007,7 @@ final class MotorsportLibrary: ObservableObject {
                 startedAt: startedAt,
                 finishedAt: Date(),
                 kind: .motorsportDualBackup,
-                sourceTitle: "\(event.name) · \(session.name)",
+                sourceTitle: sourceTitle,
                 destinationTitle: targets[0].location.title,
                 secondaryDestinationTitle: targets[1].location.title,
                 filesTransferred: summary.verifiedCopies,
@@ -2848,7 +3016,11 @@ final class MotorsportLibrary: ObservableObject {
                 verifiedFiles: summary.verifiedCopies + summary.alreadyVerified,
                 sha256Verified: true,
                 cancelled: cancelled,
-                errorSummary: errorSummary
+                errorSummary: errorSummary,
+                primaryManifestID: primaryManifestID,
+                secondaryManifestID: secondaryManifestID,
+                primaryManifestSidecarPath: primarySidecarPath,
+                secondaryManifestSidecarPath: secondarySidecarPath
             )
         )
         if cancelled {
