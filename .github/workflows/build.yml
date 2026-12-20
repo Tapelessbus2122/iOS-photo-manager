@@ -120,35 +120,6 @@ jobs:
           xcodebuild -version
           xcrun simctl list runtimes
 
-      - name: Select and pre-boot iOS simulator
-        run: |
-          set -euo pipefail
-          SIM_INFO=$(python3 -c '
-          import json, subprocess
-          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
-          fallback = None
-          for runtime, devices in sorted(data.get("devices", {}).items(), reverse=True):
-              if "iOS" not in runtime:
-                  continue
-              for d in devices:
-                  name = d.get("name", "")
-                  if d.get("isAvailable") and "iPhone" in name:
-                      if fallback is None:
-                          fallback = (d["udid"], name)
-                      if "Duo" not in name and "Fold" not in name:
-                          print(d["udid"] + "\t" + name)
-                          raise SystemExit(0)
-          if fallback is not None:
-              print(fallback[0] + "\t" + fallback[1])
-              raise SystemExit(0)
-          raise SystemExit("No available iPhone simulator found")
-          ')
-          SIM_ID="${SIM_INFO%%$'\t'*}"
-          SIM_NAME="${SIM_INFO#*$'\t'}"
-          echo "Using simulator: $SIM_ID ($SIM_NAME)"
-          echo "SIM_ID=$SIM_ID" >> "$GITHUB_ENV"
-          xcrun simctl boot "$SIM_ID" >/dev/null 2>&1 || true
-
       - name: Cache Core ML models
         id: models-cache
         uses: actions/cache@v4
@@ -197,6 +168,35 @@ jobs:
           key: spm-checkouts-v1-${{ hashFiles('project.yml') }}
           restore-keys: |
             spm-checkouts-v1-
+
+      - name: Select and pre-boot iOS simulator
+        run: |
+          set -euo pipefail
+          SIM_INFO=$(python3 -c '
+          import json, subprocess
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          fallback = None
+          for runtime, devices in sorted(data.get("devices", {}).items(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for d in devices:
+                  name = d.get("name", "")
+                  if d.get("isAvailable") and "iPhone" in name:
+                      if fallback is None:
+                          fallback = (d["udid"], name)
+                      if "Duo" not in name and "Fold" not in name:
+                          print(d["udid"] + "\t" + name)
+                          raise SystemExit(0)
+          if fallback is not None:
+              print(fallback[0] + "\t" + fallback[1])
+              raise SystemExit(0)
+          raise SystemExit("No available iPhone simulator found")
+          ')
+          SIM_ID="${SIM_INFO%%$'\t'*}"
+          SIM_NAME="${SIM_INFO#*$'\t'}"
+          echo "Using simulator: $SIM_ID ($SIM_NAME)"
+          echo "SIM_ID=$SIM_ID" >> "$GITHUB_ENV"
+          xcrun simctl boot "$SIM_ID" >/dev/null 2>&1 || true
 
       - name: Run unit tests
         run: |

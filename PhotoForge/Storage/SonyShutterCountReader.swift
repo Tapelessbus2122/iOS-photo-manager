@@ -171,10 +171,15 @@ enum SonyShutterCountReader {
                 if nextChar.isLetter || nextChar.isNumber {
                     trailingOK = false
                 } else {
-                    let tail = haystack[range.upperBound...]
-                        .trimmingCharacters(in: .whitespaces)
-                    let nextToken = tail.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).first.map(String.init) ?? ""
-                    trailingOK = !suffixModifiers.contains(nextToken)
+                    let tail = haystack[range.upperBound...].drop(while: { $0.isWhitespace })
+                    if let firstTailChar = tail.first,
+                       firstTailChar.isLetter || firstTailChar.isNumber || firstTailChar == "-" {
+                        let normalizedTail = firstTailChar == "-" ? tail.dropFirst() : tail
+                        let nextToken = normalizedTail.prefix(while: { $0.isLetter || $0.isNumber })
+                        trailingOK = !suffixModifiers.contains(String(nextToken))
+                    } else {
+                        trailingOK = true
+                    }
                 }
             }
 
