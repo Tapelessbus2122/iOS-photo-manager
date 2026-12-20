@@ -1308,10 +1308,12 @@ final class GearPlannerTests: XCTestCase {
         let x5 = try XCTUnwrap(byModelCode["I360-X5"])
         let x5Battery = try XCTUnwrap(byModelCode["I360-X5-BAT"])
         let standardLens = try XCTUnwrap(byModelCode["SEL2470GM2"])
+        let smallRigFZ100 = try XCTUnwrap(byModelCode["SR-4265"])
         let mixedCamList = GearPackingList(
             title: "360 + Sony Hybrid",
             entries: [
                 GearChecklistEntry(from: a1II),
+                GearChecklistEntry(from: smallRigFZ100),
                 GearChecklistEntry(from: standardLens),
                 GearChecklistEntry(from: x5),
                 GearChecklistEntry(from: x5Battery)
@@ -1324,7 +1326,6 @@ final class GearPlannerTests: XCTestCase {
         // 10. PowerChargeTracker trackability checks
         let chargerEntry = try XCTUnwrap(byModelCode["SR-4839"])
         let vb99 = try XCTUnwrap(byModelCode["SR-4292"])
-        let smallRigFZ100 = try XCTUnwrap(byModelCode["SR-4265"])
         let chargerItem = GearItem(name: chargerEntry.name, category: chargerEntry.category, specs: chargerEntry.specs)
         let adapterItem = GearItem(name: anker100.name, category: anker100.category, specs: anker100.specs)
         let vMountItem = GearItem(name: vb99.name, category: vb99.category, specs: vb99.specs)
