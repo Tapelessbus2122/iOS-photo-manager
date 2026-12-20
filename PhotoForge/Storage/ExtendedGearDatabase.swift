@@ -132,7 +132,7 @@ enum ExtendedGearDatabase {
             name: name,
             modelCode: modelCode,
             series: "Charger",
-            category: .power,
+            category: .chargers,
             defaultQuantity: 1,
             weightGrams: weightGrams,
             notes: notes,

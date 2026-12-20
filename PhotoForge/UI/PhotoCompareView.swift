@@ -14,6 +14,7 @@ struct PhotoCompareView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var annotationObserver = PhotoAnnotationObserver.shared
     @ObservedObject private var pairingPrefs = PhotoPairingPreferences.shared
+    @ObservedObject private var cullingPrefs = PhotoCullingPreferences.shared
 
     @State private var queueState: PhotoCompareQueueState
     @State private var sharedScale: CGFloat = 1
@@ -25,7 +26,7 @@ struct PhotoCompareView: View {
     @State private var showHistogram = false
     @State private var showClipping = false
     @State private var showFocusPeaking = false
-    @State private var showFocusLoupe = false
+    @State private var loupeMode: FocusLoupeMode? = nil
     @State private var showDetails = true
     @State private var sideBySideOverride: Bool?
     @State private var autoSideBySide = false
@@ -149,10 +150,10 @@ struct PhotoCompareView: View {
                 }
 
                 Button {
-                    showFocusLoupe.toggle()
+                    loupeMode = (loupeMode == .standard ? nil : .standard)
                 } label: {
-                    Image(systemName: showFocusLoupe ? "viewfinder.circle.fill" : "viewfinder.circle")
-                        .foregroundStyle(showFocusLoupe ? Theme.accent : Theme.textSecondary)
+                    Image(systemName: loupeMode == .standard ? "viewfinder.circle.fill" : "viewfinder.circle")
+                        .foregroundStyle(loupeMode == .standard ? Theme.accent : Theme.textSecondary)
                 }
                 .accessibilityLabel("Toggle 100% focus loupe")
 
@@ -316,7 +317,8 @@ struct PhotoCompareView: View {
             showHistogram: showHistogram,
             showClipping: showClipping,
             showFocusPeaking: showFocusPeaking,
-            showFocusLoupe: showFocusLoupe,
+            loupeMode: loupeMode,
+            panCheckRegionSize: cullingPrefs.panCheckRegionSize,
             showDetails: showDetails,
             resetTrigger: resetTrigger,
             jumpToSubjectTrigger: jumpToSubjectTrigger,
@@ -350,23 +352,46 @@ struct PhotoCompareView: View {
                 )
 
                 Button {
-                    showFocusLoupe.toggle()
+                    loupeMode = (loupeMode == .standard ? nil : .standard)
                 } label: {
-                    Label("100% Loupe", systemImage: "viewfinder.circle")
+                    Label("100% Loupe", systemImage: loupeMode == .standard ? "viewfinder.circle.fill" : "viewfinder.circle")
                         .font(.system(size: 11, weight: .semibold, design: .rounded))
-                        .foregroundStyle(showFocusLoupe ? Theme.accent : Theme.textSecondary)
+                        .foregroundStyle(loupeMode == .standard ? Theme.accent : Theme.textSecondary)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
                         .background(
                             Capsule(style: .continuous)
-                                .fill(showFocusLoupe ? Theme.accentSoft : Theme.surfaceRaised)
+                                .fill(loupeMode == .standard ? Theme.accentSoft : Theme.surfaceRaised)
                         )
                         .overlay(
                             Capsule(style: .continuous)
-                                .strokeBorder(showFocusLoupe ? Theme.accent.opacity(0.55) : Color.white.opacity(0.06), lineWidth: 1)
+                                .strokeBorder(loupeMode == .standard ? Theme.accent.opacity(0.55) : Color.white.opacity(0.06), lineWidth: 1)
                         )
                 }
                 .buttonStyle(.plain)
+
+                Button {
+                    loupeMode = (loupeMode == .panCheck ? nil : .panCheck)
+                } label: {
+                    Label("Pan Check", systemImage: FocusLoupeMode.panCheck.symbol)
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundStyle(loupeMode == .panCheck ? Theme.accent : Theme.textSecondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(loupeMode == .panCheck ? Theme.accentSoft : Theme.surfaceRaised)
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(loupeMode == .panCheck ? Theme.accent.opacity(0.55) : Color.white.opacity(0.06), lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+
+                if loupeMode == .panCheck {
+                    PanCheckRegionSizeControl(selection: $cullingPrefs.panCheckRegionSize, compact: false)
+                }
 
                 if let undoTitle = queueState.lastUndoTitle {
                     Button {
@@ -403,8 +428,14 @@ struct PhotoCompareView: View {
 
     private var keyboardShortcuts: some View {
         HStack {
-            Button("Loupe") { showFocusLoupe.toggle() }
+            Button("Loupe") { loupeMode = (loupeMode == .standard ? nil : .standard) }
                 .keyboardShortcut("l", modifiers: [])
+            Button("Pan Check") { loupeMode = (loupeMode == .panCheck ? nil : .panCheck) }
+                .keyboardShortcut("l", modifiers: .shift)
+            Button("Smaller Pan Box") { cullingPrefs.panCheckRegionSize = cullingPrefs.panCheckRegionSize.steppedSmaller }
+                .keyboardShortcut("[", modifiers: [])
+            Button("Larger Pan Box") { cullingPrefs.panCheckRegionSize = cullingPrefs.panCheckRegionSize.steppedLarger }
+                .keyboardShortcut("]", modifiers: [])
             Button("Subject 1:1") { triggerJumpToSubject() }
                 .keyboardShortcut("s", modifiers: [])
             Button("Histogram") { showHistogram.toggle() }
@@ -569,7 +600,8 @@ private struct PhotoComparePane: View {
     let showHistogram: Bool
     let showClipping: Bool
     let showFocusPeaking: Bool
-    let showFocusLoupe: Bool
+    let loupeMode: FocusLoupeMode?
+    let panCheckRegionSize: PanCheckRegionSize
     let showDetails: Bool
     let resetTrigger: Int
     let jumpToSubjectTrigger: Int
@@ -586,6 +618,8 @@ private struct PhotoComparePane: View {
 
     @State private var analysis: PhotoAnalysisResult?
     @State private var focusResult: PhotoFocusSharpnessResult?
+    @State private var sharpnessField: FocusSharpnessField?
+    @State private var panCheckResult: PanCheckEvaluation?
     @State private var loupePatch: UIImage?
     @State private var isAnalyzing = false
     @State private var analysisTask: Task<Void, Never>?
@@ -597,6 +631,10 @@ private struct PhotoComparePane: View {
     @State private var localOffset: CGSize = .zero
     @State private var localLastOffset: CGSize = .zero
     @State private var localLoupePoint = CGPoint(x: 0.5, y: 0.5)
+
+    private var isLoupeActive: Bool {
+        loupeMode != nil
+    }
 
     private var activeScale: CGFloat {
         syncZoom ? sharedScale : localScale
@@ -621,7 +659,9 @@ private struct PhotoComparePane: View {
 
                 Spacer(minLength: 4)
 
-                if let focusResult {
+                if loupeMode == .panCheck, let panCheckResult {
+                    PanCheckHeaderPill(evaluation: panCheckResult, compact: true)
+                } else if let focusResult {
                     let tier = focusResult.qualityTier
                     HStack(spacing: 3) {
                         Image(systemName: focusResult.targetSource.symbol)
@@ -678,20 +718,29 @@ private struct PhotoComparePane: View {
                             .scaleEffect(activeScale)
                             .offset(activeOffset)
 
-                        if showFocusLoupe && activeScale <= 1.05 {
-                            let rx = fittedRect.minX + activeLoupePoint.x * fittedRect.width
-                            let ry = fittedRect.minY + activeLoupePoint.y * fittedRect.height
-                            Circle()
-                                .strokeBorder(Theme.accent, lineWidth: 1.5)
-                                .background(Circle().fill(Theme.accent.opacity(0.12)))
-                                .frame(width: 24, height: 24)
-                                .overlay(
-                                    Image(systemName: "plus")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .foregroundStyle(Theme.accent)
+                        if activeScale <= 1.05 {
+                            if loupeMode == .panCheck {
+                                PanCheckReticleBox(
+                                    normalizedPoint: activeLoupePoint,
+                                    regionSize: panCheckRegionSize,
+                                    containerRect: fittedRect,
+                                    verdict: panCheckResult?.verdict
                                 )
-                                .position(x: rx, y: ry)
-                                .allowsHitTesting(false)
+                            } else if loupeMode == .standard {
+                                let rx = fittedRect.minX + activeLoupePoint.x * fittedRect.width
+                                let ry = fittedRect.minY + activeLoupePoint.y * fittedRect.height
+                                Circle()
+                                    .strokeBorder(Theme.accent, lineWidth: 1.5)
+                                    .background(Circle().fill(Theme.accent.opacity(0.12)))
+                                    .frame(width: 24, height: 24)
+                                    .overlay(
+                                        Image(systemName: "plus")
+                                            .font(.system(size: 9, weight: .bold))
+                                            .foregroundStyle(Theme.accent)
+                                    )
+                                    .position(x: rx, y: ry)
+                                    .allowsHitTesting(false)
+                            }
                         }
                     } else if isLoading {
                         ProgressView().tint(Theme.accent)
@@ -711,33 +760,44 @@ private struct PhotoComparePane: View {
                     }
                 }
                 .overlay(alignment: .topTrailing) {
-                    if showFocusLoupe, let loupePatch {
-                        let loupeSize: CGFloat = compactMode ? 78 : 100
-                        ZStack {
-                            Image(uiImage: loupePatch)
-                                .resizable()
-                                .interpolation(.none)
-                                .frame(width: loupeSize, height: loupeSize)
-                            Circle()
-                                .strokeBorder(.white.opacity(0.65), lineWidth: 1)
-                                .frame(width: 14, height: 14)
+                    if let loupePatch {
+                        let loupeSize: CGFloat = compactMode ? 76 : 96
+                        if loupeMode == .panCheck {
+                            PanCheckLoupeCard(
+                                loupePatch: loupePatch,
+                                evaluation: panCheckResult,
+                                loupeSize: loupeSize,
+                                compact: true,
+                                regionSizeBinding: nil
+                            )
+                            .padding(6)
+                        } else if loupeMode == .standard {
+                            ZStack {
+                                Image(uiImage: loupePatch)
+                                    .resizable()
+                                    .interpolation(.none)
+                                    .frame(width: loupeSize, height: loupeSize)
+                                Circle()
+                                    .strokeBorder(.white.opacity(0.65), lineWidth: 1)
+                                    .frame(width: 14, height: 14)
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(Theme.accent, lineWidth: 1.5)
+                            )
+                            .overlay(alignment: .bottomLeading) {
+                                Text("1:1")
+                                    .font(.system(size: 8, weight: .bold, design: .rounded))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 2)
+                                    .background(.black.opacity(0.65), in: Capsule())
+                                    .padding(4)
+                            }
+                            .padding(6)
+                            .allowsHitTesting(false)
                         }
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(Theme.accent, lineWidth: 1.5)
-                        )
-                        .overlay(alignment: .bottomLeading) {
-                            Text("1:1")
-                                .font(.system(size: 8, weight: .bold, design: .rounded))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 2)
-                                .background(.black.opacity(0.65), in: Capsule())
-                                .padding(4)
-                        }
-                        .padding(6)
-                        .allowsHitTesting(false)
                     }
                 }
                 .frame(width: size.width, height: size.height)
@@ -785,6 +845,7 @@ private struct PhotoComparePane: View {
                 localLastOffset = sharedLastOffset
                 localLoupePoint = sharedLoupePoint
             }
+            if loupeMode == .panCheck { refreshPanCheckEvaluation() }
         }
         .onChange(of: resetTrigger) { _, _ in
             localScale = 1
@@ -807,18 +868,30 @@ private struct PhotoComparePane: View {
         .onChange(of: showHistogram) { _, _ in ensureAnalysisIfNeeded() }
         .onChange(of: showClipping) { _, _ in ensureAnalysisIfNeeded() }
         .onChange(of: showFocusPeaking) { _, _ in ensureAnalysisIfNeeded() }
-        .onChange(of: showFocusLoupe) { _, nowOn in
-            if nowOn { refreshLoupePatch() }
+        .onChange(of: loupeMode) { _, _ in
+            if isLoupeActive { refreshLoupePatch() }
+            if loupeMode == .panCheck { refreshPanCheckEvaluation() }
+        }
+        .onChange(of: panCheckRegionSize) { _, _ in
+            if loupeMode == .panCheck { refreshPanCheckEvaluation() }
         }
         .onChange(of: sharedLoupePoint) { _, _ in
-            if showFocusLoupe && syncZoom { refreshLoupePatch() }
+            if isLoupeActive && syncZoom {
+                refreshLoupePatch()
+                if loupeMode == .panCheck { refreshPanCheckEvaluation() }
+            }
         }
         .onChange(of: localLoupePoint) { _, _ in
-            if showFocusLoupe && !syncZoom { refreshLoupePatch() }
+            if isLoupeActive && !syncZoom {
+                refreshLoupePatch()
+                if loupeMode == .panCheck { refreshPanCheckEvaluation() }
+            }
         }
         .onDisappear {
             analysisTask?.cancel()
             focusTask?.cancel()
+            sharpnessField = nil
+            panCheckResult = nil
             if let cachedRemoteURL {
                 try? FileManager.default.removeItem(at: cachedRemoteURL)
                 self.cachedRemoteURL = nil
@@ -899,13 +972,15 @@ private struct PhotoComparePane: View {
                 }
             }
 
-        let drag = DragGesture(minimumDistance: showFocusLoupe ? 0 : 4)
+        let drag = DragGesture(minimumDistance: isLoupeActive ? 0 : 4)
             .onChanged { value in
                 let scale = syncZoom ? sharedScale : localScale
-                if showFocusLoupe && scale <= 1.05, fittedRect.width > 4, fittedRect.height > 4 {
+                if isLoupeActive && scale <= 1.05, fittedRect.width > 4, fittedRect.height > 4 {
+                    let minEdge = loupeMode == .panCheck ? 0.04 : 0.08
+                    let maxEdge = 1.0 - minEdge
                     let nx = (value.location.x - fittedRect.minX) / fittedRect.width
                     let ny = (value.location.y - fittedRect.minY) / fittedRect.height
-                    let clamped = CGPoint(x: min(0.92, max(0.08, nx)), y: min(0.92, max(0.08, ny)))
+                    let clamped = CGPoint(x: min(maxEdge, max(minEdge, nx)), y: min(maxEdge, max(minEdge, ny)))
                     if syncZoom {
                         sharedLoupePoint = clamped
                     } else {
@@ -986,6 +1061,13 @@ private struct PhotoComparePane: View {
         )
     }
 
+    private func refreshPanCheckEvaluation() {
+        panCheckResult = sharpnessField?.evaluatePanCheck(
+            at: activeLoupePoint,
+            regionSize: panCheckRegionSize
+        )
+    }
+
     private func sharpnessColor(_ tier: SharpnessQualityTier) -> Color {
         switch tier {
         case .sharp: return Theme.success
@@ -1039,6 +1121,8 @@ private struct PhotoComparePane: View {
         analysisTask = nil
         focusTask?.cancel()
         focusTask = nil
+        sharpnessField = nil
+        panCheckResult = nil
         isAnalyzing = false
         isLoading = true
         defer { isLoading = false }
@@ -1075,17 +1159,19 @@ private struct PhotoComparePane: View {
             exifSummary = loaded.1
             errorText = nil
             ensureAnalysisIfNeeded()
-            if showFocusLoupe { refreshLoupePatch() }
-            if focusResult == nil {
+            if isLoupeActive { refreshLoupePatch() }
+            if focusResult == nil || sharpnessField == nil {
                 let current = loaded.0
                 focusTask?.cancel()
                 focusTask = Task {
-                    if let res = await PhotoFocusSharpnessAnalyzer.analyze(current) {
+                    if let analyzed = await PhotoFocusSharpnessAnalyzer.analyzeWithField(current) {
                         guard !Task.isCancelled else { return }
-                        focusResult = res
-                        localLoupePoint = res.normalizedFocusPoint
-                        onFocusDetected(res.normalizedFocusPoint)
-                        if showFocusLoupe { refreshLoupePatch() }
+                        focusResult = analyzed.result
+                        sharpnessField = analyzed.field
+                        localLoupePoint = analyzed.result.normalizedFocusPoint
+                        onFocusDetected(analyzed.result.normalizedFocusPoint)
+                        if isLoupeActive { refreshLoupePatch() }
+                        if loupeMode == .panCheck { refreshPanCheckEvaluation() }
                     }
                 }
             }

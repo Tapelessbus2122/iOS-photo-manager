@@ -156,7 +156,7 @@ struct GearFilterSheet: View {
                     memoryAndStorageSection
                 }
 
-                if selectedCategory == nil || selectedCategory == .power || selectedCategory == .tablets || hasActivePowerFilters {
+                if selectedCategory == nil || selectedCategory == .power || selectedCategory == .chargers || selectedCategory == .tablets || hasActivePowerFilters {
                     powerSection
                 }
 
@@ -575,6 +575,14 @@ struct GearFilterSheet: View {
                     title: "Battery Model / Fit",
                     options: availableOptions.batteryModels,
                     selection: $filter.batteryModels
+                )
+            }
+
+            if selectedCategory == .chargers {
+                EnumFilterChipRow(
+                    title: "Port Interface",
+                    options: GearPortInterfaceFilter.allCases,
+                    selection: $filter.portInterfaces
                 )
             }
         }

@@ -2102,7 +2102,7 @@ private struct MotorsportSinglePhotoView: View {
     @State private var showHistogram = false
     @State private var showClipping = false
     @State private var showFocusPeaking = false
-    @State private var showFocusLoupe = false
+    @State private var loupeMode: FocusLoupeMode? = nil
     @State private var undoToast: (message: String, photoID: String, previousRating: Int, previousRejected: Bool)?
     @State private var undoDismissTask: Task<Void, Never>?
 
@@ -2132,10 +2132,11 @@ private struct MotorsportSinglePhotoView: View {
                                 showHistogram: showHistogram,
                                 showClipping: showClipping,
                                 showFocusPeaking: showFocusPeaking,
-                                showFocusLoupe: showFocusLoupe
+                                showFocusLoupe: loupeMode == .standard,
+                                loupeMode: loupeMode
                             )
                             .gesture(DragGesture(minimumDistance: 35).onEnded { value in
-                                guard !showFocusLoupe else { return }
+                                guard loupeMode == nil else { return }
                                 if value.translation.width < -40 { move(by: 1) }
                                 if value.translation.width > 40 { move(by: -1) }
                             })
@@ -2149,15 +2150,28 @@ private struct MotorsportSinglePhotoView: View {
                                     )
 
                                     Button {
-                                        showFocusLoupe.toggle()
+                                        loupeMode = (loupeMode == .standard ? nil : .standard)
                                     } label: {
-                                        Label("Loupe", systemImage: "viewfinder.circle")
+                                        Label("Loupe", systemImage: loupeMode == .standard ? "viewfinder.circle.fill" : "viewfinder.circle")
                                             .font(.system(size: 11, weight: .semibold, design: .rounded))
-                                            .foregroundStyle(showFocusLoupe ? Theme.accent : Theme.textSecondary)
+                                            .foregroundStyle(loupeMode == .standard ? Theme.accent : Theme.textSecondary)
                                             .padding(.horizontal, 10)
                                             .padding(.vertical, 6)
-                                            .background(Capsule().fill(showFocusLoupe ? Theme.accentSoft : Theme.surfaceRaised))
-                                            .overlay(Capsule().strokeBorder(showFocusLoupe ? Theme.accent.opacity(0.55) : Color.white.opacity(0.06), lineWidth: 1))
+                                            .background(Capsule().fill(loupeMode == .standard ? Theme.accentSoft : Theme.surfaceRaised))
+                                            .overlay(Capsule().strokeBorder(loupeMode == .standard ? Theme.accent.opacity(0.55) : Color.white.opacity(0.06), lineWidth: 1))
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button {
+                                        loupeMode = (loupeMode == .panCheck ? nil : .panCheck)
+                                    } label: {
+                                        Label("Pan Check", systemImage: FocusLoupeMode.panCheck.symbol)
+                                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                            .foregroundStyle(loupeMode == .panCheck ? Theme.accent : Theme.textSecondary)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(Capsule().fill(loupeMode == .panCheck ? Theme.accentSoft : Theme.surfaceRaised))
+                                            .overlay(Capsule().strokeBorder(loupeMode == .panCheck ? Theme.accent.opacity(0.55) : Color.white.opacity(0.06), lineWidth: 1))
                                     }
                                     .buttonStyle(.plain)
 
@@ -2248,8 +2262,22 @@ private struct MotorsportSinglePhotoView: View {
                                         .keyboardShortcut("x", modifiers: [])
                                     Button("Pick 4 Stars") { applyQuickRating(4, for: photo) }
                                         .keyboardShortcut("p", modifiers: [])
-                                    Button("Toggle Loupe") { showFocusLoupe.toggle() }
-                                        .keyboardShortcut("l", modifiers: [])
+                                    Button("Toggle Loupe") {
+                                        loupeMode = (loupeMode == .standard ? nil : .standard)
+                                    }
+                                    .keyboardShortcut("l", modifiers: [])
+                                    Button("Toggle Pan Check") {
+                                        loupeMode = (loupeMode == .panCheck ? nil : .panCheck)
+                                    }
+                                    .keyboardShortcut("l", modifiers: .shift)
+                                    Button("Smaller Pan Box") {
+                                        cullingPrefs.panCheckRegionSize = cullingPrefs.panCheckRegionSize.steppedSmaller
+                                    }
+                                    .keyboardShortcut("[", modifiers: [])
+                                    Button("Larger Pan Box") {
+                                        cullingPrefs.panCheckRegionSize = cullingPrefs.panCheckRegionSize.steppedLarger
+                                    }
+                                    .keyboardShortcut("]", modifiers: [])
                                     Button("Toggle Auto Advance") { cullingPrefs.autoAdvanceAfterCull.toggle() }
                                         .keyboardShortcut("u", modifiers: [])
                                 }
@@ -4381,16 +4409,28 @@ private struct MotorsportPreviewTile: View {
     var showClipping: Bool = false
     var showFocusPeaking: Bool = false
     var showFocusLoupe: Bool = false
+    var loupeMode: FocusLoupeMode? = nil
 
+    @ObservedObject private var cullingPrefs = PhotoCullingPreferences.shared
     @State private var image: UIImage?
     @State private var isLoading = true
     @State private var analysis: PhotoAnalysisResult?
     @State private var focusResult: PhotoFocusSharpnessResult?
+    @State private var sharpnessField: FocusSharpnessField?
+    @State private var panCheckResult: PanCheckEvaluation?
     @State private var loupePoint = CGPoint(x: 0.5, y: 0.5)
     @State private var loupePatch: UIImage?
     @State private var isAnalyzing = false
     @State private var analysisTask: Task<Void, Never>?
     @State private var focusTask: Task<Void, Never>?
+
+    private var effectiveLoupeMode: FocusLoupeMode? {
+        loupeMode ?? (showFocusLoupe ? .standard : nil)
+    }
+
+    private var isLoupeActive: Bool {
+        effectiveLoupeMode != nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -4400,7 +4440,9 @@ private struct MotorsportPreviewTile: View {
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                if let focusResult {
+                if effectiveLoupeMode == .panCheck, let panCheckResult {
+                    PanCheckHeaderPill(evaluation: panCheckResult)
+                } else if let focusResult {
                     let tier = focusResult.qualityTier
                     let color: Color = switch tier {
                     case .sharp: Theme.success
@@ -4452,16 +4494,28 @@ private struct MotorsportPreviewTile: View {
                                     .gesture(
                                         DragGesture(minimumDistance: 0)
                                             .onChanged { value in
-                                                guard showFocusLoupe, geo.size.width > 4, geo.size.height > 4 else { return }
-                                                let nx = min(0.92, max(0.08, value.location.x / geo.size.width))
-                                                let ny = min(0.92, max(0.08, value.location.y / geo.size.height))
+                                                guard isLoupeActive, geo.size.width > 4, geo.size.height > 4 else { return }
+                                                let minEdge = effectiveLoupeMode == .panCheck ? 0.04 : 0.08
+                                                let maxEdge = 1.0 - minEdge
+                                                let nx = min(maxEdge, max(minEdge, value.location.x / geo.size.width))
+                                                let ny = min(maxEdge, max(minEdge, value.location.y / geo.size.height))
                                                 loupePoint = CGPoint(x: nx, y: ny)
                                                 refreshLoupePatch()
+                                                if effectiveLoupeMode == .panCheck {
+                                                    refreshPanCheckEvaluation()
+                                                }
                                             }
                                     )
-                                    .allowsHitTesting(showFocusLoupe)
+                                    .allowsHitTesting(isLoupeActive)
 
-                                if showFocusLoupe {
+                                if effectiveLoupeMode == .panCheck {
+                                    PanCheckReticleBox(
+                                        normalizedPoint: loupePoint,
+                                        regionSize: cullingPrefs.panCheckRegionSize,
+                                        containerRect: CGRect(origin: .zero, size: geo.size),
+                                        verdict: panCheckResult?.verdict
+                                    )
+                                } else if effectiveLoupeMode == .standard {
                                     Circle()
                                         .strokeBorder(Theme.accent, lineWidth: 1.5)
                                         .background(Circle().fill(Theme.accent.opacity(0.12)))
@@ -4480,23 +4534,34 @@ private struct MotorsportPreviewTile: View {
                             }
                         }
                         .overlay(alignment: .topTrailing) {
-                            if showFocusLoupe, let loupePatch {
-                                ZStack {
-                                    Image(uiImage: loupePatch)
-                                        .resizable()
-                                        .interpolation(.none)
-                                        .frame(width: 100, height: 100)
-                                    Circle()
-                                        .strokeBorder(.white.opacity(0.7), lineWidth: 1)
-                                        .frame(width: 14, height: 14)
+                            if let loupePatch {
+                                if effectiveLoupeMode == .panCheck {
+                                    PanCheckLoupeCard(
+                                        loupePatch: loupePatch,
+                                        evaluation: panCheckResult,
+                                        loupeSize: 100,
+                                        compact: false,
+                                        regionSizeBinding: $cullingPrefs.panCheckRegionSize
+                                    )
+                                    .padding(8)
+                                } else if effectiveLoupeMode == .standard {
+                                    ZStack {
+                                        Image(uiImage: loupePatch)
+                                            .resizable()
+                                            .interpolation(.none)
+                                            .frame(width: 100, height: 100)
+                                        Circle()
+                                            .strokeBorder(.white.opacity(0.7), lineWidth: 1)
+                                            .frame(width: 14, height: 14)
+                                    }
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .strokeBorder(Theme.accent, lineWidth: 1.5)
+                                    )
+                                    .padding(8)
+                                    .allowsHitTesting(false)
                                 }
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .strokeBorder(Theme.accent, lineWidth: 1.5)
-                                )
-                                .padding(8)
-                                .allowsHitTesting(false)
                             }
                         }
                 } else if isLoading {
@@ -4535,6 +4600,8 @@ private struct MotorsportPreviewTile: View {
             isLoading = true
             analysis = nil
             focusResult = nil
+            sharpnessField = nil
+            panCheckResult = nil
             loupePatch = nil
             isAnalyzing = false
             let loadedImage = await ThumbnailDiskCache.shared.loadAsync(url: photo.url, maxPixel: 1600)
@@ -4546,12 +4613,14 @@ private struct MotorsportPreviewTile: View {
             if let loadedImage {
                 let expectedID = photo.id
                 focusTask = Task {
-                    if let res = await PhotoFocusSharpnessAnalyzer.analyze(loadedImage),
+                    if let analyzed = await PhotoFocusSharpnessAnalyzer.analyzeWithField(loadedImage),
                        !Task.isCancelled,
                        photo.id == expectedID {
-                        focusResult = res
-                        loupePoint = res.normalizedFocusPoint
-                        if showFocusLoupe { refreshLoupePatch() }
+                        focusResult = analyzed.result
+                        sharpnessField = analyzed.field
+                        loupePoint = analyzed.result.normalizedFocusPoint
+                        if isLoupeActive { refreshLoupePatch() }
+                        if effectiveLoupeMode == .panCheck { refreshPanCheckEvaluation() }
                     }
                 }
             }
@@ -4559,14 +4628,23 @@ private struct MotorsportPreviewTile: View {
         .onChange(of: showHistogram) { _, _ in ensureAnalysisIfNeeded() }
         .onChange(of: showClipping) { _, _ in ensureAnalysisIfNeeded() }
         .onChange(of: showFocusPeaking) { _, _ in ensureAnalysisIfNeeded() }
-        .onChange(of: showFocusLoupe) { _, nowOn in
-            if nowOn { refreshLoupePatch() }
+        .onChange(of: loupeMode) { _, _ in
+            if isLoupeActive { refreshLoupePatch() }
+            if effectiveLoupeMode == .panCheck { refreshPanCheckEvaluation() }
+        }
+        .onChange(of: showFocusLoupe) { _, _ in
+            if isLoupeActive { refreshLoupePatch() }
+        }
+        .onChange(of: cullingPrefs.panCheckRegionSize) { _, _ in
+            if effectiveLoupeMode == .panCheck { refreshPanCheckEvaluation() }
         }
         .onDisappear {
             analysisTask?.cancel()
             analysisTask = nil
             focusTask?.cancel()
             focusTask = nil
+            sharpnessField = nil
+            panCheckResult = nil
             isAnalyzing = false
         }
     }
@@ -4581,6 +4659,13 @@ private struct MotorsportPreviewTile: View {
             normalizedCenter: loupePoint,
             outputPixelSize: 180,
             magnification: 1.5
+        )
+    }
+
+    private func refreshPanCheckEvaluation() {
+        panCheckResult = sharpnessField?.evaluatePanCheck(
+            at: loupePoint,
+            regionSize: cullingPrefs.panCheckRegionSize
         )
     }
 

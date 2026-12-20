@@ -1125,9 +1125,13 @@ final class GearPlannerTests: XCTestCase {
             return (entry.modelCode, entry)
         })
 
-        // Every category is now populated.
+        // Every category is now populated (12 total including dedicated Chargers).
+        XCTAssertEqual(GearCategory.allCases.count, 12)
         let presentCategories = Set(allEntries.map(\.category))
         XCTAssertEqual(presentCategories, Set(GearCategory.allCases))
+        XCTAssertEqual(allEntries.count, 654)
+        XCTAssertEqual(allEntries.filter { $0.category == .chargers }.count, 26)
+        XCTAssertEqual(allEntries.filter { $0.category == .power }.count, 47)
 
         // 1. Portable SSDs & Pro Card Readers (24)
         let storageItems = FieldAndStudioGearDatabase.portableSSDsAndReaders
@@ -1193,31 +1197,43 @@ final class GearPlannerTests: XCTestCase {
         XCTAssertEqual(vMounts.count, 2)
         XCTAssertEqual(fieldBatteries.count, 4)
         for charger in cameraChargers {
+            XCTAssertEqual(charger.category, .chargers)
             XCTAssertFalse(charger.specs.batteryType.isEmpty)
             XCTAssertNil(charger.specs.energyCapacityWh)
         }
         for adapter in ganAdapters {
+            XCTAssertEqual(adapter.category, .chargers)
             XCTAssertTrue(adapter.specs.batteryType.isEmpty, "GaN adapter \(adapter.modelCode) must not pollute batteryModels")
             XCTAssertGreaterThan(adapter.specs.maxOutputWatts ?? 0, 0)
             XCTAssertNil(adapter.specs.energyCapacityWh)
         }
         for pack in vMounts {
+            XCTAssertEqual(pack.category, .power)
             XCTAssertEqual(pack.specs.powerKind, .powerBank)
             XCTAssertLessThanOrEqual(pack.specs.energyCapacityWh ?? 999, 100.0)
         }
         for battery in fieldBatteries {
+            XCTAssertEqual(battery.category, .power)
             XCTAssertGreaterThan(battery.specs.capacityMAh ?? 0, 0)
         }
         for code in [
+            "BC-ZD1", "BC-SAD1", "DJI-OA-CASE2",
             "SR-4839", "TLT-TBC-FZ100", "NTC-USN4PRO",
-            "ANK-A2688", "UGR-X763", "APL-MW2M3", "XIA-MDY-14-EE",
-            "SR-4292", "SR-4265", "GP-AEBAT-001", "I360-X5-BAT"
+            "ANK-A2688", "UGR-X763", "APL-MW2M3", "XIA-MDY-14-EE"
         ] {
-            XCTAssertEqual(byModelCode[code]?.category, .power, "Missing power item \(code)")
+            XCTAssertEqual(byModelCode[code]?.category, .chargers, "Expected charger item \(code) in .chargers")
+        }
+        for code in ["SR-4292", "SR-4265", "GP-AEBAT-001", "I360-X5-BAT"] {
+            XCTAssertEqual(byModelCode[code]?.category, .power, "Expected power item \(code) in .power")
         }
         let anker100 = try XCTUnwrap(byModelCode["ANK-A2688"])
-        XCTAssertTrue(anker100.specs.summaryChips(for: .power).contains(anker100.specs.interfaceType))
-        XCTAssertTrue(anker100.specs.detailedRows(for: .power).contains { $0.label == "Ports / Input" })
+        XCTAssertTrue(anker100.specs.summaryChips(for: .chargers).contains(anker100.specs.interfaceType))
+        XCTAssertTrue(anker100.specs.detailedRows(for: .chargers).contains { $0.label == "Ports / Input" })
+        XCTAssertTrue(
+            GearKitTemplate.builtInTemplates[0].entries.contains {
+                $0.name == "USB-C Dual Battery Charger" && $0.category == .chargers
+            }
+        )
 
         // 5. Gimbals & Compact / 360 / Action Cameras (15)
         let gimbalAndCamItems = FieldAndStudioGearDatabase.gimbalsAndCompactCameras
@@ -1268,11 +1284,11 @@ final class GearPlannerTests: XCTestCase {
         XCTAssertTrue(shinobi.specs.summaryChips(for: .accessories).contains("5.2\" 1500-nit HDR"))
         XCTAssertTrue(shinobi.specs.detailedRows(for: .accessories).contains { $0.label == "Display" })
 
-        // 8. GearSearchFilter checks for NP-FZ100 chargers & batteries
+        // 8. GearSearchFilter checks for NP-FZ100 chargers & batteries across categories
         var fz100Filter = GearSearchFilter()
         fz100Filter.batteryModels = ["NP-FZ100"]
         let fz100Codes = Set(allEntries.filter { fz100Filter.matches(catalogEntry: $0) }.map(\.modelCode))
-        for code in ["SR-4839", "TLT-TBC-FZ100", "NTC-USN4PRO", "SR-4265"] {
+        for code in ["SR-4839", "TLT-TBC-FZ100", "NTC-USN4PRO", "SR-4265", "ILCE-1M2"] {
             XCTAssertTrue(fz100Codes.contains(code), "Expected NP-FZ100 filter to match \(code)")
         }
         XCTAssertFalse(fz100Codes.contains("ANK-A2688"))
@@ -1334,5 +1350,92 @@ final class GearPlannerTests: XCTestCase {
         XCTAssertFalse(adapterItem.isTrackablePowerItem)
         XCTAssertTrue(vMountItem.isTrackablePowerItem)
         XCTAssertTrue(batteryItem.isTrackablePowerItem)
+    }
+
+    @MainActor
+    func testLegacyPowerChargersMigrateToChargersCategory() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GearChargersMigration-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let url = dir.appendingPathComponent("gear.json")
+        let legacyChargerItem = GearItem(
+            name: "Legacy Dual Charger",
+            category: .power,
+            specs: GearSpecs(interfaceType: "USB-C PD", powerKind: .charger, batteryType: "NP-FZ100", maxOutputWatts: 30)
+        )
+        let legacyAdapterItem = GearItem(
+            name: "Legacy 100W GaN",
+            category: .power,
+            specs: GearSpecs(interfaceType: "USB-C PD", powerKind: .acAdapter, maxOutputWatts: 100)
+        )
+        let legacyBatteryItem = GearItem(
+            name: "Legacy NP-FZ100",
+            category: .power,
+            specs: GearSpecs(powerKind: .cameraBattery, batteryType: "NP-FZ100", capacityMAh: 2280, energyCapacityWh: 16.4)
+        )
+        let legacyBankItem = GearItem(
+            name: "Legacy Power Bank",
+            category: .power,
+            specs: GearSpecs(powerKind: .powerBank, energyCapacityWh: 99.0, maxOutputWatts: 100)
+        )
+        let legacyList = GearPackingList(
+            title: "Legacy Race Kit",
+            entries: [
+                GearChecklistEntry(name: "Legacy Dual Charger", category: .power, specs: legacyChargerItem.specs),
+                GearChecklistEntry(name: "Legacy 100W GaN", category: .power, specs: legacyAdapterItem.specs),
+                GearChecklistEntry(name: "Legacy NP-FZ100", category: .power, specs: legacyBatteryItem.specs),
+                GearChecklistEntry(name: "Legacy Power Bank", category: .power, specs: legacyBankItem.specs)
+            ]
+        )
+        let legacyTemplate = GearKitTemplate(
+            name: "Legacy Template",
+            entries: [
+                GearChecklistEntry(name: "Template Charger", category: .power, specs: GearSpecs(powerKind: .charger))
+            ],
+            isBuiltIn: false
+        )
+        let legacyCustomEntry = GearCatalogEntry(
+            brand: "Test",
+            name: "Custom GaN",
+            category: .power,
+            specs: GearSpecs(powerKind: .acAdapter, maxOutputWatts: 65),
+            isBuiltIn: false
+        )
+        let snapshot = GearPlannerSnapshot(
+            version: 2,
+            inventory: [legacyChargerItem, legacyAdapterItem, legacyBatteryItem, legacyBankItem],
+            customTemplates: [legacyTemplate],
+            lists: [legacyList],
+            customCatalogEntries: [legacyCustomEntry]
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(snapshot).write(to: url)
+
+        let store = GearPlannerStore(storageURL: url)
+        XCTAssertEqual(store.inventory.first { $0.id == legacyChargerItem.id }?.category, .chargers)
+        XCTAssertEqual(store.inventory.first { $0.id == legacyAdapterItem.id }?.category, .chargers)
+        XCTAssertEqual(store.inventory.first { $0.id == legacyBatteryItem.id }?.category, .power)
+        XCTAssertEqual(store.inventory.first { $0.id == legacyBankItem.id }?.category, .power)
+
+        let loadedList = try XCTUnwrap(store.lists.first { $0.id == legacyList.id })
+        XCTAssertEqual(loadedList.entries.first { $0.name == "Legacy Dual Charger" }?.category, .chargers)
+        XCTAssertEqual(loadedList.entries.first { $0.name == "Legacy 100W GaN" }?.category, .chargers)
+        XCTAssertEqual(loadedList.entries.first { $0.name == "Legacy NP-FZ100" }?.category, .power)
+        XCTAssertEqual(loadedList.entries.first { $0.name == "Legacy Power Bank" }?.category, .power)
+
+        XCTAssertEqual(store.customTemplates.first?.entries.first?.category, .chargers)
+        XCTAssertEqual(store.customCatalogEntries.first?.category, .chargers)
+
+        // Also confirm importSnapshot normalizes legacy chargers
+        let importURL = dir.appendingPathComponent("empty.json")
+        let importStore = GearPlannerStore(storageURL: importURL)
+        importStore.importSnapshot(snapshot)
+        XCTAssertEqual(importStore.inventory.first { $0.id == legacyChargerItem.id }?.category, .chargers)
+        XCTAssertEqual(importStore.inventory.first { $0.id == legacyAdapterItem.id }?.category, .chargers)
+        XCTAssertEqual(importStore.inventory.first { $0.id == legacyBatteryItem.id }?.category, .power)
+        XCTAssertEqual(importStore.inventory.first { $0.id == legacyBankItem.id }?.category, .power)
     }
 }
