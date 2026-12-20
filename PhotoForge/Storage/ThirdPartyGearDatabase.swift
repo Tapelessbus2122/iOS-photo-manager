@@ -5,6 +5,7 @@ enum BuiltInGearDatabase {
         SonyGearDatabase.allEntries
         + ThirdPartyGearDatabase.allEntries
         + ExtendedGearDatabase.allEntries
+        + FieldAndStudioGearDatabase.allEntries
     )
 
     static let byID: [UUID: GearCatalogEntry] = Dictionary(

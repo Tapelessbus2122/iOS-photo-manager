@@ -520,10 +520,14 @@ final class GearPlannerTests: XCTestCase {
         let entries = BuiltInGearDatabase.allEntries
         XCTAssertEqual(
             entries.count,
-            SonyGearDatabase.allEntries.count + ThirdPartyGearDatabase.allEntries.count + ExtendedGearDatabase.allEntries.count
+            SonyGearDatabase.allEntries.count
+                + ThirdPartyGearDatabase.allEntries.count
+                + ExtendedGearDatabase.allEntries.count
+                + FieldAndStudioGearDatabase.allEntries.count
         )
         XCTAssertEqual(ExtendedGearDatabase.allEntries.count, 154)
-        XCTAssertEqual(entries.count, 500)
+        XCTAssertEqual(FieldAndStudioGearDatabase.allEntries.count, 154)
+        XCTAssertEqual(entries.count, 654)
         XCTAssertEqual(BuiltInGearDatabase.byID.count, entries.count)
         XCTAssertEqual(Set(entries.map(\.id)).count, entries.count)
 
@@ -1111,5 +1115,224 @@ final class GearPlannerTests: XCTestCase {
         XCTAssertEqual(roundTripped.maintenanceLog.count, 1)
         XCTAssertEqual(roundTripped.maintenanceLog.first?.kind, .sensorClean)
         XCTAssertEqual(roundTripped.maintenanceLog.first?.shutterCountAtService, 12_345)
+    }
+
+    @MainActor
+    func testFieldAndStudioGearDatabaseAndCompatibility() throws {
+        let allEntries = BuiltInGearDatabase.allEntries
+        let byModelCode = Dictionary(uniqueKeysWithValues: allEntries.compactMap { entry -> (String, GearCatalogEntry)? in
+            guard !entry.modelCode.isEmpty else { return nil }
+            return (entry.modelCode, entry)
+        })
+
+        // Every category is now populated.
+        let presentCategories = Set(allEntries.map(\.category))
+        XCTAssertEqual(presentCategories, Set(GearCategory.allCases))
+
+        // 1. Portable SSDs & Pro Card Readers (24)
+        let storageItems = FieldAndStudioGearDatabase.portableSSDsAndReaders
+        XCTAssertEqual(storageItems.count, 24)
+        let ssds = storageItems.filter { $0.series == "Portable SSD" }
+        let readers = storageItems.filter { $0.series == "Card Reader" }
+        XCTAssertEqual(ssds.count, 17)
+        XCTAssertEqual(readers.count, 7)
+        for ssd in ssds {
+            XCTAssertEqual(ssd.category, .storage)
+            XCTAssertTrue(ssd.specs.cardType.isEmpty, "Portable SSD \(ssd.modelCode) must keep cardType empty")
+            XCTAssertGreaterThan(ssd.specs.capacityGB ?? 0, 0)
+            XCTAssertGreaterThan(ssd.specs.readSpeedMBs ?? 0, 0)
+            XCTAssertGreaterThan(ssd.weightGrams ?? 0, 0)
+        }
+        for reader in readers {
+            XCTAssertEqual(reader.category, .storage)
+            XCTAssertFalse(reader.specs.cardType.isEmpty)
+            XCTAssertFalse(reader.specs.interfaceType.isEmpty)
+        }
+        for code in ["SAM-MU-PE2T0S", "OWC-EXP1M280G-4T", "PG-PG09.7", "AB-PKT-CFEA"] {
+            XCTAssertEqual(byModelCode[code]?.category, .storage, "Missing storage item \(code)")
+        }
+
+        // 2. Weather Protection, Camera Bags & Cases (18)
+        let weatherItems = FieldAndStudioGearDatabase.weatherBagsAndCases
+        XCTAssertEqual(weatherItems.count, 18)
+        for item in weatherItems {
+            XCTAssertEqual(item.category, .weather)
+            XCTAssertGreaterThan(item.weightGrams ?? 0, 0)
+            XCTAssertFalse(item.specs.material.isEmpty)
+            XCTAssertNil(item.specs.filterThreadMM)
+            XCTAssertTrue(item.specs.mountSystem.isEmpty)
+        }
+        for code in ["TT-HYD-70200", "PD-BEDB-30", "PEL-1535AIR", "SHM-520-121"] {
+            XCTAssertEqual(byModelCode[code]?.category, .weather, "Missing weather item \(code)")
+        }
+
+        // 3. Lighting (19)
+        let lightingItems = FieldAndStudioGearDatabase.lightingGear
+        XCTAssertEqual(lightingItems.count, 19)
+        for item in lightingItems {
+            XCTAssertEqual(item.category, .lighting)
+            XCTAssertGreaterThan(item.weightGrams ?? 0, 0)
+            XCTAssertFalse(item.specs.interfaceType.isEmpty)
+        }
+        for code in ["HVL-F60RM2", "GDX-V1PRO-S", "GDX-AD200PRO2", "GDX-X3-S", "APU-MCPRO", "ZHY-MOLUS-X100"] {
+            XCTAssertEqual(byModelCode[code]?.category, .lighting, "Missing lighting item \(code)")
+        }
+        let x100 = try XCTUnwrap(byModelCode["ZHY-MOLUS-X100"])
+        XCTAssertTrue(x100.specs.summaryChips(for: .lighting).contains("ZY Mount · Bluetooth App"))
+        XCTAssertTrue(x100.specs.detailedRows(for: .lighting).contains { $0.label == "Mount / Interface" })
+
+        // 4. Battery Chargers, GaN Adapters, V-Mount & Camera Batteries (27)
+        let powerItems = FieldAndStudioGearDatabase.batteryChargersAndFieldPower
+        XCTAssertEqual(powerItems.count, 27)
+        let cameraChargers = powerItems.filter { $0.specs.powerKind == .charger }
+        let ganAdapters = powerItems.filter { $0.specs.powerKind == .acAdapter }
+        let vMounts = powerItems.filter { $0.series == "V-Mount Battery" }
+        let fieldBatteries = powerItems.filter { $0.specs.powerKind == .cameraBattery }
+        XCTAssertEqual(cameraChargers.count, 9)
+        XCTAssertEqual(ganAdapters.count, 12)
+        XCTAssertEqual(vMounts.count, 2)
+        XCTAssertEqual(fieldBatteries.count, 4)
+        for charger in cameraChargers {
+            XCTAssertFalse(charger.specs.batteryType.isEmpty)
+            XCTAssertNil(charger.specs.energyCapacityWh)
+        }
+        for adapter in ganAdapters {
+            XCTAssertTrue(adapter.specs.batteryType.isEmpty, "GaN adapter \(adapter.modelCode) must not pollute batteryModels")
+            XCTAssertGreaterThan(adapter.specs.maxOutputWatts ?? 0, 0)
+            XCTAssertNil(adapter.specs.energyCapacityWh)
+        }
+        for pack in vMounts {
+            XCTAssertEqual(pack.specs.powerKind, .powerBank)
+            XCTAssertLessThanOrEqual(pack.specs.energyCapacityWh ?? 999, 100.0)
+        }
+        for battery in fieldBatteries {
+            XCTAssertGreaterThan(battery.specs.capacityMAh ?? 0, 0)
+        }
+        for code in [
+            "SR-4839", "TLT-TBC-FZ100", "NTC-USN4PRO",
+            "ANK-A2688", "UGR-X763", "APL-MW2M3", "XIA-MDY-14-EE",
+            "SR-4292", "SR-4265", "GP-AEBAT-001", "I360-X5-BAT"
+        ] {
+            XCTAssertEqual(byModelCode[code]?.category, .power, "Missing power item \(code)")
+        }
+        let anker100 = try XCTUnwrap(byModelCode["ANK-A2688"])
+        XCTAssertTrue(anker100.specs.summaryChips(for: .power).contains(anker100.specs.interfaceType))
+        XCTAssertTrue(anker100.specs.detailedRows(for: .power).contains { $0.label == "Ports / Input" })
+
+        // 5. Gimbals & Compact / 360 / Action Cameras (15)
+        let gimbalAndCamItems = FieldAndStudioGearDatabase.gimbalsAndCompactCameras
+        XCTAssertEqual(gimbalAndCamItems.count, 15)
+        let gimbals = gimbalAndCamItems.filter { $0.category == .support }
+        let compactCams = gimbalAndCamItems.filter { $0.category == .cameraBody }
+        XCTAssertEqual(gimbals.count, 9)
+        XCTAssertEqual(compactCams.count, 6)
+        for gimbal in gimbals {
+            XCTAssertGreaterThan(gimbal.specs.maxLoadKg ?? 0, 0)
+            XCTAssertGreaterThan(gimbal.weightGrams ?? 0, 0)
+        }
+        for cam in compactCams {
+            XCTAssertTrue(cam.specs.mountSystem.localizedCaseInsensitiveContains("fixed"))
+            XCTAssertGreaterThan(cam.weightGrams ?? 0, 0)
+        }
+        for code in ["DJI-RS4PRO", "DJI-RS5PRO", "ZHY-CRANE4", "DJI-OP3", "I360-X5", "GP-HERO13"] {
+            XCTAssertNotNil(byModelCode[code], "Missing gimbal/camera \(code)")
+        }
+
+        // 6. Additional Sony E-Mount Lenses (24)
+        let extraLenses = FieldAndStudioGearDatabase.additionalEMountLenses
+        XCTAssertEqual(extraLenses.count, 24)
+        for lens in extraLenses {
+            XCTAssertEqual(lens.category, .lens)
+            XCTAssertEqual(lens.specs.mountSystem, "Sony E")
+            XCTAssertGreaterThan(lens.weightGrams ?? 0, 0)
+        }
+        for code in ["VLT-135F18LAB", "SAMY-35150F2FE", "ZSS-BATIS-85", "LAO-10F28AF-E"] {
+            XCTAssertEqual(byModelCode[code]?.category, .lens, "Missing E-mount lens \(code)")
+        }
+
+        // 7. Straps, Rigging, Cleaning & Monitors / Wireless Video (27)
+        let utilityItems = FieldAndStudioGearDatabase.strapsRiggingAndCleaning
+        let videoItems = FieldAndStudioGearDatabase.monitorsAndWirelessVideo
+        XCTAssertEqual(utilityItems.count, 16)
+        XCTAssertEqual(videoItems.count, 11)
+        for item in utilityItems + videoItems {
+            XCTAssertEqual(item.category, .accessories)
+            XCTAssertNil(item.specs.filterThreadMM)
+            XCTAssertTrue(item.specs.mountSystem.isEmpty)
+            XCTAssertGreaterThan(item.weightGrams ?? 0, 0)
+        }
+        for code in ["PD-SL-BK-3", "PD-CP-BK-3", "SR-3765", "GIO-AA1900", "ATM-SHINOBI2", "SHD-INDIE5", "HLY-PYRO-7U"] {
+            XCTAssertEqual(byModelCode[code]?.category, .accessories, "Missing accessory \(code)")
+        }
+        let shinobi = try XCTUnwrap(byModelCode["ATM-SHINOBI2"])
+        XCTAssertTrue(shinobi.specs.summaryChips(for: .accessories).contains("5.2\" 1500-nit HDR"))
+        XCTAssertTrue(shinobi.specs.detailedRows(for: .accessories).contains { $0.label == "Display" })
+
+        // 8. GearSearchFilter checks for NP-FZ100 chargers & batteries
+        var fz100Filter = GearSearchFilter()
+        fz100Filter.batteryModels = ["NP-FZ100"]
+        let fz100Codes = Set(allEntries.filter { fz100Filter.matches(catalogEntry: $0) }.map(\.modelCode))
+        for code in ["SR-4839", "TLT-TBC-FZ100", "NTC-USN4PRO", "SR-4265"] {
+            XCTAssertTrue(fz100Codes.contains(code), "Expected NP-FZ100 filter to match \(code)")
+        }
+        XCTAssertFalse(fz100Codes.contains("ANK-A2688"))
+
+        // 9. GearKitAnalyzer compatibility checks
+        let a1II = try XCTUnwrap(byModelCode["ILCE-1M2"])
+        let cfeCard = try XCTUnwrap(byModelCode["CEA-G1920T"])
+        let t7Shield = try XCTUnwrap(byModelCode["SAM-MU-PE2T0S"])
+        let ssdList = GearPackingList(
+            title: "SSD Offload Check",
+            entries: [
+                GearChecklistEntry(from: a1II),
+                GearChecklistEntry(from: cfeCard),
+                GearChecklistEntry(from: t7Shield)
+            ]
+        )
+        let ssdReport = GearKitAnalyzer.analyze(list: ssdList)
+        XCTAssertFalse(ssdReport.issues.contains { $0.title.localizedCaseInsensitiveContains("No reader for") })
+
+        let teleLens = try XCTUnwrap(byModelCode["SEL200600G"])
+        let rs4Mini = try XCTUnwrap(byModelCode["DJI-RS4MINI"])
+        let overloadList = GearPackingList(
+            title: "Gimbal Payload Check",
+            entries: [
+                GearChecklistEntry(from: a1II),
+                GearChecklistEntry(from: teleLens),
+                GearChecklistEntry(from: rs4Mini)
+            ]
+        )
+        let overloadReport = GearKitAnalyzer.analyze(list: overloadList)
+        XCTAssertTrue(overloadReport.issues.contains { $0.title.localizedCaseInsensitiveContains("Support load exceeded") })
+
+        let x5 = try XCTUnwrap(byModelCode["I360-X5"])
+        let x5Battery = try XCTUnwrap(byModelCode["I360-X5-BAT"])
+        let standardLens = try XCTUnwrap(byModelCode["SEL2470GM2"])
+        let smallRigFZ100 = try XCTUnwrap(byModelCode["SR-4265"])
+        let mixedCamList = GearPackingList(
+            title: "360 + Sony Hybrid",
+            entries: [
+                GearChecklistEntry(from: a1II),
+                GearChecklistEntry(from: smallRigFZ100),
+                GearChecklistEntry(from: standardLens),
+                GearChecklistEntry(from: x5),
+                GearChecklistEntry(from: x5Battery)
+            ]
+        )
+        let mixedReport = GearKitAnalyzer.analyze(list: mixedCamList)
+        XCTAssertFalse(mixedReport.issues.contains { $0.title.localizedCaseInsensitiveContains("Mount mismatch") })
+        XCTAssertFalse(mixedReport.issues.contains { $0.title.localizedCaseInsensitiveContains("Battery mismatch") })
+
+        // 10. PowerChargeTracker trackability checks
+        let chargerEntry = try XCTUnwrap(byModelCode["SR-4839"])
+        let vb99 = try XCTUnwrap(byModelCode["SR-4292"])
+        let chargerItem = GearItem(name: chargerEntry.name, category: chargerEntry.category, specs: chargerEntry.specs)
+        let adapterItem = GearItem(name: anker100.name, category: anker100.category, specs: anker100.specs)
+        let vMountItem = GearItem(name: vb99.name, category: vb99.category, specs: vb99.specs)
+        let batteryItem = GearItem(name: smallRigFZ100.name, category: smallRigFZ100.category, specs: smallRigFZ100.specs)
+        XCTAssertFalse(chargerItem.isTrackablePowerItem)
+        XCTAssertFalse(adapterItem.isTrackablePowerItem)
+        XCTAssertTrue(vMountItem.isTrackablePowerItem)
+        XCTAssertTrue(batteryItem.isTrackablePowerItem)
     }
 }

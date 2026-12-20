@@ -456,6 +456,9 @@ struct GearSpecs: Codable, Hashable, Sendable {
             if let maxOutputWatts, maxOutputWatts > 0 {
                 chips.append("\(maxOutputWatts) W")
             }
+            if (powerKind == .charger || powerKind == .acAdapter) && !interfaceType.isEmpty {
+                chips.append(interfaceType)
+            }
 
         case .storage:
             if !cardType.isEmpty {
@@ -509,6 +512,9 @@ struct GearSpecs: Codable, Hashable, Sendable {
             if !batteryType.isEmpty {
                 chips.append(batteryType)
             }
+            if !interfaceType.isEmpty {
+                chips.append(interfaceType)
+            }
 
         case .audio:
             if !polarPattern.isEmpty {
@@ -519,6 +525,9 @@ struct GearSpecs: Codable, Hashable, Sendable {
             }
 
         case .weather, .accessories:
+            if !displaySize.isEmpty {
+                chips.append(displaySize)
+            }
             if !mountSystem.isEmpty {
                 chips.append(mountSystem)
             }
@@ -601,6 +610,8 @@ struct GearSpecs: Codable, Hashable, Sendable {
             append("Rated Output", ratedOutputWh.map { "\(Self.formatDecimal($0, maxFractionDigits: 1)) Wh" }, key: "ratedOutputWh")
             append("Voltage", voltageV.map { "\(Self.formatDecimal($0, maxFractionDigits: 2)) V" }, key: "voltage")
             append("Max Output", maxOutputWatts.map { "\($0) W" }, key: "watts")
+            append("Ports / Input", interfaceType, key: "interface")
+            append("Release Year", releaseYear.map(String.init), key: "year")
 
         case .storage:
             append("Supported Cards", cardType, key: "cardType")
@@ -608,6 +619,8 @@ struct GearSpecs: Codable, Hashable, Sendable {
             append("Interface", interfaceType, key: "interface")
             append("Max Read Speed", readSpeedMBs.map { "\($0) MB/s" }, key: "read")
             append("Max Write Speed", writeSpeedMBs.map { "\($0) MB/s" }, key: "write")
+            append("Material", material, key: "material")
+            append("Release Year", releaseYear.map(String.init), key: "year")
 
         case .tablets:
             append("Chip", chipset, key: "chipset")
@@ -627,6 +640,8 @@ struct GearSpecs: Codable, Hashable, Sendable {
             append("Max Output", maxOutputWatts.map { "\($0) W" }, key: "watts")
             append("Color Temperature", colorTempRange, key: "colorTemp")
             append("Power / Battery", batteryType, key: "batteryType")
+            append("Mount / Interface", interfaceType, key: "interface")
+            append("Release Year", releaseYear.map(String.init), key: "year")
 
         case .audio:
             append("Polar Pattern", polarPattern, key: "polar")
@@ -634,10 +649,13 @@ struct GearSpecs: Codable, Hashable, Sendable {
             append("Power / Battery", batteryType, key: "batteryType")
 
         case .weather, .accessories:
+            append("Display", displaySize, key: "displaySize")
             append("Mount System", mountSystem, key: "mount")
             append("Filter Thread", filterThreadMM.map { "\(Self.formatDecimal($0, maxFractionDigits: 1)) mm" }, key: "filter")
             append("Interface", interfaceType, key: "interface")
+            append("Power / Battery", batteryType, key: "batteryType")
             append("Material", material, key: "material")
+            append("Release Year", releaseYear.map(String.init), key: "year")
         }
 
         // Fallback for any populated fields from another category (e.g. if category changed after creation)

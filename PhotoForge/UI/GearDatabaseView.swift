@@ -12,11 +12,15 @@ private enum DatabaseSeriesFilter: Identifiable {
     case apsc
     case cinemaVlog
     case actionCameras
+    case cameras360
 
     // Lens sub-filters
     case sonyLenses
     case tamronLenses
     case sigmaLenses
+    case viltroxLenses
+    case samyangLenses
+    case laowaLenses
     case gMaster
     case gSeries
     case feStandard
@@ -41,15 +45,29 @@ private enum DatabaseSeriesFilter: Identifiable {
     case powerBanks
     case cameraBatteries
     case chargers
+    case ganChargers
+    case vMountPower
     case ankerPower
     case ugreenPower
     case nitecorePower
     case shargePower
     case xiaomiPower
+    case smallRigPower
+    case tiltaPower
+    case applePower
     case djiPower
     case sonyPower
 
     // Drive & Reader sub-filters
+    case portableSSDs
+    case cardReaders
+    case samsungStorage
+    case sandiskStorage
+    case lexarStorage
+    case crucialStorage
+    case owcStorage
+    case progradeReaders
+    case angelbirdReaders
     case pgytechReaders
     case sonyReaders
 
@@ -59,16 +77,38 @@ private enum DatabaseSeriesFilter: Identifiable {
     case ipadStandard
     case ipadMini
 
+    // Lighting sub-filters
+    case speedlights
+    case locationStrobes
+    case flashTriggers
+    case portableLEDs
+    case sonyLighting
+    case godoxLighting
+
+    // Weather & Protection sub-filters
+    case rainCovers
+    case cameraBackpacks
+    case rollersHardCases
+    case peakDesignWeather
+    case thinkTankWeather
+    case pelicanCases
+
     // Accessories sub-filters
     case smallRigAccessories
     case cameraCages
     case actionCages
     case lensFilters
     case teleconverters
+    case fieldMonitors
+    case wirelessVideo
+    case strapsClips
+    case riggingTools
+    case cleaningCare
 
     // Support sub-filters
     case tripods
     case monopods
+    case gimbals
     case supportHeads
 
     // Audio sub-filters
@@ -83,9 +123,13 @@ private enum DatabaseSeriesFilter: Identifiable {
         case .apsc: return "apsc"
         case .cinemaVlog: return "cinemaVlog"
         case .actionCameras: return "actionCameras"
+        case .cameras360: return "cameras360"
         case .sonyLenses: return "sonyLenses"
         case .tamronLenses: return "tamronLenses"
         case .sigmaLenses: return "sigmaLenses"
+        case .viltroxLenses: return "viltroxLenses"
+        case .samyangLenses: return "samyangLenses"
+        case .laowaLenses: return "laowaLenses"
         case .gMaster: return "gMaster"
         case .gSeries: return "gSeries"
         case .feStandard: return "feStandard"
@@ -106,26 +150,58 @@ private enum DatabaseSeriesFilter: Identifiable {
         case .powerBanks: return "powerBanks"
         case .cameraBatteries: return "cameraBatteries"
         case .chargers: return "chargers"
+        case .ganChargers: return "ganChargers"
+        case .vMountPower: return "vMountPower"
         case .ankerPower: return "ankerPower"
         case .ugreenPower: return "ugreenPower"
         case .nitecorePower: return "nitecorePower"
         case .shargePower: return "shargePower"
         case .xiaomiPower: return "xiaomiPower"
+        case .smallRigPower: return "smallRigPower"
+        case .tiltaPower: return "tiltaPower"
+        case .applePower: return "applePower"
         case .djiPower: return "djiPower"
         case .sonyPower: return "sonyPower"
+        case .portableSSDs: return "portableSSDs"
+        case .cardReaders: return "cardReaders"
+        case .samsungStorage: return "samsungStorage"
+        case .sandiskStorage: return "sandiskStorage"
+        case .lexarStorage: return "lexarStorage"
+        case .crucialStorage: return "crucialStorage"
+        case .owcStorage: return "owcStorage"
+        case .progradeReaders: return "progradeReaders"
+        case .angelbirdReaders: return "angelbirdReaders"
         case .pgytechReaders: return "pgytechReaders"
         case .sonyReaders: return "sonyReaders"
         case .ipadPro: return "ipadPro"
         case .ipadAir: return "ipadAir"
         case .ipadStandard: return "ipadStandard"
         case .ipadMini: return "ipadMini"
+        case .speedlights: return "speedlights"
+        case .locationStrobes: return "locationStrobes"
+        case .flashTriggers: return "flashTriggers"
+        case .portableLEDs: return "portableLEDs"
+        case .sonyLighting: return "sonyLighting"
+        case .godoxLighting: return "godoxLighting"
+        case .rainCovers: return "rainCovers"
+        case .cameraBackpacks: return "cameraBackpacks"
+        case .rollersHardCases: return "rollersHardCases"
+        case .peakDesignWeather: return "peakDesignWeather"
+        case .thinkTankWeather: return "thinkTankWeather"
+        case .pelicanCases: return "pelicanCases"
         case .smallRigAccessories: return "smallRigAccessories"
         case .cameraCages: return "cameraCages"
         case .actionCages: return "actionCages"
         case .lensFilters: return "lensFilters"
         case .teleconverters: return "teleconverters"
+        case .fieldMonitors: return "fieldMonitors"
+        case .wirelessVideo: return "wirelessVideo"
+        case .strapsClips: return "strapsClips"
+        case .riggingTools: return "riggingTools"
+        case .cleaningCare: return "cleaningCare"
         case .tripods: return "tripods"
         case .monopods: return "monopods"
+        case .gimbals: return "gimbals"
         case .supportHeads: return "supportHeads"
         case .wirelessMics: return "wirelessMics"
         case .shotgunMics: return "shotgunMics"
@@ -140,9 +216,13 @@ private enum DatabaseSeriesFilter: Identifiable {
         case .apsc: return "APS-C"
         case .cinemaVlog: return "Cinema / Vlog"
         case .actionCameras: return "Action Cameras"
+        case .cameras360: return "360 / Pocket"
         case .sonyLenses: return "Sony"
         case .tamronLenses: return "Tamron"
         case .sigmaLenses: return "Sigma"
+        case .viltroxLenses: return "Viltrox"
+        case .samyangLenses: return "Samyang"
+        case .laowaLenses: return "Laowa"
         case .gMaster: return "G Master"
         case .gSeries: return "G"
         case .feStandard: return "FE"
@@ -162,28 +242,60 @@ private enum DatabaseSeriesFilter: Identifiable {
         case .microSD: return "microSD"
         case .powerBanks: return "Power Banks"
         case .cameraBatteries: return "Batteries"
-        case .chargers: return "Chargers"
+        case .chargers: return "Battery Chargers"
+        case .ganChargers: return "GaN / Wall"
+        case .vMountPower: return "V-Mount"
         case .ankerPower: return "Anker"
         case .ugreenPower: return "UGREEN"
         case .nitecorePower: return "Nitecore"
         case .shargePower: return "Sharge"
         case .xiaomiPower: return "Xiaomi"
+        case .smallRigPower: return "SmallRig"
+        case .tiltaPower: return "Tilta"
+        case .applePower: return "Apple"
         case .djiPower: return "DJI"
         case .sonyPower: return "Sony"
+        case .portableSSDs: return "Portable SSDs"
+        case .cardReaders: return "Card Readers"
+        case .samsungStorage: return "Samsung"
+        case .sandiskStorage: return "SanDisk"
+        case .lexarStorage: return "Lexar"
+        case .crucialStorage: return "Crucial"
+        case .owcStorage: return "OWC"
+        case .progradeReaders: return "ProGrade"
+        case .angelbirdReaders: return "Angelbird"
         case .pgytechReaders: return "PGYTECH"
         case .sonyReaders: return "Sony"
         case .ipadPro: return "iPad Pro"
         case .ipadAir: return "iPad Air"
         case .ipadStandard: return "iPad"
         case .ipadMini: return "iPad mini"
+        case .speedlights: return "Speedlights"
+        case .locationStrobes: return "Strobes"
+        case .flashTriggers: return "Triggers"
+        case .portableLEDs: return "Portable LEDs"
+        case .sonyLighting: return "Sony"
+        case .godoxLighting: return "Godox"
+        case .rainCovers: return "Rain Covers"
+        case .cameraBackpacks: return "Backpacks"
+        case .rollersHardCases: return "Rollers & Cases"
+        case .peakDesignWeather: return "Peak Design"
+        case .thinkTankWeather: return "Think Tank"
+        case .pelicanCases: return "Pelican"
         case .smallRigAccessories: return "SmallRig"
         case .cameraCages: return "Camera Cages"
         case .actionCages: return "Action Cages"
         case .lensFilters: return "Lens Filters"
         case .teleconverters: return "Teleconverters"
+        case .fieldMonitors: return "Monitors"
+        case .wirelessVideo: return "Wireless Video"
+        case .strapsClips: return "Straps & Clips"
+        case .riggingTools: return "Rigging & Tools"
+        case .cleaningCare: return "Cleaning"
         case .tripods: return "Tripods"
         case .monopods: return "Monopods"
-        case .supportHeads: return "Heads & Gimbals"
+        case .gimbals: return "Gimbals"
+        case .supportHeads: return "Support Heads"
         case .wirelessMics: return "Wireless Kits"
         case .shotgunMics: return "Shotgun Mics"
         case .sonyMIMics: return "Sony MI Shoe"
@@ -193,9 +305,12 @@ private enum DatabaseSeriesFilter: Identifiable {
     static func options(for category: GearCategory?) -> [DatabaseSeriesFilter] {
         switch category {
         case .cameraBody:
-            return [.all, .fullFrame, .apsc, .cinemaVlog, .actionCameras]
+            return [.all, .fullFrame, .apsc, .cinemaVlog, .actionCameras, .cameras360]
         case .lens:
-            return [.all, .sonyLenses, .tamronLenses, .sigmaLenses, .gMaster, .gSeries, .feStandard, .zeiss, .apscMount]
+            return [
+                .all, .sonyLenses, .tamronLenses, .sigmaLenses, .viltroxLenses, .samyangLenses, .laowaLenses,
+                .gMaster, .gSeries, .feStandard, .zeiss, .apscMount
+            ]
         case .memoryCards:
             return [
                 .all,
@@ -204,19 +319,31 @@ private enum DatabaseSeriesFilter: Identifiable {
             ]
         case .power:
             return [
-                .all, .powerBanks, .cameraBatteries, .chargers,
-                .ankerPower, .ugreenPower, .nitecorePower, .shargePower, .xiaomiPower, .djiPower, .sonyPower
+                .all, .powerBanks, .cameraBatteries, .chargers, .ganChargers, .vMountPower,
+                .ankerPower, .ugreenPower, .nitecorePower, .shargePower, .xiaomiPower,
+                .smallRigPower, .tiltaPower, .applePower, .djiPower, .sonyPower
             ]
         case .storage:
-            return [.all, .pgytechReaders, .sonyReaders]
+            return [
+                .all, .portableSSDs, .cardReaders,
+                .samsungStorage, .sandiskStorage, .lexarStorage, .crucialStorage, .owcStorage,
+                .progradeReaders, .angelbirdReaders, .pgytechReaders, .sonyReaders
+            ]
         case .tablets:
             return [.all, .ipadPro, .ipadAir, .ipadStandard, .ipadMini]
         case .support:
-            return [.all, .tripods, .monopods, .supportHeads]
+            return [.all, .tripods, .monopods, .gimbals, .supportHeads]
+        case .lighting:
+            return [.all, .speedlights, .locationStrobes, .flashTriggers, .portableLEDs, .sonyLighting, .godoxLighting]
         case .audio:
             return [.all, .wirelessMics, .shotgunMics, .sonyMIMics]
+        case .weather:
+            return [.all, .rainCovers, .cameraBackpacks, .rollersHardCases, .peakDesignWeather, .thinkTankWeather, .pelicanCases]
         case .accessories:
-            return [.all, .smallRigAccessories, .cameraCages, .actionCages, .lensFilters, .teleconverters]
+            return [
+                .all, .smallRigAccessories, .cameraCages, .actionCages, .lensFilters, .teleconverters,
+                .fieldMonitors, .wirelessVideo, .strapsClips, .riggingTools, .cleaningCare
+            ]
         default:
             return []
         }
@@ -234,12 +361,20 @@ private enum DatabaseSeriesFilter: Identifiable {
             return entry.series == "Cinema / Vlog"
         case .actionCameras:
             return entry.series == "Action Camera"
+        case .cameras360:
+            return entry.series == "360 / Pocket"
         case .sonyLenses:
             return entry.brand == "Sony"
         case .tamronLenses:
             return entry.brand == "Tamron"
         case .sigmaLenses:
             return entry.brand == "Sigma"
+        case .viltroxLenses:
+            return entry.brand == "Viltrox"
+        case .samyangLenses:
+            return entry.brand == "Samyang"
+        case .laowaLenses:
+            return entry.brand == "Laowa"
         case .gMaster:
             return entry.series == "G Master"
         case .gSeries:
@@ -247,7 +382,7 @@ private enum DatabaseSeriesFilter: Identifiable {
         case .feStandard:
             return entry.series == "FE"
         case .zeiss:
-            return entry.series == "ZEISS" || entry.series == "APS-C ZEISS"
+            return entry.series == "ZEISS" || entry.series == "APS-C ZEISS" || entry.brand == "ZEISS"
         case .apscMount:
             return entry.series.hasPrefix("APS-C")
                 || entry.specs.sensorFormat.localizedCaseInsensitiveContains("APS-C")
@@ -281,6 +416,10 @@ private enum DatabaseSeriesFilter: Identifiable {
             return entry.specs.powerKind == .cameraBattery
         case .chargers:
             return entry.specs.powerKind == .charger
+        case .ganChargers:
+            return entry.specs.powerKind == .acAdapter
+        case .vMountPower:
+            return entry.series == "V-Mount Battery"
         case .ankerPower:
             return entry.brand == "Anker"
         case .ugreenPower:
@@ -291,10 +430,34 @@ private enum DatabaseSeriesFilter: Identifiable {
             return entry.brand == "Sharge"
         case .xiaomiPower:
             return entry.brand == "Xiaomi"
+        case .smallRigPower:
+            return entry.brand == "SmallRig"
+        case .tiltaPower:
+            return entry.brand == "Tilta"
+        case .applePower:
+            return entry.brand == "Apple"
         case .djiPower:
             return entry.brand == "DJI"
         case .sonyPower:
             return entry.brand == "Sony"
+        case .portableSSDs:
+            return entry.series == "Portable SSD"
+        case .cardReaders:
+            return !entry.specs.cardType.isEmpty
+        case .samsungStorage:
+            return entry.brand == "Samsung"
+        case .sandiskStorage:
+            return entry.brand == "SanDisk"
+        case .lexarStorage:
+            return entry.brand == "Lexar"
+        case .crucialStorage:
+            return entry.brand == "Crucial"
+        case .owcStorage:
+            return entry.brand == "OWC"
+        case .progradeReaders:
+            return entry.brand == "ProGrade Digital"
+        case .angelbirdReaders:
+            return entry.brand == "Angelbird"
         case .pgytechReaders:
             return entry.brand == "PGYTECH"
         case .sonyReaders:
@@ -307,6 +470,30 @@ private enum DatabaseSeriesFilter: Identifiable {
             return entry.series == "iPad"
         case .ipadMini:
             return entry.series == "iPad mini"
+        case .speedlights:
+            return entry.series == "Speedlight"
+        case .locationStrobes:
+            return entry.series == "Location Strobe"
+        case .flashTriggers:
+            return entry.series == "Flash Trigger"
+        case .portableLEDs:
+            return entry.series == "Portable LED"
+        case .sonyLighting:
+            return entry.brand == "Sony"
+        case .godoxLighting:
+            return entry.brand == "Godox"
+        case .rainCovers:
+            return entry.series == "Rain Cover"
+        case .cameraBackpacks:
+            return entry.series == "Camera Backpack"
+        case .rollersHardCases:
+            return entry.series == "Roller / Hard Case"
+        case .peakDesignWeather:
+            return entry.brand == "Peak Design"
+        case .thinkTankWeather:
+            return entry.brand == "Think Tank"
+        case .pelicanCases:
+            return entry.brand == "Pelican"
         case .smallRigAccessories:
             return entry.brand == "SmallRig"
         case .cameraCages:
@@ -317,10 +504,22 @@ private enum DatabaseSeriesFilter: Identifiable {
             return entry.series == "Lens Filter" || entry.series == "Filter Adapter"
         case .teleconverters:
             return entry.series == "Teleconverter"
+        case .fieldMonitors:
+            return entry.series == "Field Monitor"
+        case .wirelessVideo:
+            return entry.series == "Wireless Video"
+        case .strapsClips:
+            return entry.series == "Strap / Clip"
+        case .riggingTools:
+            return entry.series == "Rigging / Tool"
+        case .cleaningCare:
+            return entry.series == "Cleaning / Care"
         case .tripods:
             return entry.series == "Tripod"
         case .monopods:
             return entry.series == "Monopod"
+        case .gimbals:
+            return entry.series == "Gimbal"
         case .supportHeads:
             return entry.series == "Support Head"
         case .wirelessMics:
