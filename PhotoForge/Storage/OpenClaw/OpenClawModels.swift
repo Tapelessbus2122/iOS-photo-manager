@@ -422,7 +422,7 @@ enum OpenClawSecretStore {
     private static let localMCPTokenAccount = "openclaw.localMCP.bearerToken"
 
     static func gatewayToken() -> String {
-        Keychain.get(gatewayTokenAccount) ?? ""
+        Keychain.secret(for: gatewayTokenAccount)
     }
 
     static func setGatewayToken(_ token: String) {
@@ -431,8 +431,8 @@ enum OpenClawSecretStore {
 
     static func deviceToken(for role: OpenClawRole) -> String? {
         let account = role == .operator ? operatorDeviceTokenAccount : nodeDeviceTokenAccount
-        let value = Keychain.get(account)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (value?.isEmpty == false) ? value : nil
+        let value = Keychain.secret(for: account).trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
     }
 
     static func setDeviceToken(_ token: String?, for role: OpenClawRole) {
@@ -446,7 +446,8 @@ enum OpenClawSecretStore {
     }
 
     static func loadOrCreatePrivateKeyData() -> Data {
-        if let encoded = Keychain.get(devicePrivateKeyAccount),
+        let encoded = Keychain.secret(for: devicePrivateKeyAccount)
+        if !encoded.isEmpty,
            let data = Data(base64Encoded: encoded),
            data.count == 32,
            (try? Curve25519.Signing.PrivateKey(rawRepresentation: data)) != nil {
@@ -458,7 +459,8 @@ enum OpenClawSecretStore {
     }
 
     static func loadOrCreateLocalMCPToken() -> String {
-        if let existing = Keychain.get(localMCPTokenAccount), !existing.isEmpty {
+        let existing = Keychain.secret(for: localMCPTokenAccount)
+        if !existing.isEmpty {
             return existing
         }
         return rotateLocalMCPToken()
