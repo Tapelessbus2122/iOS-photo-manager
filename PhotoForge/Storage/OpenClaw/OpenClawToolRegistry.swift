@@ -111,7 +111,7 @@ final class OpenClawToolRegistry {
 
     // MARK: - Canonical 22-Tool Catalog (No File Deletion, No Keychain Secrets)
 
-    static let allSpecs: [OpenClawToolSpec] = [
+    nonisolated static let allSpecs: [OpenClawToolSpec] = [
         // Motorsport & Culling (8)
         OpenClawToolSpec(
             name: "list_motorsport_events",
@@ -422,31 +422,31 @@ final class OpenClawToolRegistry {
         )
     ]
 
-    static func spec(named rawName: String) -> OpenClawToolSpec? {
+    nonisolated static func spec(named rawName: String) -> OpenClawToolSpec? {
         let normalized = normalizeToolName(rawName)
         return allSpecs.first { $0.name == normalized }
     }
 
-    static func normalizeToolName(_ rawName: String) -> String {
+    nonisolated static func normalizeToolName(_ rawName: String) -> String {
         if rawName.hasPrefix(OpenClawProtocolConstants.toolNamePrefix) {
             return String(rawName.dropFirst(OpenClawProtocolConstants.toolNamePrefix.count))
         }
         return rawName
     }
 
-    static func enabledSpecs(for permissions: OpenClawPermissionConfig) -> [OpenClawToolSpec] {
+    nonisolated static func enabledSpecs(for permissions: OpenClawPermissionConfig) -> [OpenClawToolSpec] {
         allSpecs.filter { permissions.allows(domain: $0.domain, tier: $0.tier) }
     }
 
-    static func nodePluginToolDescriptors(for permissions: OpenClawPermissionConfig) -> [OpenClawJSONValue] {
+    nonisolated static func nodePluginToolDescriptors(for permissions: OpenClawPermissionConfig) -> [OpenClawJSONValue] {
         enabledSpecs(for: permissions).map(\.nodePluginDescriptor)
     }
 
-    static func mcpToolDefinitions(for permissions: OpenClawPermissionConfig) -> [OpenClawJSONValue] {
+    nonisolated static func mcpToolDefinitions(for permissions: OpenClawPermissionConfig) -> [OpenClawJSONValue] {
         enabledSpecs(for: permissions).map(\.mcpToolDefinition)
     }
 
-    static func bundledNodeSkillDescriptor() -> OpenClawJSONValue {
+    nonisolated static func bundledNodeSkillDescriptor() -> OpenClawJSONValue {
         let content = """
         ---
         name: photoforge-companion
@@ -470,7 +470,7 @@ final class OpenClawToolRegistry {
         ])
     }
 
-    static func summarizeInvocation(toolName: String, arguments: [String: OpenClawJSONValue]) -> String {
+    nonisolated static func summarizeInvocation(toolName: String, arguments: [String: OpenClawJSONValue]) -> String {
         let normalized = normalizeToolName(toolName)
         switch normalized {
         case "update_photo_culling":
@@ -1622,19 +1622,19 @@ final class OpenClawToolRegistry {
         return nil
     }
 
-    private static func strProp(_ description: String) -> OpenClawJSONValue {
+    nonisolated private static func strProp(_ description: String) -> OpenClawJSONValue {
         .object(["type": .string("string"), "description": .string(description)])
     }
 
-    private static func intProp(_ description: String) -> OpenClawJSONValue {
+    nonisolated private static func intProp(_ description: String) -> OpenClawJSONValue {
         .object(["type": .string("integer"), "description": .string(description)])
     }
 
-    private static func numProp(_ description: String) -> OpenClawJSONValue {
+    nonisolated private static func numProp(_ description: String) -> OpenClawJSONValue {
         .object(["type": .string("number"), "description": .string(description)])
     }
 
-    private static func boolProp(_ description: String) -> OpenClawJSONValue {
+    nonisolated private static func boolProp(_ description: String) -> OpenClawJSONValue {
         .object(["type": .string("boolean"), "description": .string(description)])
     }
 

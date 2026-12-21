@@ -174,10 +174,14 @@ final class OpenClawManager: ObservableObject {
         return "Offline"
     }
 
+    private final class WeakManagerBox: @unchecked Sendable {
+        weak var value: OpenClawManager?
+    }
+
     init(
         storageURL: URL? = nil,
         identity: OpenClawDeviceIdentity? = nil,
-        toolRegistry: OpenClawToolRegistry = .live,
+        toolRegistry: OpenClawToolRegistry? = nil,
         operatorTransportFactory: @escaping @Sendable () -> OpenClawWebSocketTransport = { URLSessionWebSocketTransport() },
         nodeTransportFactory: @escaping @Sendable () -> OpenClawWebSocketTransport = { URLSessionWebSocketTransport() },
         sharedTokenProvider: @escaping @Sendable () -> String = { OpenClawSecretStore.gatewayToken() },
@@ -198,7 +202,7 @@ final class OpenClawManager: ObservableObject {
 
         let resolvedIdentity = identity ?? OpenClawDeviceIdentity.loadOrCreate()
         self.identity = resolvedIdentity
-        self.toolRegistry = toolRegistry
+        self.toolRegistry = toolRegistry ?? .live
         self.sharedTokenProvider = sharedTokenProvider
         self.cachedOperatorTokenProvider = cachedOperatorTokenProvider
         self.cachedNodeTokenProvider = cachedNodeTokenProvider
@@ -228,30 +232,31 @@ final class OpenClawManager: ObservableObject {
             transportFactory: nodeTransportFactory
         )
 
-        var managerRef: OpenClawManager?
+        let box = WeakManagerBox()
         self.mcpServer = OpenClawMCPServer(
             bearerTokenProvider: localMCPTokenProvider,
             toolListHandler: {
                 await MainActor.run {
-                    guard let mgr = managerRef else { return [] }
+                    guard let mgr = box.value else { return [] }
                     return OpenClawToolRegistry.mcpToolDefinitions(for: mgr.permissions)
                 }
             },
             toolCallHandler: { name, args in
-                guard let mgr = managerRef else {
+                let mgr = await MainActor.run { box.value }
+                guard let mgr else {
                     return .error("OpenClaw manager unavailable.")
                 }
                 return await mgr.invokeToolFromExternal(source: .localMCP, toolName: name, arguments: args)
             },
             stateHandler: { running, port, error in
                 Task { @MainActor in
-                    managerRef?.localMCPRunning = running
-                    managerRef?.localMCPActivePort = port
-                    managerRef?.localMCPError = error
+                    box.value?.localMCPRunning = running
+                    box.value?.localMCPActivePort = port
+                    box.value?.localMCPError = error
                 }
             }
         )
-        managerRef = self
+        box.value = self
 
         loadState()
         self.activeSessionKey = {
@@ -800,8 +805,10 @@ final class OpenClawManager: ObservableObject {
     // MARK: - Gateway Event Handlers
 
     private func configureClientCallbacks() {
-        Task {
-            await operatorClient.setCallbacks(
+        let opClient = operatorClient
+        let ndClient = nodeClient
+        Task { [weak self] in
+            await opClient.setCallbacks(
                 onStateChange: { [weak self] state in
                     Task { @MainActor in self?.operatorState = state }
                 },
@@ -821,7 +828,7 @@ final class OpenClawManager: ObservableObject {
                 }
             )
 
-            await nodeClient.setCallbacks(
+            await ndClient.setCallbacks(
                 onStateChange: { [weak self] state in
                     Task { @MainActor in self?.nodeState = state }
                 },
