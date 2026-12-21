@@ -65,6 +65,7 @@ enum WorkflowStepKind: String, CaseIterable, Codable, Identifiable, Sendable {
     case writeMetadata
     case backup
     case notify
+    case openClaw
 
     var id: String { rawValue }
 
@@ -80,6 +81,7 @@ enum WorkflowStepKind: String, CaseIterable, Codable, Identifiable, Sendable {
         case .writeMetadata: return "Write XMP / Tags"
         case .backup: return "Back Up"
         case .notify: return "Notify"
+        case .openClaw: return "OpenClaw Agent"
         }
     }
 
@@ -95,6 +97,7 @@ enum WorkflowStepKind: String, CaseIterable, Codable, Identifiable, Sendable {
         case .writeMetadata: return "tag"
         case .backup: return "externaldrive.badge.checkmark"
         case .notify: return "bell.badge"
+        case .openClaw: return "sparkles.rectangle.stack"
         }
     }
 
@@ -110,6 +113,7 @@ enum WorkflowStepKind: String, CaseIterable, Codable, Identifiable, Sendable {
         case .writeMetadata: return .writeMetadata(WorkflowMetadataConfig())
         case .backup: return .backup(WorkflowBackupConfig(target: .preset(presetID: UUID(), presetName: "Select Backup Preset")))
         case .notify: return .notify(WorkflowNotifyConfig())
+        case .openClaw: return .openClaw(WorkflowOpenClawConfig())
         }
     }
 }
@@ -317,6 +321,31 @@ struct WorkflowNotifyConfig: Codable, Equatable, Hashable, Sendable {
     var messageTemplate: String = "Finished {workflow}: {count} item(s) exported ({errors} error(s))."
 }
 
+enum WorkflowOpenClawExecutionMode: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
+    case batchSummary
+    case perItem
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .batchSummary: return "Batch Summary"
+        case .perItem: return "Per Item"
+        }
+    }
+}
+
+struct WorkflowOpenClawConfig: Codable, Equatable, Hashable, Sendable {
+    var promptTemplate: String = "Review these {count} photos from {workflow} ({event} / {session}) and suggest keeper ratings and follow-up actions."
+    var sessionKeyOverride: String = ""
+    var executionMode: WorkflowOpenClawExecutionMode = .batchSummary
+    var attachThumbnails: Bool = true
+    var maxAttachedThumbnails: Int = 4
+    var waitForReply: Bool = false
+    var timeoutSeconds: Int = 45
+    var failWorkflowIfOffline: Bool = false
+}
+
 enum WorkflowStepConfig: Codable, Equatable, Hashable, Sendable {
     case filter(WorkflowFilterConfig)
     case denoise(WorkflowDenoiseConfig)
@@ -328,6 +357,7 @@ enum WorkflowStepConfig: Codable, Equatable, Hashable, Sendable {
     case writeMetadata(WorkflowMetadataConfig)
     case backup(WorkflowBackupConfig)
     case notify(WorkflowNotifyConfig)
+    case openClaw(WorkflowOpenClawConfig)
 
     var kind: WorkflowStepKind {
         switch self {
@@ -341,6 +371,7 @@ enum WorkflowStepConfig: Codable, Equatable, Hashable, Sendable {
         case .writeMetadata: return .writeMetadata
         case .backup: return .backup
         case .notify: return .notify
+        case .openClaw: return .openClaw
         }
     }
 
@@ -401,6 +432,11 @@ enum WorkflowStepConfig: Codable, Equatable, Hashable, Sendable {
 
         case .notify(let cfg):
             return cfg.title
+
+        case .openClaw(let cfg):
+            let session = cfg.sessionKeyOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sessionText = session.isEmpty ? "default" : session
+            return "\(cfg.executionMode.title) · \(sessionText)"
         }
     }
 }

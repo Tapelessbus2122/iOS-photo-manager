@@ -1334,6 +1334,62 @@ struct PhotoReviewView: View {
             }
             .buttonStyle(.plain)
 
+            Button {
+                let openClaw = OpenClawManager.shared
+                let media = openClaw.currentMediaConfig()
+                var attachments: [OpenClawAttachmentDraft] = []
+                if let img = displayedImage ?? baseImage,
+                   let encoded = OpenClawMediaHelper.prepareJPEGAttachment(
+                       from: img,
+                       fileName: item.name,
+                       maxLongEdge: media.maxLongEdge,
+                       quality: media.jpegQuality,
+                       maxDecodedBytes: media.maxDecodedBytes,
+                       stripGPS: media.stripGPS
+                   ) {
+                    attachments.append(OpenClawAttachmentDraft(
+                        fileName: encoded.fileName,
+                        jpegData: encoded.data,
+                        width: encoded.width,
+                        height: encoded.height
+                    ))
+                }
+                var detail: [String: String] = [
+                    "file": item.name,
+                    "rating": "\(annotation.rating)",
+                    "rejected": annotation.rejected ? "true" : "false"
+                ]
+                var summaryParts = ["\(item.name) (\(annotation.rating)★\(annotation.rejected ? ", rejected" : ""))"]
+                if let focusResult {
+                    detail["focusScore"] = String(format: "%.1f", focusResult.sharpnessScore)
+                    summaryParts.append(String(format: "sharpness %.0f", focusResult.sharpnessScore))
+                }
+                if let panCheckResult {
+                    detail["panCheckVerdict"] = panCheckResult.verdict.title
+                    summaryParts.append("pan check: \(panCheckResult.verdict.title) (subject \(Int(panCheckResult.subjectScore.rounded())) vs BG \(Int(panCheckResult.backgroundScore.rounded())))")
+                }
+                let context = OpenClawContextDraft(
+                    title: item.name,
+                    summary: summaryParts.joined(separator: " · "),
+                    page: "Photo Review",
+                    detail: detail
+                )
+                openClaw.presentChat(
+                    prompt: "Review \(item.name) for sharpness, panning quality, and keeper rating.",
+                    attachments: attachments,
+                    context: context
+                )
+            } label: {
+                Label("Ask OpenClaw", systemImage: "sparkles")
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Theme.accent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(Theme.surfaceRaised))
+                    .overlay(Capsule().strokeBorder(Theme.accent.opacity(0.35), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+
             if onAutoAdvanceAfterCull != nil {
                 Button {
                     cullingPrefs.autoAdvanceAfterCull.toggle()

@@ -129,6 +129,37 @@ struct GearPlannerView: View {
                     } label: {
                         Label("Field Calculators", systemImage: "camera.aperture")
                     }
+                    Button {
+                        let lowPower = gearPlanner.inventory
+                            .filter(\.isTrackablePowerItem)
+                            .flatMap { item in
+                                item.resolvedBatteryUnits.filter { $0.chargePercent < 50 }.map { "\(item.name) (\($0.label): \($0.chargePercent)%)" }
+                            }
+                        let activeList = gearPlanner.lists.first
+                        let listSummary: String
+                        if let list = activeList {
+                            let report = GearKitAnalyzer.analyze(list: list, inventory: gearPlanner.inventory)
+                            listSummary = "List “\(list.title)”: \(list.entries.count) items, \(report.criticalCount) critical, \(report.warningCount) warnings."
+                        } else {
+                            listSummary = "\(gearPlanner.inventory.count) inventory item(s), no packing lists yet."
+                        }
+                        let batterySummary = lowPower.isEmpty ? "All tracked batteries >=50%." : "Low: \(lowPower.joined(separator: ", "))."
+                        OpenClawManager.shared.presentChat(
+                            prompt: "Audit my gear kit, flag missing essentials or charger/power gaps, and review battery readiness.",
+                            context: OpenClawContextDraft(
+                                title: activeList?.title ?? "Gear Locker Audit",
+                                summary: "\(listSummary) \(batterySummary)",
+                                page: "Gear Planner",
+                                detail: [
+                                    "inventoryCount": "\(gearPlanner.inventory.count)",
+                                    "listsCount": "\(gearPlanner.lists.count)",
+                                    "lowPowerCount": "\(lowPower.count)"
+                                ]
+                            )
+                        )
+                    } label: {
+                        Label("Ask OpenClaw to Audit Kit", systemImage: "sparkles")
+                    }
                     Divider()
                     Button {
                         exportPlanner()
@@ -933,6 +964,35 @@ struct GearPackingChecklistDetailView: View {
                                 showFieldCalculators = true
                             } label: {
                                 Label("Field Calculators", systemImage: "camera.aperture")
+                            }
+                            Button {
+                                let report = GearKitAnalyzer.analyze(list: list, inventory: gearPlanner.inventory)
+                                let packedCount = list.entries.filter(\.isPacked).count
+                                let issuePreview = report.issues.prefix(5).map { "\($0.severity.rawValue.uppercased()): \($0.title)" }.joined(separator: "; ")
+                                let lowPower = gearPlanner.inventory
+                                    .filter(\.isTrackablePowerItem)
+                                    .flatMap { item in
+                                        item.resolvedBatteryUnits.filter { $0.chargePercent < 50 }.map { "\(item.name) (\($0.label): \($0.chargePercent)%)" }
+                                    }
+                                var summary = "\(packedCount)/\(list.entries.count) packed · \(report.criticalCount) critical, \(report.warningCount) warnings."
+                                if !issuePreview.isEmpty { summary += " Issues: \(issuePreview)." }
+                                if !lowPower.isEmpty { summary += " Low batteries: \(lowPower.joined(separator: ", "))." }
+                                OpenClawManager.shared.presentChat(
+                                    prompt: "Audit my packing list “\(list.title)” for missing items, charger/power adequacy, and weight/compatibility issues.",
+                                    context: OpenClawContextDraft(
+                                        title: list.title,
+                                        summary: summary,
+                                        page: "Packing List",
+                                        detail: [
+                                            "listId": list.id.uuidString,
+                                            "packed": "\(packedCount)/\(list.entries.count)",
+                                            "critical": "\(report.criticalCount)",
+                                            "warnings": "\(report.warningCount)"
+                                        ]
+                                    )
+                                )
+                            } label: {
+                                Label("Ask OpenClaw to Audit Kit", systemImage: "sparkles")
                             }
                             Button {
                                 showShare = true

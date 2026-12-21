@@ -12,6 +12,7 @@ final class AppNavigationState: ObservableObject {
     @Published var showJobsCenter = false
     @Published var showWorkflows = false
     @Published var showCatalogSync = false
+    @Published var showOpenClaw = false
 
     private static let supportedImageExtensions: Set<String> = [
         "DNG", "CR2", "CR3", "NEF", "ARW", "RAF", "ORF", "RW2",
@@ -28,6 +29,8 @@ final class AppNavigationState: ObservableObject {
                 showWorkflows = true
             case "sync":
                 showCatalogSync = true
+            case "openclaw":
+                showOpenClaw = true
             default:
                 showJobsCenter = true
             }

@@ -120,6 +120,25 @@ struct AppSettingsView: View {
                 Text("Optional low-power Sony ingest through the Android companion. Automatic refresh and bounded health recovery run only while PhotoForge is open and enabled for a server; Manual Refresh Only disables scheduled checks and automatic recovery. Quiet alerts mean check camera/Android, not confirmed disconnection. Originals import only when selected or included in 4★+ keepers.")
             }
 
+            Section {
+                Button {
+                    AppNavigationState.shared.showOpenClaw = true
+                } label: {
+                    HStack {
+                        Label("OpenClaw Hub", systemImage: "sparkles")
+                        Spacer()
+                        Text(OpenClawManager.shared.statusSummary)
+                            .font(.system(size: 12, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(1)
+                    }
+                }
+            } header: {
+                Text("OpenClaw Agent")
+            } footer: {
+                Text("Connect PhotoForge to your OpenClaw Gateway on LAN or VPN for bidirectional chat, node tools, optional local MCP, permissions, and workflow steps.")
+            }
+
             Section("Storage") {
                 NavigationLink {
                     StorageBreakdownView()
@@ -489,9 +508,42 @@ struct AppSettingsView: View {
 struct AppSettingsToolbar: ToolbarContent {
     @ObservedObject private var jobManager = JobManager.shared
     @ObservedObject private var navigation = AppNavigationState.shared
+    @ObservedObject private var openClaw = OpenClawManager.shared
+
+    private var openClawDotColor: Color {
+        switch openClaw.statusTone {
+        case .connected: return .green
+        case .warning: return .orange
+        case .offline: return .gray.opacity(0.65)
+        }
+    }
 
     var body: some ToolbarContent {
         ToolbarItemGroup(placement: .topBarTrailing) {
+            Button {
+                navigation.showOpenClaw = true
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "sparkles")
+                    if openClaw.pendingApprovalCount > 0 {
+                        Text("\(min(openClaw.pendingApprovalCount, 99))")
+                            .font(.system(size: 9, weight: .bold, design: .rounded))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.orange))
+                            .offset(x: 6, y: -5)
+                    } else {
+                        Circle()
+                            .fill(openClawDotColor)
+                            .frame(width: 7, height: 7)
+                            .overlay(Circle().strokeBorder(Color.black.opacity(0.55), lineWidth: 1))
+                            .offset(x: 4, y: -3)
+                    }
+                }
+            }
+            .accessibilityLabel("OpenClaw Agent")
+
             Button {
                 navigation.showJobsCenter = true
             } label: {

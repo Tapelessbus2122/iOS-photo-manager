@@ -64,10 +64,13 @@ targets:
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         NSCameraUsageDescription: PhotoForge uses the camera only to scan pairing QR codes when linking your iPhone and iPad for Catalog Sync.
-        NSLocalNetworkUsageDescription: PhotoForge uses the local network for SMB, FTP, SFTP, and WebDAV NAS transfers, receiving live photos from cameras over FTP, and syncing your catalog with your iPad or iPhone.
+        NSLocalNetworkUsageDescription: PhotoForge uses the local network for SMB, FTP, SFTP, and WebDAV NAS transfers, receiving live photos from cameras over FTP, syncing your catalog with your iPad or iPhone, and connecting to your OpenClaw Gateway or optional local MCP server.
         NSPhotoLibraryAddUsageDescription: PhotoForge can save exported DNG files, graded photos, and video frame grabs to your photo library.
         NSPhotoLibraryUsageDescription: PhotoForge can import RAW photos and videos from your photo library.
         NSLocationWhenInUseUsageDescription: PhotoForge uses your location only when you tap Use My Location in the Sun & Light Planner to calculate local sun and moon angles.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSAllowsArbitraryLoads: true
         UIBackgroundModes:
           - processing
         BGTaskSchedulerPermittedIdentifiers:
@@ -75,6 +78,7 @@ targets:
         NSBonjourServices:
           - "_photoforge-sync._tcp"
           - "_ftp._tcp"
+          - "_openclaw-gw._tcp"
         NSSupportsLiveActivities: true
         CFBundleURLTypes:
           - CFBundleURLName: com.tapelessbus.photoforge

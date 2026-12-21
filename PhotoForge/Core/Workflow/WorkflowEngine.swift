@@ -485,6 +485,8 @@ final class WorkflowEngine: ObservableObject {
             switch $0.step {
             case .filter, .denoise, .adjustments, .watermark, .export, .rename, .save, .writeMetadata:
                 return true
+            case .openClaw(let cfg):
+                return cfg.executionMode == .perItem
             case .backup, .notify:
                 return false
             }
@@ -521,6 +523,7 @@ final class WorkflowEngine: ObservableObject {
         }
 
         let totalInputs = max(1, inputURLs.count)
+        var processedImageURLs: [URL] = []
 
         if hasPerItemNodes && !inputURLs.isEmpty {
             for (offset, sourceURL) in effectiveInputs.enumerated() {
@@ -536,6 +539,7 @@ final class WorkflowEngine: ObservableObject {
                 }
 
                 let overallIndex = checkpoint.completedInputPaths.count + offset
+                processedImageURLs.append(sourceURL)
                 await jobContext?.updateProgress(
                     Double(overallIndex) / Double(totalInputs),
                     overallIndex,
@@ -574,11 +578,16 @@ final class WorkflowEngine: ObservableObject {
                             case .backup, .notify:
                                 outgoingPackets.append(packet)
 
+                            case .openClaw(let cfg) where cfg.executionMode == .batchSummary:
+                                outgoingPackets.append(packet)
+
                             default:
                                 let (nextPacket, stepTemps, stepErrors, stepExports) = await executeItemStep(
                                     node: node,
                                     packet: packet,
                                     sequenceNumber: overallIndex + 1,
+                                    workflowName: workflow.name,
+                                    totalCount: inputURLs.count,
                                     jobContext: jobContext,
                                     overlayAnnotations: &overlayAnnotations,
                                     pendingAnnotationUpdates: &pendingAnnotationUpdates
@@ -629,9 +638,11 @@ final class WorkflowEngine: ObservableObject {
                 )
             }
             flushPendingAnnotations()
+        } else {
+            processedImageURLs = effectiveInputs
         }
 
-        // Run graph-level global steps (`.backup`, `.notify`) after item branches finish
+        // Run graph-level global steps (`.backup`, `.notify`, batch `.openClaw`) after item branches finish
         var attentionMessage: String?
         for node in enabledNodes {
             if Task.isCancelled || jobContext?.taskHandle.isCancelled == true {
@@ -663,6 +674,33 @@ final class WorkflowEngine: ObservableObject {
                     errorCount: checkpoint.errors.count
                 )
 
+            case .openClaw(let cfg) where cfg.executionMode == .batchSummary:
+                let itemCount = max(checkpoint.processedCount, processedImageURLs.count)
+                let rendered = Self.renderOpenClawPrompt(
+                    cfg.promptTemplate,
+                    workflowName: workflow.name,
+                    eventName: resolvedEvent?.name ?? "",
+                    sessionName: resolvedSession?.name ?? "",
+                    count: itemCount,
+                    errorCount: checkpoint.errors.count
+                )
+                let urls = cfg.attachThumbnails ? Array(processedImageURLs.prefix(max(0, min(8, cfg.maxAttachedThumbnails)))) : []
+                do {
+                    _ = try await OpenClawManager.shared.sendWorkflowPrompt(
+                        config: cfg,
+                        summaryText: rendered,
+                        imageURLs: urls
+                    )
+                } catch is CancellationError {
+                    return jobContext?.taskHandle.isExpired == true ? .interrupted : .cancelled
+                } catch {
+                    if cfg.failWorkflowIfOffline {
+                        checkpoint.errors.append("\(node.label): \(error.localizedDescription)")
+                    } else {
+                        AppDiagnostics.record("workflow.openclaw.skipped \(error.localizedDescription)")
+                    }
+                }
+
             default:
                 break
             }
@@ -684,6 +722,8 @@ final class WorkflowEngine: ObservableObject {
         node: WorkflowNode,
         packet: WorkflowBranchPacket,
         sequenceNumber: Int,
+        workflowName: String = "",
+        totalCount: Int = 1,
         jobContext: JobExecutionContext?,
         overlayAnnotations: inout [String: PhotoAnnotation],
         pendingAnnotationUpdates: inout [(item: RemoteItem, annotation: PhotoAnnotation)]
@@ -1090,6 +1130,35 @@ final class WorkflowEngine: ObservableObject {
                 errors.append("\(packet.sourceURL.lastPathComponent) XMP: \(error.localizedDescription)")
             }
 
+        case .openClaw(let cfg):
+            guard cfg.executionMode == .perItem else { break }
+            let rendered = Self.renderOpenClawPrompt(
+                cfg.promptTemplate,
+                workflowName: workflowName,
+                eventName: packet.eventName,
+                sessionName: packet.sessionName,
+                count: totalCount,
+                errorCount: errors.count,
+                fileName: packet.sourceURL.lastPathComponent,
+                carNumber: packet.renameTokens.carNumber,
+                driver: packet.renameTokens.driver,
+                rating: packet.rating
+            )
+            let urls = cfg.attachThumbnails ? [packet.workingURL] : []
+            do {
+                _ = try await OpenClawManager.shared.sendWorkflowPrompt(
+                    config: cfg,
+                    summaryText: rendered,
+                    imageURLs: urls
+                )
+            } catch {
+                if cfg.failWorkflowIfOffline {
+                    errors.append("\(packet.sourceURL.lastPathComponent) OpenClaw: \(error.localizedDescription)")
+                } else {
+                    AppDiagnostics.record("workflow.openclaw.item.skipped \(error.localizedDescription)")
+                }
+            }
+
         case .backup, .notify:
             break
         }
@@ -1279,10 +1348,36 @@ final class WorkflowEngine: ObservableObject {
                         return false
                     }
                 }
+            case .openClaw:
+                return true
             default:
                 return false
             }
         }
+    }
+
+    private static func renderOpenClawPrompt(
+        _ template: String,
+        workflowName: String,
+        eventName: String,
+        sessionName: String,
+        count: Int,
+        errorCount: Int,
+        fileName: String = "",
+        carNumber: String = "",
+        driver: String = "",
+        rating: Int = 0
+    ) -> String {
+        template
+            .replacingOccurrences(of: "{workflow}", with: workflowName)
+            .replacingOccurrences(of: "{event}", with: eventName.isEmpty ? "Unassigned Event" : eventName)
+            .replacingOccurrences(of: "{session}", with: sessionName.isEmpty ? "Unassigned Session" : sessionName)
+            .replacingOccurrences(of: "{count}", with: String(count))
+            .replacingOccurrences(of: "{errors}", with: String(errorCount))
+            .replacingOccurrences(of: "{file}", with: fileName)
+            .replacingOccurrences(of: "{car}", with: carNumber)
+            .replacingOccurrences(of: "{driver}", with: driver)
+            .replacingOccurrences(of: "{rating}", with: String(rating))
     }
 
     private static func buildXMPSidecarData(
@@ -1767,6 +1862,19 @@ final class WorkflowEngine: ObservableObject {
                         stepKind: node.step.kind.title,
                         status: .simulated,
                         detail: "Would send notification “\(cfg.title)” — skipped in dry-run."
+                    ))
+                    outgoingPackets.append(next)
+
+                case .openClaw(let cfg):
+                    let sessionLabel = cfg.sessionKeyOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let session = sessionLabel.isEmpty ? "default" : sessionLabel
+                    let attachInfo = cfg.attachThumbnails ? "up to \(cfg.maxAttachedThumbnails) preview(s)" : "no previews"
+                    traces.append(WorkflowDryRunStepTrace(
+                        nodeID: node.id,
+                        label: node.label,
+                        stepKind: node.step.kind.title,
+                        status: .simulated,
+                        detail: "Would send \(cfg.executionMode.title) prompt to OpenClaw session “\(session)” (\(attachInfo)) — skipped in dry-run."
                     ))
                     outgoingPackets.append(next)
                 }

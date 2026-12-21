@@ -377,6 +377,31 @@ struct MotorsportView: View {
                         }
                     }
                     Divider()
+                    Button {
+                        let eventName = library.selectedEvent?.name ?? "No Event"
+                        let sessionName = library.selectedSession?.name ?? "No Session"
+                        let coverage = library.entryCoverage(allSessionsInEvent: true)
+                        let summary = "Event: \(eventName) · Session: \(sessionName) · \(library.photos.count) photos · Coverage: \(coverage.coveredCount)/\(coverage.activeEntries.count) covered, \(coverage.needsKeeperCount) need keeper, \(coverage.missingCount) missing."
+                        OpenClawManager.shared.presentChat(
+                            prompt: "Review my current Motorsport session (\(eventName) / \(sessionName)), highlight missing or weak car coverage, and suggest next culling steps.",
+                            context: OpenClawContextDraft(
+                                title: "\(eventName) · \(sessionName)",
+                                summary: summary,
+                                page: "Motorsport",
+                                detail: [
+                                    "event": eventName,
+                                    "session": sessionName,
+                                    "photoCount": "\(library.photos.count)",
+                                    "covered": "\(coverage.coveredCount)",
+                                    "needsKeeper": "\(coverage.needsKeeperCount)",
+                                    "missing": "\(coverage.missingCount)"
+                                ]
+                            )
+                        )
+                    } label: {
+                        Label("Ask OpenClaw About Session", systemImage: "sparkles")
+                    }
+                    Divider()
                     Toggle(isOn: $pairingPrefs.groupRawCompanionPairs) {
                         Label("Group RAW + JPEG/HEIF", systemImage: "square.stack")
                     }
@@ -2185,6 +2210,53 @@ private struct MotorsportSinglePhotoView: View {
                                             .padding(.vertical, 6)
                                             .background(Capsule().fill(cullingPrefs.autoAdvanceAfterCull ? Theme.accentSoft : Theme.surfaceRaised))
                                             .overlay(Capsule().strokeBorder(cullingPrefs.autoAdvanceAfterCull ? Theme.accent.opacity(0.55) : Color.white.opacity(0.06), lineWidth: 1))
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button {
+                                        let openClaw = OpenClawManager.shared
+                                        let media = openClaw.currentMediaConfig()
+                                        var attachments: [OpenClawAttachmentDraft] = []
+                                        if let encoded = OpenClawMediaHelper.prepareJPEGAttachment(
+                                            from: photo.url,
+                                            maxLongEdge: media.maxLongEdge,
+                                            quality: media.jpegQuality,
+                                            maxDecodedBytes: media.maxDecodedBytes,
+                                            stripGPS: media.stripGPS
+                                        ) {
+                                            attachments.append(OpenClawAttachmentDraft(
+                                                fileName: encoded.fileName,
+                                                jpegData: encoded.data,
+                                                width: encoded.width,
+                                                height: encoded.height
+                                            ))
+                                        }
+                                        let car = photo.metadata.carNumber.isEmpty ? "Unknown car" : "#\(photo.metadata.carNumber)"
+                                        let driver = photo.metadata.driver.isEmpty ? "" : " · \(photo.metadata.driver)"
+                                        openClaw.presentChat(
+                                            prompt: "Review \(photo.url.lastPathComponent) (\(car)\(driver)) for panning sharpness and keeper rating.",
+                                            attachments: attachments,
+                                            context: OpenClawContextDraft(
+                                                title: photo.url.lastPathComponent,
+                                                summary: "\(car)\(driver) · \(photo.metadata.rating)★\(photo.metadata.rejected ? " · rejected" : "")",
+                                                page: "Motorsport Viewer",
+                                                detail: [
+                                                    "file": photo.url.lastPathComponent,
+                                                    "carNumber": photo.metadata.carNumber,
+                                                    "driver": photo.metadata.driver,
+                                                    "rating": "\(photo.metadata.rating)",
+                                                    "rejected": photo.metadata.rejected ? "true" : "false"
+                                                ]
+                                            )
+                                        )
+                                    } label: {
+                                        Label("Ask OpenClaw", systemImage: "sparkles")
+                                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                            .foregroundStyle(Theme.accent)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(Capsule().fill(Theme.surfaceRaised))
+                                            .overlay(Capsule().strokeBorder(Theme.accent.opacity(0.35), lineWidth: 1))
                                     }
                                     .buttonStyle(.plain)
                                 }
