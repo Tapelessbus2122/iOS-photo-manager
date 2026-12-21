@@ -267,7 +267,7 @@ actor OpenClawGatewayClient {
             guard gen == connectionGeneration else { return }
             teardownSocket()
             updateState(.error(error.localizedDescription))
-            scheduleReconnectIfNeeded(gen: gen)
+            scheduleReconnectIfNeeded(gen: connectionGeneration)
             return
         }
 
@@ -350,7 +350,7 @@ actor OpenClawGatewayClient {
             }
             teardownSocket()
             updateState(.error(error.localizedDescription))
-            scheduleReconnectIfNeeded(gen: gen)
+            scheduleReconnectIfNeeded(gen: connectionGeneration)
         } catch {
             guard gen == connectionGeneration else { return }
             if isPairingErrorMessage(error.localizedDescription) {
@@ -361,7 +361,7 @@ actor OpenClawGatewayClient {
             }
             teardownSocket()
             updateState(.error(error.localizedDescription))
-            scheduleReconnectIfNeeded(gen: gen)
+            scheduleReconnectIfNeeded(gen: connectionGeneration)
         }
     }
 
@@ -385,11 +385,11 @@ actor OpenClawGatewayClient {
         while !Task.isCancelled && generation == connectionGeneration {
             do {
                 let text = try await transport.receiveText()
-                guard generation == connectionGeneration else { return }
+                guard !Task.isCancelled && generation == connectionGeneration else { return }
                 lastInboundAt = Date()
                 handleFrameText(text)
             } catch {
-                guard generation == connectionGeneration else { return }
+                guard !Task.isCancelled && generation == connectionGeneration else { return }
                 let msg = error.localizedDescription
                 let wasConnected = isConnected
                 teardownSocket()
@@ -398,7 +398,7 @@ actor OpenClawGatewayClient {
                     updateState(.pairingRequired(deviceID: identity.deviceID, message: msg))
                 } else if shouldReconnect {
                     updateState(.error(wasConnected ? "Connection lost: \(msg)" : msg))
-                    scheduleReconnectIfNeeded(gen: generation)
+                    scheduleReconnectIfNeeded(gen: connectionGeneration)
                 } else {
                     updateState(.disconnected)
                 }
@@ -494,7 +494,7 @@ actor OpenClawGatewayClient {
         guard generation == connectionGeneration else { return }
         teardownSocket()
         updateState(.error("Connection timed out (no heartbeat from Gateway)."))
-        scheduleReconnectIfNeeded(gen: generation)
+        scheduleReconnectIfNeeded(gen: connectionGeneration)
     }
 
     private func scheduleReconnectIfNeeded(gen: UInt64) {
@@ -517,6 +517,7 @@ actor OpenClawGatewayClient {
     }
 
     private func teardownSocket() {
+        connectionGeneration &+= 1
         isConnected = false
         receiveTask?.cancel()
         receiveTask = nil
