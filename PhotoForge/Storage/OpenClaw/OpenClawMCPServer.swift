@@ -219,7 +219,7 @@ final class OpenClawMCPServer: @unchecked Sendable {
                 ]),
                 "serverInfo": .object([
                     "name": .string("PhotoForge"),
-                    "version": .string("1.19.1")
+                    "version": .string(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.0")
                 ])
             ])
             return .json(200, reason: "OK", object: jsonRPCResult(id: id ?? .null, result: result), sessionID: newSessionID)

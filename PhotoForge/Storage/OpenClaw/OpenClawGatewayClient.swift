@@ -182,7 +182,7 @@ actor OpenClawGatewayClient {
         identity: OpenClawDeviceIdentity,
         platform: String = "ios",
         deviceFamily: String,
-        appVersion: String = "1.19.1",
+        appVersion: String = "2.0.0",
         transportFactory: @escaping @Sendable () -> OpenClawWebSocketTransport = { URLSessionWebSocketTransport() }
     ) {
         self.role = role

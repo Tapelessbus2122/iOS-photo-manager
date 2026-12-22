@@ -210,7 +210,7 @@ final class OpenClawManager: ObservableObject {
         self.onDeviceTokenStore = onDeviceTokenStore
 
         let family = OpenClawDeviceIdentity.currentDeviceFamily()
-        let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.19.1"
+        let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.0"
 
         self.config = OpenClawConnectionConfig()
         self.permissions = OpenClawPermissionConfig()
