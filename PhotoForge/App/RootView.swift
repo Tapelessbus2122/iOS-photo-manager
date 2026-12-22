@@ -10,6 +10,7 @@ struct RootView: View {
     @EnvironmentObject private var navigation: AppNavigationState
     @ObservedObject private var jobManager = JobManager.shared
     @ObservedObject private var shootHealth = ShootHealthMonitor.shared
+    @ObservedObject private var openClaw = OpenClawManager.shared
 
     enum Tab: Hashable {
         case files
@@ -75,6 +76,40 @@ struct RootView: View {
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             VStack(spacing: 0) {
+                if let approval = openClaw.pendingApprovals.first {
+                    HStack(spacing: 8) {
+                        Image(systemName: "sparkles")
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("OpenClaw Requests Approval")
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .foregroundStyle(Theme.textPrimary)
+                            Text(approval.summary)
+                                .font(.system(size: 11, design: .rounded))
+                                .foregroundStyle(Theme.textSecondary)
+                                .lineLimit(2)
+                        }
+                        Spacer()
+                        Button("Approve") {
+                            openClaw.resolveApproval(id: approval.id, approved: true)
+                        }
+                        .font(.system(size: 12, weight: .bold, design: .rounded))
+                        .foregroundStyle(.green)
+                        Button("Deny") {
+                            openClaw.resolveApproval(id: approval.id, approved: false)
+                        }
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.red)
+                        Button("Details") {
+                            navigation.showOpenClaw = true
+                        }
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .foregroundStyle(Theme.textSecondary)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(Theme.surfaceRaised)
+                }
                 if let issue = shootHealth.activeAlert {
                     HStack(spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill")
@@ -213,11 +248,14 @@ struct RootView: View {
             ConditionMonitor.shared.setScenePhase(scenePhase)
             AndroidPreviewAutoRefreshController.shared.setApplicationActive(scenePhase == .active)
             ShootHealthMonitor.shared.setApplicationActive(scenePhase == .active)
+            openClaw.handleScenePhase(scenePhase, hasActiveJobs: jobManager.records.contains(where: { $0.state.isActive }))
         }
         .onChange(of: scenePhase) { _, phase in
             ConditionMonitor.shared.setScenePhase(phase)
             AndroidPreviewAutoRefreshController.shared.setApplicationActive(phase == .active)
             ShootHealthMonitor.shared.setApplicationActive(phase == .active)
+            let hasActive = jobManager.records.contains(where: { $0.state.isActive })
+            openClaw.handleScenePhase(phase, hasActiveJobs: hasActive)
             if phase == .background {
                 CatalogSyncEngine.shared.flushPendingPersistence()
                 PhotoAnnotationStore.flushPendingPersistence()
@@ -229,6 +267,9 @@ struct RootView: View {
                     ServerStore.shared.disconnectIdleConnections()
                 }
             }
+        }
+        .onChange(of: jobManager.activeBadgeCount) { _, _ in
+            openClaw.recheckBackgroundPolicy(hasActiveJobs: jobManager.records.contains(where: { $0.state.isActive }))
         }
         .sheet(isPresented: $navigation.showJobsCenter) {
             JobsCenterView()
@@ -242,6 +283,9 @@ struct RootView: View {
             NavigationStack {
                 CatalogSyncView()
             }
+        }
+        .sheet(isPresented: $navigation.showOpenClaw) {
+            OpenClawHubView()
         }
     }
 

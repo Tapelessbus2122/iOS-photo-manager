@@ -319,9 +319,15 @@ private enum DatabaseSeriesFilter: Identifiable {
             ]
         case .power:
             return [
-                .all, .powerBanks, .cameraBatteries, .chargers, .ganChargers, .vMountPower,
+                .all, .powerBanks, .cameraBatteries, .vMountPower,
                 .ankerPower, .ugreenPower, .nitecorePower, .shargePower, .xiaomiPower,
-                .smallRigPower, .tiltaPower, .applePower, .djiPower, .sonyPower
+                .smallRigPower, .djiPower, .sonyPower
+            ]
+        case .chargers:
+            return [
+                .all, .chargers, .ganChargers,
+                .ankerPower, .ugreenPower, .smallRigPower, .sonyPower, .applePower,
+                .tiltaPower, .nitecorePower, .shargePower, .xiaomiPower, .djiPower
             ]
         case .storage:
             return [

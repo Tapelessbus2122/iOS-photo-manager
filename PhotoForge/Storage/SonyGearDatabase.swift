@@ -161,7 +161,7 @@ enum SonyGearDatabase {
             name: name,
             modelCode: modelCode,
             series: "Chargers",
-            category: .power,
+            category: .chargers,
             defaultQuantity: 1,
             weightGrams: weightGrams,
             notes: notes,

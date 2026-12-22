@@ -13,6 +13,7 @@ struct PhotoForgeApp: App {
     @StateObject private var navigation = AppNavigationState.shared
     @StateObject private var jobManager = JobManager.shared
     @StateObject private var featureFlags = FeatureFlags.shared
+    @StateObject private var openClaw = OpenClawManager.shared
 
     init() {
         AppDiagnostics.record("app.started")
@@ -21,6 +22,7 @@ struct PhotoForgeApp: App {
         _ = FTPLiveIngestManager.shared
         _ = CatalogSyncEngine.shared
         _ = AndroidBridgeJobCoordinator.shared
+        OpenClawManager.shared.startIfAutoConnectEnabled()
     }
 
     var body: some Scene {
@@ -37,6 +39,7 @@ struct PhotoForgeApp: App {
                 .environmentObject(navigation)
                 .environmentObject(jobManager)
                 .environmentObject(featureFlags)
+                .environmentObject(openClaw)
                 .preferredColorScheme(.dark)
                 .tint(Theme.accent)
                 .onOpenURL { url in

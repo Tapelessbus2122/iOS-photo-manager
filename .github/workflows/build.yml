@@ -19,7 +19,7 @@ permissions:
   actions: read
 
 env:
-  VERSION: "1.19.1"
+  VERSION: "2.0.0"
 
 jobs:
   check:
@@ -347,10 +347,10 @@ jobs:
 
             **Install:** the IPA is not code signed. Sideload it with AltStore, Sideloadly or Xcode using your own Apple ID, or sign it with your team before installing. In LiveContainer, turn on "Fix File Picker" (and leave "(Legacy) Fix File Picker" off) in PhotoForge's settings so external drives can be added.
 
-            **What's new in v1.19.1**
-            - **Expanded Built-In Gear Database to 654 Items (+154 New Items):** Fills every gear category across Portable SSDs & Pro Card Readers (Samsung T7 Shield/T9, SanDisk Extreme/Pro V2, Lexar ARMOR 700/SL500/Pro Go, Crucial X9/X10 Pro, OWC Express 1M2/1M2 80G, ProGrade Digital USB4/3.2 & Angelbird readers), Weather Protection & Bags/Cases (Think Tank Hydrophobia & Airport International V3.0, Peak Design Shell/Everyday/Travel packs, Shimoda Action X, Lowepro, PGYTECH OneMo 2, Pelican Air/Protector), Lighting (Sony HVL-F60RM2/F46RM/F28RM, Godox V1Pro/V100/AD100Pro II/AD200Pro II/AD300Pro/X3-S/XProII-S, Profoto A10, Aputure/amaran/SmallRig/Zhiyun/Nanlite LEDs), Battery Chargers & Field Power (multi-bay camera chargers from SmallRig/Tilta/Nitecore/llano/ISDT/Sony/GoPro/Insta360, high-wattage GaN USB-C wall/desktop chargers from Anker/UGREEN/Apple/Sharge/Xiaomi, mini V-Mount batteries, and additional camera batteries), Gimbals & Pocket/360/Action Cameras (DJI RS 4/5 & Osmo Pocket 3/360, Zhiyun, FeiyuTech, Insta360 X4/X5/Ace Pro 2, GoPro HERO13), Additional Sony E-Mount Lenses (Viltrox, Samyang, ZEISS Batis, Laowa), Straps/Rigging/Cleaning Tools, and External Field Monitors & Wireless Video (Atomos, SmallHD, Portkeys, Hollyland Pyro).
-            - **New Quick-Filter Pills & Enhanced Spec Cards:** Added category sub-filters for Lighting, Weather & Protection, Drives & Readers (Portable SSDs vs. Card Readers), Power (Battery Chargers, GaN / Wall, V-Mount), Gimbals, 360 / Pocket cameras, new lens brands, Monitors, Wireless Video, Straps & Clips, Rigging & Tools, and Cleaning, plus improved spec chips and detail rows for charger ports, lighting interfaces, storage materials, and monitor displays.
-            - **Kit Analyzer & Power Tracker Compatibility:** Preserves all Gear Kit Intelligence and Power & Charge Tracker invariants (SSDs excluded from card-reader checks, GaN wall adapters excluded from battery-model filters and charge tracking, fixed-lens pocket/360 cameras exempt from interchangeable-mount checks) with 176 passing unit tests.
+            **What's new in v2.0.0**
+            - **Bidirectional OpenClaw Agent Integration:** Connects directly to an OpenClaw Gateway on your LAN or router VPN via native Gateway Protocol v4 WebSockets (`role: operator` for in-app chat and `role: node` for tool calls using Ed25519 V3 device auth), plus an optional local Streamable HTTP MCP server (`:18795` with Bearer auth). Includes a unified 22-tool registry across Motorsport & Culling, Gear Planner & Power, Workflows/Denoise/Files, and Backups/Sync (never exposing permanent file deletion or Keychain secrets), tiered permissions with a Read-Only kill switch, on-screen approval prompts and audit log, dedicated `photoforge` session with session/agent picker, GPS-stripped JPEG previews, configurable background power policy, a new **OpenClaw Agent** Workflow step, a 4-tab OpenClaw Hub, and contextual "Ask OpenClaw" actions across Photo Review, Motorsport, and Gear Planner.
+            - **Pan-Check Loupe:** Scores subject sharpness against directional background pan blur using a 2×2 gradient structure tensor (`Pan Keeper`, `Borderline`, `Static Sharp`, `Mushy · Reject`, `Missed · Reject`) with `S`/`M`/`L` sample boxes and keyboard shortcuts (`Shift+L`, `[`, `]`) across Photo Review, Motorsport Quick Review, and Photo Compare.
+            - **Dedicated Chargers & Adapters Section:** Promotes chargers and GaN/wall adapters to a top-level `Chargers & Adapters` gear category (26 items), automatically migrates legacy `.power` chargers on load/import/sync, and adds `Port Interface` filters, a dedicated charger spec editor, and airline Wh rule checks (190 passing unit tests).
 
             **Contents**
             - Batch RAW → 16-bit linear DNG denoise using TreeNetDenoise, Light, SuperLight and Heavy (Core ML, on-device)
@@ -418,5 +418,6 @@ jobs:
             - Expanded Built-In Gear Database to 456 items (+11 Xiaomi power banks, +22 SmallRig Sony/DJI camera cages, and Xiaomi/SmallRig quick-filter pills)
             - Vision subject-aware Burst Assist with Apply Picks & Undo, automatic ASC MHL v1.1 / CSV SHA-256 offload manifests & verifier, 500-item Built-In Gear Database (+tripods, lens filters, microphones), Sony MakerNote shutter-count telemetry, maintenance logs, printable Carnet / Insurance PDF export, and expanded Gear Kit Intelligence checks
             - Expanded Built-In Gear Database to 654 items (+154 items across portable SSDs, pro card readers, rain covers/bags/cases, flashes/LEDs, camera & GaN chargers, mini V-Mount & action batteries, gimbals, pocket/360/action cameras, Viltrox/Samyang/ZEISS Batis/Laowa E-mount lenses, straps/rigging/cleaning tools, and field monitors/wireless video) with expanded quick-filter pills and spec cards
+            - Bidirectional OpenClaw Agent integration (native Gateway Protocol v4 Operator chat + Node tool provider, optional local Streamable HTTP MCP server, 22-tool permissioned registry with approvals & audit log, GPS-stripped previews, background power policy, OpenClaw Workflow step, 4-tab Hub UI, and contextual "Ask OpenClaw" actions), Pan-Check Loupe with directional streakiness scoring (`Shift+L`, `[`, `]`), and dedicated `Chargers & Adapters` gear category with automatic legacy migration
 
 

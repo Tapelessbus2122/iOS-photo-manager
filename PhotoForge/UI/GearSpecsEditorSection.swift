@@ -22,6 +22,8 @@ struct GearSpecsEditorSection: View {
                 memoryCardSpecsSection
             case .power:
                 powerSpecsSection
+            case .chargers:
+                chargerSpecsSection
             case .storage:
                 storageSpecsSection
             case .tablets:
@@ -241,6 +243,61 @@ struct GearSpecsEditorSection: View {
             if specs.powerKind == .powerBank {
                 Text("Energy Capacity is the internal cell energy. Rated Output is the guaranteed energy the power bank can deliver to a device after its internal voltage conversion; Energy & Battery Planner uses Rated Output when provided, otherwise it applies your conversion-efficiency setting.")
             }
+            if let wh = specs.energyCapacityWh, wh > 0 {
+                if wh > 100 {
+                    Text("\(GearSpecs.formatDecimal(wh, maxFractionDigits: 1)) Wh exceeds the standard 100 Wh airline carry-on limit (check carrier rules).")
+                } else {
+                    Text("\(GearSpecs.formatDecimal(wh, maxFractionDigits: 1)) Wh is within standard 100 Wh airline carry-on limits.")
+                }
+            }
+        }
+    }
+
+    private var chargerSpecsSection: some View {
+        Section {
+            Picker(
+                "Charger Type",
+                selection: Binding(
+                    get: { specs.powerKind },
+                    set: { specs.powerKind = $0 }
+                )
+            ) {
+                Text("Unspecified").tag(Optional<GearPowerKind>.none)
+                Text(GearPowerKind.charger.title).tag(Optional(GearPowerKind.charger))
+                Text(GearPowerKind.acAdapter.title).tag(Optional(GearPowerKind.acAdapter))
+            }
+
+            SpecTextRowWithChips(
+                title: "Battery Fit",
+                placeholder: "e.g. NP-FZ100 (blank for GaN / wall)",
+                text: $specs.batteryType,
+                suggestions: ["NP-FZ100", "NP-SA100", "NP-FW50", "NP-BX1"]
+            )
+            OptionalIntSpecRow(
+                title: "Max Output (W)",
+                placeholder: "e.g. 100",
+                value: $specs.maxOutputWatts
+            )
+            SpecTextRowWithChips(
+                title: "Ports / Input",
+                placeholder: "e.g. USB-C PD 3.1",
+                text: $specs.interfaceType,
+                suggestions: ["USB-C PD 3.1", "USB-C PD 60W · 4-Bay", "USB-C PD · 2-Bay", "AC Mains"]
+            )
+            OptionalIntSpecRow(
+                title: "Release Year",
+                placeholder: "e.g. 2025",
+                value: $specs.releaseYear
+            )
+            OptionalDoubleSpecRow(
+                title: "Energy Capacity (Wh)",
+                placeholder: "Optional (charging cases only)",
+                value: $specs.energyCapacityWh,
+                maxFractionDigits: 1
+            )
+        } header: {
+            Text("Charger & Adapter Specifications")
+        } footer: {
             if let wh = specs.energyCapacityWh, wh > 0 {
                 if wh > 100 {
                     Text("\(GearSpecs.formatDecimal(wh, maxFractionDigits: 1)) Wh exceeds the standard 100 Wh airline carry-on limit (check carrier rules).")

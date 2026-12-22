@@ -858,12 +858,18 @@ struct PhotoReviewView: View {
     @State private var showHistogram = false
     @State private var showClipping = false
     @State private var showFocusPeaking = false
-    @State private var showFocusLoupe = false
+    @State private var loupeMode: FocusLoupeMode? = nil
     @State private var analysis: PhotoAnalysisResult?
     @State private var focusResult: PhotoFocusSharpnessResult?
+    @State private var sharpnessField: FocusSharpnessField?
+    @State private var panCheckResult: PanCheckEvaluation?
     @State private var loupePoint = CGPoint(x: 0.5, y: 0.5)
     @State private var loupePatch: UIImage?
     @State private var zoomTargetPoint: CGPoint?
+
+    private var isLoupeActive: Bool {
+        loupeMode != nil
+    }
     @State private var isAnalyzing = false
     @FocusState private var isEditingTextField: Bool
     @ObservedObject private var cullingPrefs = PhotoCullingPreferences.shared
@@ -1038,6 +1044,9 @@ struct PhotoReviewView: View {
         .onChange(of: showHistogram) { _, _ in ensureAnalysisIfNeeded() }
         .onChange(of: showClipping) { _, _ in ensureAnalysisIfNeeded() }
         .onChange(of: showFocusPeaking) { _, _ in ensureAnalysisIfNeeded() }
+        .onChange(of: cullingPrefs.panCheckRegionSize) { _, _ in
+            if loupeMode == .panCheck { refreshPanCheckEvaluation() }
+        }
         .sheet(isPresented: $showGPXPicker) {
             DocumentPicker(multiple: false, onPick: { urls in
                 showGPXPicker = false
@@ -1064,6 +1073,8 @@ struct PhotoReviewView: View {
             analysisTask = nil
             focusTask?.cancel()
             focusTask = nil
+            sharpnessField = nil
+            panCheckResult = nil
             isAnalyzing = false
             cleanupTemporaryURLIfNeeded()
         }
@@ -1264,7 +1275,9 @@ struct PhotoReviewView: View {
     @ViewBuilder
     private var triageOverlayControls: some View {
         HStack(spacing: 8) {
-            if let focusResult {
+            if loupeMode == .panCheck, let panCheckResult {
+                PanCheckHeaderPill(evaluation: panCheckResult)
+            } else if let focusResult {
                 let tier = focusResult.qualityTier
                 let tone = sharpnessTierColor(tier)
                 HStack(spacing: 4) {
@@ -1280,16 +1293,31 @@ struct PhotoReviewView: View {
             }
 
             Button {
-                showFocusLoupe.toggle()
-                if showFocusLoupe { refreshLoupePatch() }
+                loupeMode = (loupeMode == .standard ? nil : .standard)
+                if isLoupeActive { refreshLoupePatch() }
             } label: {
-                Label("Loupe", systemImage: showFocusLoupe ? "viewfinder.circle.fill" : "viewfinder.circle")
+                Label("Loupe", systemImage: loupeMode == .standard ? "viewfinder.circle.fill" : "viewfinder.circle")
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .foregroundStyle(showFocusLoupe ? Theme.accent : Theme.textSecondary)
+                    .foregroundStyle(loupeMode == .standard ? Theme.accent : Theme.textSecondary)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .background(Capsule().fill(showFocusLoupe ? Theme.accentSoft : Theme.surfaceRaised))
-                    .overlay(Capsule().strokeBorder(showFocusLoupe ? Theme.accent.opacity(0.55) : Color.white.opacity(0.06), lineWidth: 1))
+                    .background(Capsule().fill(loupeMode == .standard ? Theme.accentSoft : Theme.surfaceRaised))
+                    .overlay(Capsule().strokeBorder(loupeMode == .standard ? Theme.accent.opacity(0.55) : Color.white.opacity(0.06), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                loupeMode = (loupeMode == .panCheck ? nil : .panCheck)
+                if isLoupeActive { refreshLoupePatch() }
+                if loupeMode == .panCheck { refreshPanCheckEvaluation() }
+            } label: {
+                Label("Pan Check", systemImage: FocusLoupeMode.panCheck.symbol)
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(loupeMode == .panCheck ? Theme.accent : Theme.textSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(loupeMode == .panCheck ? Theme.accentSoft : Theme.surfaceRaised))
+                    .overlay(Capsule().strokeBorder(loupeMode == .panCheck ? Theme.accent.opacity(0.55) : Color.white.opacity(0.06), lineWidth: 1))
             }
             .buttonStyle(.plain)
 
@@ -1303,6 +1331,62 @@ struct PhotoReviewView: View {
                     .padding(.vertical, 6)
                     .background(Capsule().fill(Theme.surfaceRaised))
                     .overlay(Capsule().strokeBorder(Color.white.opacity(0.06), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                let openClaw = OpenClawManager.shared
+                let media = openClaw.currentMediaConfig()
+                var attachments: [OpenClawAttachmentDraft] = []
+                if let img = displayedImage ?? baseImage,
+                   let encoded = OpenClawMediaHelper.prepareJPEGAttachment(
+                       from: img,
+                       fileName: item.name,
+                       maxLongEdge: media.maxLongEdge,
+                       quality: media.jpegQuality,
+                       maxDecodedBytes: media.maxDecodedBytes,
+                       stripGPS: media.stripGPS
+                   ) {
+                    attachments.append(OpenClawAttachmentDraft(
+                        fileName: encoded.fileName,
+                        jpegData: encoded.data,
+                        width: encoded.width,
+                        height: encoded.height
+                    ))
+                }
+                var detail: [String: String] = [
+                    "file": item.name,
+                    "rating": "\(annotation.rating)",
+                    "rejected": annotation.rejected ? "true" : "false"
+                ]
+                var summaryParts = ["\(item.name) (\(annotation.rating)★\(annotation.rejected ? ", rejected" : ""))"]
+                if let focusResult {
+                    detail["focusScore"] = String(format: "%.1f", focusResult.sharpnessScore)
+                    summaryParts.append(String(format: "sharpness %.0f", focusResult.sharpnessScore))
+                }
+                if let panCheckResult {
+                    detail["panCheckVerdict"] = panCheckResult.verdict.title
+                    summaryParts.append("pan check: \(panCheckResult.verdict.title) (subject \(Int(panCheckResult.subjectScore.rounded())) vs BG \(Int(panCheckResult.backgroundScore.rounded())))")
+                }
+                let context = OpenClawContextDraft(
+                    title: item.name,
+                    summary: summaryParts.joined(separator: " · "),
+                    page: "Photo Review",
+                    detail: detail
+                )
+                openClaw.presentChat(
+                    prompt: "Review \(item.name) for sharpness, panning quality, and keeper rating.",
+                    attachments: attachments,
+                    context: context
+                )
+            } label: {
+                Label("Ask OpenClaw", systemImage: "sparkles")
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Theme.accent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(Theme.surfaceRaised))
+                    .overlay(Capsule().strokeBorder(Theme.accent.opacity(0.35), lineWidth: 1))
             }
             .buttonStyle(.plain)
 
@@ -1351,22 +1435,34 @@ struct PhotoReviewView: View {
                             Color.clear
                                 .contentShape(Rectangle())
                                 .gesture(
-                                    DragGesture(minimumDistance: showFocusLoupe ? 0 : 120)
+                                    DragGesture(minimumDistance: isLoupeActive ? 0 : 120)
                                         .onChanged { value in
-                                            guard showFocusLoupe, geo.size.width > 4, geo.size.height > 4 else { return }
-                                            let nx = min(0.92, max(0.08, value.location.x / geo.size.width))
-                                            let ny = min(0.92, max(0.08, value.location.y / geo.size.height))
+                                            guard isLoupeActive, geo.size.width > 4, geo.size.height > 4 else { return }
+                                            let minEdge = loupeMode == .panCheck ? 0.04 : 0.08
+                                            let maxEdge = 1.0 - minEdge
+                                            let nx = min(maxEdge, max(minEdge, value.location.x / geo.size.width))
+                                            let ny = min(maxEdge, max(minEdge, value.location.y / geo.size.height))
                                             loupePoint = CGPoint(x: nx, y: ny)
                                             refreshLoupePatch()
+                                            if loupeMode == .panCheck {
+                                                refreshPanCheckEvaluation()
+                                            }
                                         }
                                 )
                                 .onTapGesture {
-                                    if !showFocusLoupe {
+                                    if !isLoupeActive {
                                         openZoomViewer()
                                     }
                                 }
 
-                            if showFocusLoupe {
+                            if loupeMode == .panCheck {
+                                PanCheckReticleBox(
+                                    normalizedPoint: loupePoint,
+                                    regionSize: cullingPrefs.panCheckRegionSize,
+                                    containerRect: CGRect(origin: .zero, size: geo.size),
+                                    verdict: panCheckResult?.verdict
+                                )
+                            } else if loupeMode == .standard {
                                 Circle()
                                     .strokeBorder(Theme.accent, lineWidth: 1.5)
                                     .background(Circle().fill(Theme.accent.opacity(0.12)))
@@ -1387,32 +1483,43 @@ struct PhotoReviewView: View {
                     .frame(maxWidth: .infinity, maxHeight: expandToFill ? .infinity : nil)
             }
             .overlay(alignment: .topTrailing) {
-                if showFocusLoupe, let loupePatch {
-                    ZStack {
-                        Image(uiImage: loupePatch)
-                            .resizable()
-                            .interpolation(.none)
-                            .frame(width: 108, height: 108)
-                        Circle()
-                            .strokeBorder(.white.opacity(0.7), lineWidth: 1)
-                            .frame(width: 14, height: 14)
+                if let loupePatch {
+                    if loupeMode == .panCheck {
+                        PanCheckLoupeCard(
+                            loupePatch: loupePatch,
+                            evaluation: panCheckResult,
+                            loupeSize: 108,
+                            compact: false,
+                            regionSizeBinding: $cullingPrefs.panCheckRegionSize
+                        )
+                        .padding(10)
+                    } else if loupeMode == .standard {
+                        ZStack {
+                            Image(uiImage: loupePatch)
+                                .resizable()
+                                .interpolation(.none)
+                                .frame(width: 108, height: 108)
+                            Circle()
+                                .strokeBorder(.white.opacity(0.7), lineWidth: 1)
+                                .frame(width: 14, height: 14)
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Theme.accent, lineWidth: 1.5)
+                        )
+                        .overlay(alignment: .bottomLeading) {
+                            Text(focusResult?.targetSource.title ?? "100%")
+                                .font(.system(size: 8, weight: .bold, design: .rounded))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(.black.opacity(0.68), in: Capsule())
+                                .padding(5)
+                        }
+                        .padding(10)
+                        .allowsHitTesting(false)
                     }
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Theme.accent, lineWidth: 1.5)
-                    )
-                    .overlay(alignment: .bottomLeading) {
-                        Text(focusResult?.targetSource.title ?? "100%")
-                            .font(.system(size: 8, weight: .bold, design: .rounded))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(.black.opacity(0.68), in: Capsule())
-                            .padding(5)
-                    }
-                    .padding(10)
-                    .allowsHitTesting(false)
                 }
             }
             .overlay(alignment: .bottomTrailing) {
@@ -1467,9 +1574,20 @@ struct PhotoReviewView: View {
             Button("Clipping") { showClipping.toggle() }.keyboardShortcut("c", modifiers: [])
             Button("Focus Peaking") { showFocusPeaking.toggle() }.keyboardShortcut("f", modifiers: [])
             Button("Toggle Loupe") {
-                showFocusLoupe.toggle()
-                if showFocusLoupe { refreshLoupePatch() }
+                loupeMode = (loupeMode == .standard ? nil : .standard)
+                if isLoupeActive { refreshLoupePatch() }
             }.keyboardShortcut("l", modifiers: [])
+            Button("Toggle Pan Check") {
+                loupeMode = (loupeMode == .panCheck ? nil : .panCheck)
+                if isLoupeActive { refreshLoupePatch() }
+                if loupeMode == .panCheck { refreshPanCheckEvaluation() }
+            }.keyboardShortcut("l", modifiers: .shift)
+            Button("Smaller Pan Box") {
+                cullingPrefs.panCheckRegionSize = cullingPrefs.panCheckRegionSize.steppedSmaller
+            }.keyboardShortcut("[", modifiers: [])
+            Button("Larger Pan Box") {
+                cullingPrefs.panCheckRegionSize = cullingPrefs.panCheckRegionSize.steppedLarger
+            }.keyboardShortcut("]", modifiers: [])
             Button("Toggle Auto Advance") {
                 cullingPrefs.autoAdvanceAfterCull.toggle()
             }.keyboardShortcut("u", modifiers: [])
@@ -1728,7 +1846,7 @@ struct PhotoReviewView: View {
     }
 
     private func openSubjectZoom() {
-        zoomTargetPoint = focusResult?.normalizedFocusPoint ?? loupePoint
+        zoomTargetPoint = isLoupeActive ? loupePoint : (focusResult?.normalizedFocusPoint ?? loupePoint)
         openZoomViewer()
     }
 
@@ -1753,17 +1871,26 @@ struct PhotoReviewView: View {
         )
     }
 
+    private func refreshPanCheckEvaluation() {
+        panCheckResult = sharpnessField?.evaluatePanCheck(
+            at: loupePoint,
+            regionSize: cullingPrefs.panCheckRegionSize
+        )
+    }
+
     @MainActor
     private func refreshFocusAnalysis(for image: UIImage) {
         let expectedID = item.id
         focusTask?.cancel()
         focusTask = Task {
-            let result = await PhotoFocusSharpnessAnalyzer.analyze(image)
+            let analyzed = await PhotoFocusSharpnessAnalyzer.analyzeWithField(image)
             guard !Task.isCancelled, !hasDisappeared, item.id == expectedID else { return }
-            focusResult = result
-            if let result {
+            focusResult = analyzed?.result
+            sharpnessField = analyzed?.field
+            if let result = analyzed?.result {
                 loupePoint = result.normalizedFocusPoint
-                if showFocusLoupe { refreshLoupePatch() }
+                if isLoupeActive { refreshLoupePatch() }
+                if loupeMode == .panCheck { refreshPanCheckEvaluation() }
             }
         }
     }
@@ -1836,6 +1963,8 @@ struct PhotoReviewView: View {
         isLoading = true
         analysis = nil
         focusResult = nil
+        sharpnessField = nil
+        panCheckResult = nil
         loupePatch = nil
         defer { isLoading = false }
         do {

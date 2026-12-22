@@ -7,6 +7,7 @@ enum GearCategory: String, CaseIterable, Codable, Identifiable, Hashable, Sendab
     case lens
     case memoryCards
     case power
+    case chargers
     case support
     case lighting
     case audio
@@ -23,6 +24,7 @@ enum GearCategory: String, CaseIterable, Codable, Identifiable, Hashable, Sendab
         case .lens: return "Lenses"
         case .memoryCards: return "Memory Cards"
         case .power: return "Batteries & Power"
+        case .chargers: return "Chargers & Adapters"
         case .support: return "Tripods & Support"
         case .lighting: return "Lighting"
         case .audio: return "Audio"
@@ -39,6 +41,7 @@ enum GearCategory: String, CaseIterable, Codable, Identifiable, Hashable, Sendab
         case .lens: return "Lenses"
         case .memoryCards: return "Cards"
         case .power: return "Power"
+        case .chargers: return "Chargers"
         case .support: return "Support"
         case .lighting: return "Lighting"
         case .audio: return "Audio"
@@ -55,6 +58,7 @@ enum GearCategory: String, CaseIterable, Codable, Identifiable, Hashable, Sendab
         case .lens: return "camera.aperture"
         case .memoryCards: return "memorychip"
         case .power: return "battery.100"
+        case .chargers: return "powerplug.fill"
         case .support: return "scope"
         case .lighting: return "sun.max.fill"
         case .audio: return "mic.fill"
@@ -460,6 +464,23 @@ struct GearSpecs: Codable, Hashable, Sendable {
                 chips.append(interfaceType)
             }
 
+        case .chargers:
+            if let powerKind {
+                chips.append(powerKind.title)
+            }
+            if !batteryType.isEmpty {
+                chips.append(batteryType)
+            }
+            if let maxOutputWatts, maxOutputWatts > 0 {
+                chips.append("\(maxOutputWatts) W")
+            }
+            if !interfaceType.isEmpty {
+                chips.append(interfaceType)
+            }
+            if let energyCapacityWh, energyCapacityWh > 0 {
+                chips.append("\(Self.formatDecimal(energyCapacityWh, maxFractionDigits: 1)) Wh")
+            }
+
         case .storage:
             if !cardType.isEmpty {
                 chips.append(cardType)
@@ -611,6 +632,14 @@ struct GearSpecs: Codable, Hashable, Sendable {
             append("Voltage", voltageV.map { "\(Self.formatDecimal($0, maxFractionDigits: 2)) V" }, key: "voltage")
             append("Max Output", maxOutputWatts.map { "\($0) W" }, key: "watts")
             append("Ports / Input", interfaceType, key: "interface")
+            append("Release Year", releaseYear.map(String.init), key: "year")
+
+        case .chargers:
+            append("Charger Type", powerKind?.title, key: "powerKind")
+            append("Battery Fit", batteryType, key: "batteryType")
+            append("Max Output", maxOutputWatts.map { "\($0) W" }, key: "watts")
+            append("Ports / Input", interfaceType, key: "interface")
+            append("Energy Capacity", energyCapacityWh.map { "\(Self.formatDecimal($0, maxFractionDigits: 1)) Wh" }, key: "wh")
             append("Release Year", releaseYear.map(String.init), key: "year")
 
         case .storage:
@@ -1088,7 +1117,7 @@ struct GearKitTemplate: Identifiable, Codable, Hashable, Sendable {
                 GearChecklistEntry(name: "24-70mm Wide/Standard Zoom", category: .lens, quantity: 1, weightGrams: 695, notes: "Grid walk & podium", isEssential: false, specs: GearSpecs(focalLengthMinMM: 24, focalLengthMaxMM: 70, maxApertureWide: 2.8)),
                 GearChecklistEntry(name: "Formatted High-Speed Cards", category: .memoryCards, quantity: 4, weightGrams: 15, notes: "CFexpress / UHS-II SD formatted in body", isEssential: true),
                 GearChecklistEntry(name: "Camera Batteries (Charged)", category: .power, quantity: 4, weightGrams: 80, notes: "100% charged night before", isEssential: true, specs: GearSpecs(powerKind: .cameraBattery)),
-                GearChecklistEntry(name: "USB-C Dual Battery Charger", category: .power, quantity: 1, weightGrams: 140, notes: "With 65W GaN brick", isEssential: false, specs: GearSpecs(powerKind: .charger)),
+                GearChecklistEntry(name: "USB-C Dual Battery Charger", category: .chargers, quantity: 1, weightGrams: 140, notes: "With 65W GaN brick", isEssential: false, specs: GearSpecs(powerKind: .charger)),
                 GearChecklistEntry(name: "Carbon Monopod + Tilt Head", category: .support, quantity: 1, weightGrams: 680, isEssential: false, specs: GearSpecs(material: "Carbon Fiber")),
                 GearChecklistEntry(name: "Rain Covers (Body + Telephoto)", category: .weather, quantity: 2, weightGrams: 90, isEssential: true),
                 GearChecklistEntry(name: "Portable NVMe SSD + USB-C Reader", category: .storage, quantity: 1, weightGrams: 120, notes: "For iPad/iPhone field backup", isEssential: true, specs: GearSpecs(interfaceType: "USB-C")),
@@ -2207,11 +2236,52 @@ final class GearPlannerStore: ObservableObject {
         return importSnapshot(snapshot)
     }
 
+    private static func normalizedCategory(_ category: GearCategory, specs: GearSpecs) -> GearCategory {
+        if category == .power && (specs.powerKind == .charger || specs.powerKind == .acAdapter) {
+            return .chargers
+        }
+        return category
+    }
+
+    private static func normalizedItem(_ item: GearItem) -> GearItem {
+        var copy = item
+        copy.category = normalizedCategory(copy.category, specs: copy.specs)
+        return copy
+    }
+
+    private static func normalizedEntry(_ entry: GearChecklistEntry) -> GearChecklistEntry {
+        var copy = entry
+        copy.category = normalizedCategory(copy.category, specs: copy.specs)
+        return copy
+    }
+
+    private static func normalizedList(_ list: GearPackingList) -> GearPackingList {
+        var copy = list
+        copy.entries = copy.entries.map(normalizedEntry)
+        return copy
+    }
+
+    private static func normalizedTemplate(_ template: GearKitTemplate) -> GearKitTemplate {
+        var copy = template
+        copy.entries = copy.entries.map(normalizedEntry)
+        return copy
+    }
+
+    private static func normalizedCatalogEntry(_ entry: GearCatalogEntry, isBuiltIn: Bool? = nil) -> GearCatalogEntry {
+        var copy = entry
+        copy.category = normalizedCategory(copy.category, specs: copy.specs)
+        if let isBuiltIn {
+            copy.isBuiltIn = isBuiltIn
+        }
+        return copy
+    }
+
     @discardableResult
     func importSnapshot(_ snapshot: GearPlannerSnapshot) -> GearImportSummary {
         let existingInventoryIDs = Set(inventory.map(\.id))
         var addedInventory = 0
-        for var item in snapshot.inventory where !existingInventoryIDs.contains(item.id) {
+        for rawItem in snapshot.inventory where !existingInventoryIDs.contains(rawItem.id) {
+            var item = Self.normalizedItem(rawItem)
             // A manual import is an intentional local addition. Give it a fresh
             // causal version so an older deletion cannot remove it on next sync.
             item.updatedAt = Date()
@@ -2223,7 +2293,8 @@ final class GearPlannerStore: ObservableObject {
 
         let existingTemplateIDs = Set(allTemplates.map(\.id))
         var addedTemplates = 0
-        for var template in snapshot.customTemplates where !template.isBuiltIn && !existingTemplateIDs.contains(template.id) {
+        for rawTemplate in snapshot.customTemplates where !rawTemplate.isBuiltIn && !existingTemplateIDs.contains(rawTemplate.id) {
+            var template = Self.normalizedTemplate(rawTemplate)
             template.updatedAt = Date()
             template.syncClock = recordSyncChange("template/\(template.id.uuidString)") ?? template.syncClock
             customTemplates.append(template)
@@ -2232,7 +2303,8 @@ final class GearPlannerStore: ObservableObject {
 
         let existingListIDs = Set(lists.map(\.id))
         var addedLists = 0
-        for var list in snapshot.lists where !existingListIDs.contains(list.id) {
+        for rawList in snapshot.lists where !existingListIDs.contains(rawList.id) {
+            var list = Self.normalizedList(rawList)
             list.updatedAt = Date()
             list.syncClock = recordSyncChange("list/\(list.id.uuidString)") ?? list.syncClock
             lists.append(list)
@@ -2244,8 +2316,7 @@ final class GearPlannerStore: ObservableObject {
         var addedCatalogEntries = 0
         for entry in snapshot.customCatalogEntries
         where !isBuiltInCatalogEntry(entry.id) && !existingCustomCatalogIDs.contains(entry.id) {
-            var normalized = entry
-            normalized.isBuiltIn = false
+            var normalized = Self.normalizedCatalogEntry(entry, isBuiltIn: false)
             normalized.updatedAt = Date()
             normalized.syncClock = recordSyncChange("catalog/\(normalized.id.uuidString)") ?? normalized.syncClock
             customCatalogEntries.append(normalized)
@@ -2255,8 +2326,7 @@ final class GearPlannerStore: ObservableObject {
         where isBuiltInCatalogEntry(overrideEntry.id)
             && catalogOverrides[overrideEntry.id] == nil
             && !deletedBuiltInCatalogIDs.contains(overrideEntry.id) {
-            var normalized = overrideEntry
-            normalized.isBuiltIn = true
+            var normalized = Self.normalizedCatalogEntry(overrideEntry, isBuiltIn: true)
             normalized.updatedAt = Date()
             normalized.syncClock = recordSyncChange("catalog/\(normalized.id.uuidString)") ?? normalized.syncClock
             if let syncClock = normalized.syncClock {
@@ -2313,7 +2383,8 @@ final class GearPlannerStore: ObservableObject {
             inventory.remove(at: index)
             addedInventory += 1
         }
-        for item in snapshot.inventory {
+        for rawItem in snapshot.inventory {
+            let item = Self.normalizedItem(rawItem)
             guard !isSuppressed("inventory", item.id, item.updatedAt, item.syncClock) else { continue }
             if let index = inventory.firstIndex(where: { $0.id == item.id }) {
                 if SyncEntityTombstones.shouldTakeRemote(
@@ -2342,7 +2413,8 @@ final class GearPlannerStore: ObservableObject {
             customTemplates.remove(at: index)
             addedTemplates += 1
         }
-        for template in snapshot.customTemplates where !template.isBuiltIn {
+        for rawTemplate in snapshot.customTemplates where !rawTemplate.isBuiltIn {
+            let template = Self.normalizedTemplate(rawTemplate)
             let incomingDate = template.updatedAt ?? .distantPast
             guard !isSuppressed("template", template.id, incomingDate, template.syncClock),
                   !GearKitTemplate.builtInTemplates.contains(where: { $0.id == template.id }) else {
@@ -2369,7 +2441,8 @@ final class GearPlannerStore: ObservableObject {
             lists.remove(at: index)
             addedLists += 1
         }
-        for list in snapshot.lists {
+        for rawList in snapshot.lists {
+            let list = Self.normalizedList(rawList)
             guard !isSuppressed("list", list.id, list.updatedAt, list.syncClock) else { continue }
             if let index = lists.firstIndex(where: { $0.id == list.id }) {
                 if SyncEntityTombstones.shouldTakeRemote(
@@ -2400,8 +2473,7 @@ final class GearPlannerStore: ObservableObject {
         }
         for entry in snapshot.customCatalogEntries where !isBuiltInCatalogEntry(entry.id) {
             guard !isSuppressed("catalog", entry.id, entry.updatedAt, entry.syncClock) else { continue }
-            var normalized = entry
-            normalized.isBuiltIn = false
+            let normalized = Self.normalizedCatalogEntry(entry, isBuiltIn: false)
             if let index = customCatalogEntries.firstIndex(where: { $0.id == entry.id }) {
                 if SyncEntityTombstones.shouldTakeRemote(
                     localUpdatedAt: customCatalogEntries[index].updatedAt,
@@ -2422,7 +2494,7 @@ final class GearPlannerStore: ObservableObject {
         let incomingOverrides = Dictionary(
             snapshot.catalogOverrides
                 .filter { isBuiltInCatalogEntry($0.id) }
-                .map { ($0.id, $0) },
+                .map { ($0.id, Self.normalizedCatalogEntry($0, isBuiltIn: true)) },
             uniquingKeysWith: { _, latest in latest }
         )
         var catalogIDs = Set(incomingDeleted)
@@ -2489,9 +2561,8 @@ final class GearPlannerStore: ObservableObject {
                 deletedBuiltInCatalogIDs.insert(id)
             } else {
                 deletedBuiltInCatalogIDs.remove(id)
-                if var override = remoteOverride {
-                    override.isBuiltIn = true
-                    catalogOverrides[id] = override
+                if let override = remoteOverride {
+                    catalogOverrides[id] = Self.normalizedCatalogEntry(override, isBuiltIn: true)
                 } else {
                     // An explicit base state represents Reset or Restore, not missing data.
                     catalogOverrides.removeValue(forKey: id)
@@ -2560,17 +2631,17 @@ final class GearPlannerStore: ObservableObject {
     }
 
     private func applyLoadedSnapshot(_ decoded: GearPlannerSnapshot) {
-        inventory = decoded.inventory
-        customTemplates = decoded.customTemplates.filter { !$0.isBuiltIn }
-        lists = decoded.lists
+        inventory = decoded.inventory.map(Self.normalizedItem)
+        customTemplates = decoded.customTemplates.filter { !$0.isBuiltIn }.map(Self.normalizedTemplate)
+        lists = decoded.lists.map(Self.normalizedList)
         var overrides: [UUID: GearCatalogEntry] = [:]
         for entry in decoded.catalogOverrides where isBuiltInCatalogEntry(entry.id) {
-            var normalized = entry
-            normalized.isBuiltIn = true
-            overrides[entry.id] = normalized
+            overrides[entry.id] = Self.normalizedCatalogEntry(entry, isBuiltIn: true)
         }
         catalogOverrides = overrides
-        customCatalogEntries = decoded.customCatalogEntries.filter { !isBuiltInCatalogEntry($0.id) }
+        customCatalogEntries = decoded.customCatalogEntries
+            .filter { !isBuiltInCatalogEntry($0.id) }
+            .map { Self.normalizedCatalogEntry($0, isBuiltIn: false) }
         deletedBuiltInCatalogIDs = Set(decoded.deletedBuiltInCatalogIDs.filter { isBuiltInCatalogEntry($0) })
         builtInCatalogClocks = decoded.builtInCatalogClocks.filter {
             guard let id = UUID(uuidString: $0.key) else { return false }

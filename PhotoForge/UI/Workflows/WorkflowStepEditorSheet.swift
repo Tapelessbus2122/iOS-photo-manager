@@ -107,6 +107,8 @@ struct WorkflowStepEditorSheet: View {
             backupSection(cfg)
         case .notify(let cfg):
             notifySection(cfg)
+        case .openClaw(let cfg):
+            openClawSection(cfg)
         }
     }
 
@@ -675,6 +677,55 @@ struct WorkflowStepEditorSheet: View {
             Text("Tokens: {workflow}, {count}, {errors}")
                 .font(.caption)
                 .foregroundStyle(Theme.textSecondary)
+        }
+    }
+
+    // MARK: - OpenClaw Agent
+
+    private func openClawSection(_ initial: WorkflowOpenClawConfig) -> some View {
+        let binding = Binding(
+            get: {
+                if case .openClaw(let v) = node.step { return v }
+                return initial
+            },
+            set: { node.step = .openClaw($0) }
+        )
+        return Group {
+            Section("OpenClaw Agent Prompt") {
+                Picker("Execution Mode", selection: binding.executionMode) {
+                    ForEach(WorkflowOpenClawExecutionMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                TextField("Default (photoforge)", text: binding.sessionKeyOverride)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                TextField("Prompt Template", text: binding.promptTemplate, axis: .vertical)
+                    .lineLimit(3...8)
+                Text("Tokens: {workflow}, {event}, {session}, {count}, {errors}, {file}, {car}, {driver}, {rating}")
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+            }
+            Section("Attachments & Behavior") {
+                Toggle("Attach Resized Previews", isOn: binding.attachThumbnails)
+                if binding.wrappedValue.attachThumbnails {
+                    Stepper(
+                        "Max Attached Previews: \(binding.wrappedValue.maxAttachedThumbnails)",
+                        value: binding.maxAttachedThumbnails,
+                        in: 1...8
+                    )
+                }
+                Toggle("Wait for Agent Reply", isOn: binding.waitForReply)
+                if binding.wrappedValue.waitForReply {
+                    Stepper(
+                        "Reply Timeout: \(binding.wrappedValue.timeoutSeconds)s",
+                        value: binding.timeoutSeconds,
+                        in: 10...180,
+                        step: 5
+                    )
+                }
+                Toggle("Fail Workflow if Gateway Offline", isOn: binding.failWorkflowIfOffline)
+            }
         }
     }
 }

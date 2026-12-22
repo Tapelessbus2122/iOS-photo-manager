@@ -477,7 +477,7 @@ enum GearKitAnalyzer {
 
     private static func analyzeAirlinePower(list: GearPackingList, issues: inout [GearKitIssue]) {
         var totalLithiumWh: Double = 0
-        for entry in list.entries where entry.category == .power || entry.category == .tablets {
+        for entry in list.entries where entry.category == .power || entry.category == .chargers || entry.category == .tablets {
             guard let wh = entry.specs.energyCapacityWh, wh > 0 else { continue }
             let qty = Double(max(1, entry.quantity))
             totalLithiumWh += wh * qty

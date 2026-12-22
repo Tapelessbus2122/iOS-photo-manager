@@ -9,6 +9,7 @@ import Vision
 final class PhotoCullingPreferences: ObservableObject {
     static let shared = PhotoCullingPreferences()
     static let autoAdvanceDefaultsKey = "photoforge.autoAdvanceAfterCull"
+    static let panCheckRegionSizeDefaultsKey = "photoforge.panCheckRegionSize"
 
     private let defaults: UserDefaults
 
@@ -19,12 +20,25 @@ final class PhotoCullingPreferences: ObservableObject {
         }
     }
 
+    /// Defaults to `.medium` and persists across photos and launches.
+    @Published var panCheckRegionSize: PanCheckRegionSize {
+        didSet {
+            defaults.set(panCheckRegionSize.rawValue, forKey: Self.panCheckRegionSizeDefaultsKey)
+        }
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         if defaults.object(forKey: Self.autoAdvanceDefaultsKey) == nil {
             self.autoAdvanceAfterCull = false
         } else {
             self.autoAdvanceAfterCull = defaults.bool(forKey: Self.autoAdvanceDefaultsKey)
+        }
+        if let raw = defaults.string(forKey: Self.panCheckRegionSizeDefaultsKey),
+           let decoded = PanCheckRegionSize(rawValue: raw) {
+            self.panCheckRegionSize = decoded
+        } else {
+            self.panCheckRegionSize = .medium
         }
     }
 }
@@ -241,6 +255,316 @@ enum SharpnessQualityTier: String, Sendable {
     }
 }
 
+enum FocusLoupeMode: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case standard
+    case panCheck
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .standard: return "100% Loupe"
+        case .panCheck: return "Pan Check"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .standard: return "Loupe"
+        case .panCheck: return "Pan Check"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .standard: return "viewfinder.circle"
+        case .panCheck: return "gauge.with.dots.needle.67percent"
+        }
+    }
+}
+
+enum PanCheckRegionSize: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case small
+    case medium
+    case large
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .small: return "S"
+        case .medium: return "M"
+        case .large: return "L"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .small: return "Small"
+        case .medium: return "Medium"
+        case .large: return "Large"
+        }
+    }
+
+    var halfSpan: Double {
+        switch self {
+        case .small: return 0.06
+        case .medium: return 0.10
+        case .large: return 0.15
+        }
+    }
+
+    var exclusionHalfSpan: Double {
+        switch self {
+        case .small: return 0.16
+        case .medium: return 0.22
+        case .large: return 0.28
+        }
+    }
+
+    var steppedSmaller: PanCheckRegionSize {
+        switch self {
+        case .small: return .small
+        case .medium: return .small
+        case .large: return .medium
+        }
+    }
+
+    var steppedLarger: PanCheckRegionSize {
+        switch self {
+        case .small: return .medium
+        case .medium: return .large
+        case .large: return .large
+        }
+    }
+}
+
+enum PanCheckVerdict: String, Equatable, Hashable, Sendable {
+    case panKeeper
+    case borderlinePan
+    case staticSharp
+    case mushyReject
+    case missedPanReject
+
+    var title: String {
+        switch self {
+        case .panKeeper: return "Pan Keeper"
+        case .borderlinePan: return "Borderline"
+        case .staticSharp: return "Static Sharp"
+        case .mushyReject: return "Mushy · Reject"
+        case .missedPanReject: return "Missed · Reject"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .panKeeper: return "Keeper"
+        case .borderlinePan: return "Borderline"
+        case .staticSharp: return "Static"
+        case .mushyReject: return "Mushy"
+        case .missedPanReject: return "Missed"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .panKeeper: return "Car sharp · BG streaked"
+        case .borderlinePan: return "Check 1:1 edge"
+        case .staticSharp: return "Sharp · low pan blur"
+        case .mushyReject: return "Subject & BG soft"
+        case .missedPanReject: return "Subject soft · BG sharper"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .panKeeper: return "checkmark.seal.fill"
+        case .borderlinePan: return "exclamationmark.triangle.fill"
+        case .staticSharp: return "camera.aperture"
+        case .mushyReject: return "xmark.octagon.fill"
+        case .missedPanReject: return "xmark.circle.fill"
+        }
+    }
+}
+
+struct PanCheckEvaluation: Equatable, Sendable {
+    let normalizedPoint: CGPoint
+    let regionSize: PanCheckRegionSize
+    let subjectScore: Double
+    let backgroundScore: Double
+    let separationRatio: Double
+    let alongPanRatio: Double
+    let backgroundStreakiness: Double
+    let subjectVariance: Double
+    let backgroundVariance: Double
+    let verdict: PanCheckVerdict
+}
+
+struct FocusSharpnessField: Sendable {
+    let width: Int
+    let height: Int
+    let laplacian: [Float]
+    let gradX: [Float]
+    let gradY: [Float]
+    let totalLapSum: Double
+    let totalLapSqSum: Double
+    let totalInteriorCount: Int
+    let totalJxx: Double
+    let totalJyy: Double
+    let totalJxy: Double
+
+    func evaluatePanCheck(
+        at normalizedPoint: CGPoint,
+        regionSize: PanCheckRegionSize = .medium
+    ) -> PanCheckEvaluation {
+        let clamped = CGPoint(
+            x: min(0.96, max(0.04, normalizedPoint.x)),
+            y: min(0.96, max(0.04, normalizedPoint.y))
+        )
+
+        func boxRange(center: Double, halfSpan: Double, limit: Int) -> ClosedRange<Int> {
+            guard limit >= 3 else { return 0...0 }
+            let lo = max(1, min(limit - 2, Int((Double(limit) * (center - halfSpan)).rounded(.down))))
+            let hi = max(lo, min(limit - 2, Int((Double(limit) * (center + halfSpan)).rounded(.up))))
+            return lo...hi
+        }
+
+        struct RegionStats {
+            var lapSum = 0.0
+            var lapSqSum = 0.0
+            var jxx = 0.0
+            var jyy = 0.0
+            var jxy = 0.0
+            var count = 0
+        }
+
+        func accumulate(xRange: ClosedRange<Int>, yRange: ClosedRange<Int>) -> RegionStats {
+            var stats = RegionStats()
+            let cols = xRange.upperBound - xRange.lowerBound + 1
+            let rows = yRange.upperBound - yRange.lowerBound + 1
+            guard cols > 0, rows > 0 else { return stats }
+            let length = vDSP_Length(cols)
+            laplacian.withUnsafeBufferPointer { lapBuf in
+                gradX.withUnsafeBufferPointer { gxBuf in
+                    gradY.withUnsafeBufferPointer { gyBuf in
+                        let lapBase = lapBuf.baseAddress!
+                        let gxBase = gxBuf.baseAddress!
+                        let gyBase = gyBuf.baseAddress!
+                        for y in yRange {
+                            let offset = y * width + xRange.lowerBound
+                            var rowLapSum: Float = 0
+                            var rowLapSqSum: Float = 0
+                            var rowJxx: Float = 0
+                            var rowJyy: Float = 0
+                            var rowJxy: Float = 0
+                            vDSP_sve(lapBase + offset, 1, &rowLapSum, length)
+                            vDSP_svesq(lapBase + offset, 1, &rowLapSqSum, length)
+                            vDSP_svesq(gxBase + offset, 1, &rowJxx, length)
+                            vDSP_svesq(gyBase + offset, 1, &rowJyy, length)
+                            vDSP_dotpr(gxBase + offset, 1, gyBase + offset, 1, &rowJxy, length)
+                            stats.lapSum += Double(rowLapSum)
+                            stats.lapSqSum += Double(rowLapSqSum)
+                            stats.jxx += Double(rowJxx)
+                            stats.jyy += Double(rowJyy)
+                            stats.jxy += Double(rowJxy)
+                            stats.count += cols
+                        }
+                    }
+                }
+            }
+            return stats
+        }
+
+        let subjX = boxRange(center: clamped.x, halfSpan: regionSize.halfSpan, limit: width)
+        let subjY = boxRange(center: clamped.y, halfSpan: regionSize.halfSpan, limit: height)
+        let subj = accumulate(xRange: subjX, yRange: subjY)
+
+        let exclX = boxRange(center: clamped.x, halfSpan: regionSize.exclusionHalfSpan, limit: width)
+        let exclY = boxRange(center: clamped.y, halfSpan: regionSize.exclusionHalfSpan, limit: height)
+        var excl = accumulate(xRange: exclX, yRange: exclY)
+        if totalInteriorCount - excl.count < max(16, totalInteriorCount / 5) {
+            excl = subj
+        }
+
+        let subjCount = max(1, subj.count)
+        let subjMean = subj.lapSum / Double(subjCount)
+        let subjVariance = max(0.0, (subj.lapSqSum / Double(subjCount)) - (subjMean * subjMean))
+
+        let bgCount = max(1, totalInteriorCount - excl.count)
+        let bgLapSum = totalLapSum - excl.lapSum
+        let bgLapSqSum = totalLapSqSum - excl.lapSqSum
+        let bgMean = bgLapSum / Double(bgCount)
+        let bgVariance = max(0.0, (bgLapSqSum / Double(bgCount)) - (bgMean * bgMean))
+
+        let bgJxx = max(0.0, totalJxx - excl.jxx)
+        let bgJyy = max(0.0, totalJyy - excl.jyy)
+        let bgJxy = totalJxy - excl.jxy
+
+        let trace = bgJxx + bgJyy
+        let diff = bgJxx - bgJyy
+        let disc = sqrt(diff * diff + 4.0 * bgJxy * bgJxy)
+        let anisotropy = trace > 1e-3 ? min(1.0, max(0.0, disc / trace)) : 0.0
+        let backgroundStreakiness = anisotropy * 100.0
+
+        // Dominant gradient orientation; perpendicular vector points along the pan streak axis.
+        let thetaGrad = 0.5 * atan2(2.0 * bgJxy, diff)
+        let ux = -sin(thetaGrad)
+        let uy = cos(thetaGrad)
+        let bgAlongPan = max(0.0, 0.5 * (trace - disc)) / Double(bgCount)
+        let subjAlongPan = max(
+            0.0,
+            (subj.jxx * ux * ux + 2.0 * subj.jxy * ux * uy + subj.jyy * uy * uy)
+        ) / Double(subjCount)
+        let alongPanRatio = subjAlongPan / max(1.0, bgAlongPan)
+
+        let subjectScore = PhotoFocusSharpnessAnalyzer.normalizedScore(for: subjVariance)
+        let backgroundScore = PhotoFocusSharpnessAnalyzer.normalizedScore(for: bgVariance)
+        let separationRatio = max(1.0, subjVariance) / max(1.0, bgVariance)
+        let scoreDelta = subjectScore - backgroundScore
+
+        let isStrongPanSeparation =
+            separationRatio >= 1.75
+            || scoreDelta >= 12.0
+            || (backgroundStreakiness >= 48.0 && backgroundScore < 62.0 && alongPanRatio >= 2.2)
+
+        let verdict: PanCheckVerdict
+        if subjectScore >= 55.0 {
+            if isStrongPanSeparation {
+                verdict = .panKeeper
+            } else if backgroundScore >= 46.0 {
+                verdict = .staticSharp
+            } else {
+                verdict = .borderlinePan
+            }
+        } else if subjectScore >= 38.0 {
+            if separationRatio < 0.85 && backgroundScore >= 48.0 {
+                verdict = .missedPanReject
+            } else {
+                verdict = .borderlinePan
+            }
+        } else {
+            if backgroundScore >= 45.0 || (backgroundScore >= 25.0 && separationRatio < 0.80) {
+                verdict = .missedPanReject
+            } else {
+                verdict = .mushyReject
+            }
+        }
+
+        return PanCheckEvaluation(
+            normalizedPoint: clamped,
+            regionSize: regionSize,
+            subjectScore: subjectScore,
+            backgroundScore: backgroundScore,
+            separationRatio: separationRatio,
+            alongPanRatio: alongPanRatio,
+            backgroundStreakiness: backgroundStreakiness,
+            subjectVariance: subjVariance,
+            backgroundVariance: bgVariance,
+            verdict: verdict
+        )
+    }
+}
+
 struct PhotoFocusSharpnessResult: Sendable {
     let normalizedFocusPoint: CGPoint
     let targetSource: FocusTargetSource
@@ -250,13 +574,34 @@ struct PhotoFocusSharpnessResult: Sendable {
 }
 
 enum PhotoFocusSharpnessAnalyzer {
+    fileprivate static func normalizedScore(for variance: Double) -> Double {
+        min(
+            100.0,
+            max(0.0, ((log10(max(1.0, variance)) - 0.85) / 2.25) * 100.0)
+        )
+    }
+
     static func analyze(_ image: UIImage, maxDimension: Int = 512) async -> PhotoFocusSharpnessResult? {
-        await VisionWorkQueue.run {
-            analyzeSync(image, maxDimension: maxDimension)
-        }
+        await analyzeWithField(image, maxDimension: maxDimension)?.result
     }
 
     static func analyzeSync(_ image: UIImage, maxDimension: Int = 512) -> PhotoFocusSharpnessResult? {
+        analyzeWithFieldSync(image, maxDimension: maxDimension)?.result
+    }
+
+    static func analyzeWithField(
+        _ image: UIImage,
+        maxDimension: Int = 512
+    ) async -> (result: PhotoFocusSharpnessResult, field: FocusSharpnessField)? {
+        await VisionWorkQueue.run {
+            analyzeWithFieldSync(image, maxDimension: maxDimension)
+        }
+    }
+
+    static func analyzeWithFieldSync(
+        _ image: UIImage,
+        maxDimension: Int = 512
+    ) -> (result: PhotoFocusSharpnessResult, field: FocusSharpnessField)? {
         autoreleasepool {
             let sourceSize = image.size
             guard sourceSize.width > 0, sourceSize.height > 0 else { return nil }
@@ -320,19 +665,47 @@ enum PhotoFocusSharpnessAnalyzer {
             }
 
             var laplacian = [Float](repeating: 0, count: pixelCount)
+            var gradX = [Float](repeating: 0, count: pixelCount)
+            var gradY = [Float](repeating: 0, count: pixelCount)
+            var totalLapSum = 0.0
+            var totalLapSqSum = 0.0
+            var totalJxx = 0.0
+            var totalJyy = 0.0
+            var totalJxy = 0.0
+            let totalInteriorCount = max(0, (width - 2) * (height - 2))
+
             luminance.withUnsafeBufferPointer { lumBuf in
                 let lum = lumBuf.baseAddress!
                 laplacian.withUnsafeMutableBufferPointer { lapBuf in
-                    let dst = lapBuf.baseAddress!
-                    for y in 1..<(height - 1) {
-                        let row = y * width
-                        for x in 1..<(width - 1) {
-                            let idx = row + x
-                            dst[idx] = 4.0 * lum[idx]
-                                - lum[idx - 1]
-                                - lum[idx + 1]
-                                - lum[idx - width]
-                                - lum[idx + width]
+                    gradX.withUnsafeMutableBufferPointer { gxBuf in
+                        gradY.withUnsafeMutableBufferPointer { gyBuf in
+                            let lapDst = lapBuf.baseAddress!
+                            let gxDst = gxBuf.baseAddress!
+                            let gyDst = gyBuf.baseAddress!
+                            for y in 1..<(height - 1) {
+                                let row = y * width
+                                for x in 1..<(width - 1) {
+                                    let idx = row + x
+                                    let l = 4.0 * lum[idx]
+                                        - lum[idx - 1]
+                                        - lum[idx + 1]
+                                        - lum[idx - width]
+                                        - lum[idx + width]
+                                    let gx = 0.5 * (lum[idx + 1] - lum[idx - 1])
+                                    let gy = 0.5 * (lum[idx + width] - lum[idx - width])
+                                    lapDst[idx] = l
+                                    gxDst[idx] = gx
+                                    gyDst[idx] = gy
+                                    let dl = Double(l)
+                                    let dgx = Double(gx)
+                                    let dgy = Double(gy)
+                                    totalLapSum += dl
+                                    totalLapSqSum += dl * dl
+                                    totalJxx += dgx * dgx
+                                    totalJyy += dgy * dgy
+                                    totalJxy += dgx * dgy
+                                }
+                            }
                         }
                     }
                 }
@@ -369,18 +742,29 @@ enum PhotoFocusSharpnessAnalyzer {
                 yRange: 1...(height - 2)
             )
             let effectiveVariance = max(focusVariance, globalVariance * 0.75)
-            let normalizedScore = min(
-                100.0,
-                max(0.0, ((log10(max(1.0, effectiveVariance)) - 0.85) / 2.25) * 100.0)
-            )
+            let score = normalizedScore(for: effectiveVariance)
 
-            return PhotoFocusSharpnessResult(
+            let result = PhotoFocusSharpnessResult(
                 normalizedFocusPoint: focusPoint,
                 targetSource: source,
-                sharpnessScore: normalizedScore,
+                sharpnessScore: score,
                 rawVariance: effectiveVariance,
-                qualityTier: SharpnessQualityTier(score: normalizedScore)
+                qualityTier: SharpnessQualityTier(score: score)
             )
+            let field = FocusSharpnessField(
+                width: width,
+                height: height,
+                laplacian: laplacian,
+                gradX: gradX,
+                gradY: gradY,
+                totalLapSum: totalLapSum,
+                totalLapSqSum: totalLapSqSum,
+                totalInteriorCount: totalInteriorCount,
+                totalJxx: totalJxx,
+                totalJyy: totalJyy,
+                totalJxy: totalJxy
+            )
+            return (result, field)
         }
     }
 
