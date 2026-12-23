@@ -525,11 +525,15 @@ final class GearPlannerTests: XCTestCase {
                 + ExtendedGearDatabase.allEntries.count
                 + FieldAndStudioGearDatabase.allEntries.count
                 + ProFieldGearDatabase.allEntries.count
+                + ExtraFieldGearDatabase.allEntries.count
         )
         XCTAssertEqual(ExtendedGearDatabase.allEntries.count, 154)
         XCTAssertEqual(FieldAndStudioGearDatabase.allEntries.count, 154)
         XCTAssertEqual(ProFieldGearDatabase.allEntries.count, 119)
-        XCTAssertEqual(entries.count, 773)
+        XCTAssertEqual(ExtraFieldGearDatabase.allEntries.count, 44)
+        XCTAssertEqual(ExtraFieldGearDatabase.wirelessAudio.filter { $0.category == .audio }.count, 12)
+        XCTAssertTrue(ExtraFieldGearDatabase.extraPowerBanks.allSatisfy { $0.category == .power && ($0.specs.energyCapacityWh ?? 0) <= 160 })
+        XCTAssertEqual(entries.count, 817)
         XCTAssertEqual(BuiltInGearDatabase.byID.count, entries.count)
         XCTAssertEqual(Set(entries.map(\.id)).count, entries.count)
 
@@ -1131,9 +1135,9 @@ final class GearPlannerTests: XCTestCase {
         XCTAssertEqual(GearCategory.allCases.count, 12)
         let presentCategories = Set(allEntries.map(\.category))
         XCTAssertEqual(presentCategories, Set(GearCategory.allCases))
-        XCTAssertEqual(allEntries.count, 773)
+        XCTAssertEqual(allEntries.count, 817)
         XCTAssertEqual(allEntries.filter { $0.category == .chargers }.count, 34)
-        XCTAssertEqual(allEntries.filter { $0.category == .power }.count, 49)
+        XCTAssertEqual(allEntries.filter { $0.category == .power }.count, 58)
 
         // 1. Portable SSDs & Pro Card Readers (24)
         let storageItems = FieldAndStudioGearDatabase.portableSSDsAndReaders
