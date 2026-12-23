@@ -482,7 +482,7 @@ struct OpenClawHubView: View {
                 HStack {
                     Text("Port")
                     Spacer()
-                    TextField("18789", value: $openClaw.config.port, format: .number)
+                    TextField("18789", value: $openClaw.config.port, format: .number.grouping(.never))
                         .keyboardType(.numberPad)
                         .multilineTextAlignment(.trailing)
                         .frame(width: 90)
@@ -505,7 +505,12 @@ struct OpenClawHubView: View {
                 HStack(spacing: 12) {
                     Button(openClaw.isAnyConnected ? "Reconnect" : "Connect") {
                         openClaw.gatewayToken = gatewayTokenDraft
-                        openClaw.reconnect()
+                        testStatusMessage = nil
+                        if openClaw.isAnyConnected {
+                            openClaw.reconnect()
+                        } else {
+                            openClaw.connect()
+                        }
                     }
                     .buttonStyle(.borderedProminent)
 
@@ -601,7 +606,7 @@ struct OpenClawHubView: View {
                 HStack {
                     Text("HTTP Port")
                     Spacer()
-                    TextField("18795", value: $openClaw.config.localMCPPort, format: .number)
+                    TextField("18795", value: $openClaw.config.localMCPPort, format: .number.grouping(.never))
                         .keyboardType(.numberPad)
                         .multilineTextAlignment(.trailing)
                         .frame(width: 90)
@@ -663,12 +668,24 @@ struct OpenClawHubView: View {
     }
 
     private func statusRow(title: String, state: OpenClawConnectionState) -> some View {
-        HStack {
-            Text(title)
-            Spacer()
-            Text(state.shortLabel)
-                .font(.system(size: 12, weight: .semibold, design: .rounded))
-                .foregroundStyle(state.isConnected ? Color.green : (state == .disconnected ? Theme.textSecondary : Color.orange))
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title)
+                Spacer()
+                if case .connecting = state {
+                    ProgressView().controlSize(.mini)
+                }
+                Text(state.shortLabel)
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .foregroundStyle(state.isConnected ? Color.green : (state == .disconnected ? Theme.textSecondary : Color.orange))
+            }
+            if let detail = state.detailMessage, !detail.isEmpty {
+                Text(detail)
+                    .font(.system(size: 11, design: .rounded))
+                    .foregroundStyle(state.isConnected ? Theme.textSecondary : Color.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
         }
     }
 

@@ -308,11 +308,49 @@ struct OpenClawConnectionConfig: Codable, Equatable, Sendable {
     }
 
     var gatewayWebSocketURL: URL? {
-        let cleanedHost = trimmedHost
-        guard !cleanedHost.isEmpty else { return nil }
-        let scheme = useTLS ? "wss" : "ws"
-        let formattedHost = cleanedHost.contains(":") ? "[\(cleanedHost)]" : cleanedHost
-        return URL(string: "\(scheme)://\(formattedHost):\(effectivePort)")
+        var cleaned = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        var scheme = useTLS ? "wss" : "ws"
+        if cleaned.lowercased().hasPrefix("wss://") {
+            scheme = "wss"
+            cleaned = String(cleaned.dropFirst(6))
+        } else if cleaned.lowercased().hasPrefix("ws://") {
+            scheme = "ws"
+            cleaned = String(cleaned.dropFirst(5))
+        } else if cleaned.lowercased().hasPrefix("https://") {
+            scheme = "wss"
+            cleaned = String(cleaned.dropFirst(8))
+        } else if cleaned.lowercased().hasPrefix("http://") {
+            scheme = "ws"
+            cleaned = String(cleaned.dropFirst(7))
+        }
+        if let slashIdx = cleaned.firstIndex(of: "/") {
+            cleaned = String(cleaned[..<slashIdx])
+        }
+        var resolvedHost = cleaned
+        var resolvedPort = effectivePort
+        if cleaned.hasPrefix("["), let close = cleaned.firstIndex(of: "]") {
+            resolvedHost = String(cleaned[cleaned.index(after: cleaned.startIndex)..<close])
+            let afterBracket = cleaned[cleaned.index(after: close)...]
+            if afterBracket.hasPrefix(":"),
+               let parsedPort = Int(afterBracket.dropFirst()),
+               (1...65535).contains(parsedPort) {
+                resolvedPort = parsedPort
+            }
+        } else if cleaned.filter({ $0 == ":" }).count == 1,
+                  let colon = cleaned.lastIndex(of: ":") {
+            let hostPart = String(cleaned[..<colon])
+            let portPart = String(cleaned[cleaned.index(after: colon)...])
+            if !hostPart.isEmpty {
+                resolvedHost = hostPart
+            }
+            if let parsedPort = Int(portPart), (1...65535).contains(parsedPort) {
+                resolvedPort = parsedPort
+            }
+        }
+        guard !resolvedHost.isEmpty else { return nil }
+        let formattedHost = resolvedHost.contains(":") ? "[\(resolvedHost)]" : resolvedHost
+        return URL(string: "\(scheme)://\(formattedHost):\(resolvedPort)")
     }
 
     var normalizedSessionKey: String {
@@ -617,6 +655,22 @@ enum OpenClawConnectionState: Equatable, Sendable {
         case .connected: return "Connected"
         case .pairingRequired: return "Approve Needed"
         case .error: return "Error"
+        }
+    }
+
+    var detailMessage: String? {
+        switch self {
+        case .disconnected, .connecting:
+            return nil
+        case .connected(let serverVersion, let protocolVersion):
+            if let serverVersion, !serverVersion.isEmpty {
+                return "Server \(serverVersion) · Protocol v\(protocolVersion)"
+            }
+            return "Protocol v\(protocolVersion)"
+        case .pairingRequired(_, let message):
+            return message.isEmpty ? "Approve this device on your OpenClaw Gateway." : message
+        case .error(let message):
+            return message.isEmpty ? "Connection failed." : message
         }
     }
 }

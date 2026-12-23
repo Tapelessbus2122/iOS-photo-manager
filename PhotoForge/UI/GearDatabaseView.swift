@@ -40,6 +40,9 @@ private enum DatabaseSeriesFilter: Identifiable {
     case sdUHSII
     case sdUHSI
     case microSD
+    case nextorageCards
+    case delkinCards
+    case owcCards
 
     // Power sub-filters
     case powerBanks
@@ -47,6 +50,7 @@ private enum DatabaseSeriesFilter: Identifiable {
     case chargers
     case ganChargers
     case vMountPower
+    case powerStations
     case ankerPower
     case ugreenPower
     case nitecorePower
@@ -82,11 +86,14 @@ private enum DatabaseSeriesFilter: Identifiable {
     case locationStrobes
     case flashTriggers
     case portableLEDs
+    case lightModifiers
+    case lightStands
     case sonyLighting
     case godoxLighting
 
     // Weather & Protection sub-filters
     case rainCovers
+    case lensCoat
     case cameraBackpacks
     case rollersHardCases
     case peakDesignWeather
@@ -102,6 +109,8 @@ private enum DatabaseSeriesFilter: Identifiable {
     case fieldMonitors
     case wirelessVideo
     case strapsClips
+    case cablesAndTether
+    case tracksideUtility
     case riggingTools
     case cleaningCare
 
@@ -114,6 +123,10 @@ private enum DatabaseSeriesFilter: Identifiable {
     // Audio sub-filters
     case wirelessMics
     case shotgunMics
+    case fieldRecorders
+    case lavalierMics
+    case timecodeSync
+    case headphones
     case sonyMIMics
 
     var id: String {
@@ -147,11 +160,15 @@ private enum DatabaseSeriesFilter: Identifiable {
         case .sdUHSII: return "sdUHSII"
         case .sdUHSI: return "sdUHSI"
         case .microSD: return "microSD"
+        case .nextorageCards: return "nextorageCards"
+        case .delkinCards: return "delkinCards"
+        case .owcCards: return "owcCards"
         case .powerBanks: return "powerBanks"
         case .cameraBatteries: return "cameraBatteries"
         case .chargers: return "chargers"
         case .ganChargers: return "ganChargers"
         case .vMountPower: return "vMountPower"
+        case .powerStations: return "powerStations"
         case .ankerPower: return "ankerPower"
         case .ugreenPower: return "ugreenPower"
         case .nitecorePower: return "nitecorePower"
@@ -181,9 +198,12 @@ private enum DatabaseSeriesFilter: Identifiable {
         case .locationStrobes: return "locationStrobes"
         case .flashTriggers: return "flashTriggers"
         case .portableLEDs: return "portableLEDs"
+        case .lightModifiers: return "lightModifiers"
+        case .lightStands: return "lightStands"
         case .sonyLighting: return "sonyLighting"
         case .godoxLighting: return "godoxLighting"
         case .rainCovers: return "rainCovers"
+        case .lensCoat: return "lensCoat"
         case .cameraBackpacks: return "cameraBackpacks"
         case .rollersHardCases: return "rollersHardCases"
         case .peakDesignWeather: return "peakDesignWeather"
@@ -197,6 +217,8 @@ private enum DatabaseSeriesFilter: Identifiable {
         case .fieldMonitors: return "fieldMonitors"
         case .wirelessVideo: return "wirelessVideo"
         case .strapsClips: return "strapsClips"
+        case .cablesAndTether: return "cablesAndTether"
+        case .tracksideUtility: return "tracksideUtility"
         case .riggingTools: return "riggingTools"
         case .cleaningCare: return "cleaningCare"
         case .tripods: return "tripods"
@@ -205,6 +227,10 @@ private enum DatabaseSeriesFilter: Identifiable {
         case .supportHeads: return "supportHeads"
         case .wirelessMics: return "wirelessMics"
         case .shotgunMics: return "shotgunMics"
+        case .fieldRecorders: return "fieldRecorders"
+        case .lavalierMics: return "lavalierMics"
+        case .timecodeSync: return "timecodeSync"
+        case .headphones: return "headphones"
         case .sonyMIMics: return "sonyMIMics"
         }
     }
@@ -240,11 +266,15 @@ private enum DatabaseSeriesFilter: Identifiable {
         case .sdUHSII: return "SD UHS-II"
         case .sdUHSI: return "SD UHS-I"
         case .microSD: return "microSD"
+        case .nextorageCards: return "Nextorage"
+        case .delkinCards: return "Delkin"
+        case .owcCards: return "OWC"
         case .powerBanks: return "Power Banks"
         case .cameraBatteries: return "Batteries"
         case .chargers: return "Battery Chargers"
         case .ganChargers: return "GaN / Wall"
         case .vMountPower: return "V-Mount"
+        case .powerStations: return "Power Stations"
         case .ankerPower: return "Anker"
         case .ugreenPower: return "UGREEN"
         case .nitecorePower: return "Nitecore"
@@ -274,9 +304,12 @@ private enum DatabaseSeriesFilter: Identifiable {
         case .locationStrobes: return "Strobes"
         case .flashTriggers: return "Triggers"
         case .portableLEDs: return "Portable LEDs"
+        case .lightModifiers: return "Modifiers"
+        case .lightStands: return "Stands"
         case .sonyLighting: return "Sony"
         case .godoxLighting: return "Godox"
         case .rainCovers: return "Rain Covers"
+        case .lensCoat: return "LensCoat"
         case .cameraBackpacks: return "Backpacks"
         case .rollersHardCases: return "Rollers & Cases"
         case .peakDesignWeather: return "Peak Design"
@@ -290,6 +323,8 @@ private enum DatabaseSeriesFilter: Identifiable {
         case .fieldMonitors: return "Monitors"
         case .wirelessVideo: return "Wireless Video"
         case .strapsClips: return "Straps & Clips"
+        case .cablesAndTether: return "Cables & Tether"
+        case .tracksideUtility: return "Trackside"
         case .riggingTools: return "Rigging & Tools"
         case .cleaningCare: return "Cleaning"
         case .tripods: return "Tripods"
@@ -298,6 +333,10 @@ private enum DatabaseSeriesFilter: Identifiable {
         case .supportHeads: return "Support Heads"
         case .wirelessMics: return "Wireless Kits"
         case .shotgunMics: return "Shotgun Mics"
+        case .fieldRecorders: return "Recorders"
+        case .lavalierMics: return "Lavaliers"
+        case .timecodeSync: return "Timecode"
+        case .headphones: return "Headphones"
         case .sonyMIMics: return "Sony MI Shoe"
         }
     }
@@ -314,12 +353,12 @@ private enum DatabaseSeriesFilter: Identifiable {
         case .memoryCards:
             return [
                 .all,
-                .sonyCards, .lexarCards, .sandiskCards, .progradeCards, .angelbirdCards, .samsungCards, .kingstonCards,
+                .sonyCards, .nextorageCards, .delkinCards, .owcCards, .lexarCards, .sandiskCards, .progradeCards, .angelbirdCards, .samsungCards, .kingstonCards,
                 .cfexpressA, .cfexpressB, .sdUHSII, .sdUHSI, .microSD
             ]
         case .power:
             return [
-                .all, .powerBanks, .cameraBatteries, .vMountPower,
+                .all, .powerBanks, .cameraBatteries, .vMountPower, .powerStations,
                 .ankerPower, .ugreenPower, .nitecorePower, .shargePower, .xiaomiPower,
                 .smallRigPower, .djiPower, .sonyPower
             ]
@@ -340,15 +379,15 @@ private enum DatabaseSeriesFilter: Identifiable {
         case .support:
             return [.all, .tripods, .monopods, .gimbals, .supportHeads]
         case .lighting:
-            return [.all, .speedlights, .locationStrobes, .flashTriggers, .portableLEDs, .sonyLighting, .godoxLighting]
+            return [.all, .speedlights, .locationStrobes, .flashTriggers, .portableLEDs, .lightModifiers, .lightStands, .sonyLighting, .godoxLighting]
         case .audio:
-            return [.all, .wirelessMics, .shotgunMics, .sonyMIMics]
+            return [.all, .wirelessMics, .shotgunMics, .fieldRecorders, .lavalierMics, .timecodeSync, .headphones, .sonyMIMics]
         case .weather:
-            return [.all, .rainCovers, .cameraBackpacks, .rollersHardCases, .peakDesignWeather, .thinkTankWeather, .pelicanCases]
+            return [.all, .rainCovers, .lensCoat, .cameraBackpacks, .rollersHardCases, .peakDesignWeather, .thinkTankWeather, .pelicanCases]
         case .accessories:
             return [
                 .all, .smallRigAccessories, .cameraCages, .actionCages, .lensFilters, .teleconverters,
-                .fieldMonitors, .wirelessVideo, .strapsClips, .riggingTools, .cleaningCare
+                .fieldMonitors, .wirelessVideo, .strapsClips, .cablesAndTether, .tracksideUtility, .riggingTools, .cleaningCare
             ]
         default:
             return []
@@ -416,6 +455,12 @@ private enum DatabaseSeriesFilter: Identifiable {
             return entry.series == "SD UHS-I"
         case .microSD:
             return entry.series == "microSD"
+        case .nextorageCards:
+            return entry.brand == "Nextorage"
+        case .delkinCards:
+            return entry.brand == "Delkin Devices"
+        case .owcCards:
+            return entry.brand == "OWC"
         case .powerBanks:
             return entry.specs.powerKind == .powerBank
         case .cameraBatteries:
@@ -426,6 +471,8 @@ private enum DatabaseSeriesFilter: Identifiable {
             return entry.specs.powerKind == .acAdapter
         case .vMountPower:
             return entry.series == "V-Mount Battery"
+        case .powerStations:
+            return entry.series == "Power Station"
         case .ankerPower:
             return entry.brand == "Anker"
         case .ugreenPower:
@@ -484,12 +531,18 @@ private enum DatabaseSeriesFilter: Identifiable {
             return entry.series == "Flash Trigger"
         case .portableLEDs:
             return entry.series == "Portable LED"
+        case .lightModifiers:
+            return entry.series == "Light Modifier"
+        case .lightStands:
+            return entry.series == "Light Stand"
         case .sonyLighting:
             return entry.brand == "Sony"
         case .godoxLighting:
             return entry.brand == "Godox"
         case .rainCovers:
             return entry.series == "Rain Cover"
+        case .lensCoat:
+            return entry.brand == "LensCoat"
         case .cameraBackpacks:
             return entry.series == "Camera Backpack"
         case .rollersHardCases:
@@ -516,6 +569,10 @@ private enum DatabaseSeriesFilter: Identifiable {
             return entry.series == "Wireless Video"
         case .strapsClips:
             return entry.series == "Strap / Clip"
+        case .cablesAndTether:
+            return entry.series == "Cables & Tether"
+        case .tracksideUtility:
+            return entry.series == "Trackside / Utility"
         case .riggingTools:
             return entry.series == "Rigging / Tool"
         case .cleaningCare:
@@ -532,6 +589,14 @@ private enum DatabaseSeriesFilter: Identifiable {
             return entry.series == "Wireless Mic"
         case .shotgunMics:
             return entry.series == "Shotgun Mic"
+        case .fieldRecorders:
+            return entry.series == "Field Recorder"
+        case .lavalierMics:
+            return entry.series == "Lavalier Mic"
+        case .timecodeSync:
+            return entry.series == "Timecode Sync"
+        case .headphones:
+            return entry.series == "Headphones"
         case .sonyMIMics:
             return entry.brand == "Sony" && entry.category == .audio
         }
