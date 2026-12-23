@@ -19,7 +19,7 @@ permissions:
   actions: read
 
 env:
-  VERSION: "2.0.0"
+  VERSION: "2.0.1"
 
 jobs:
   check:
@@ -346,6 +346,10 @@ jobs:
             Unsigned iOS build of PhotoForge — RAW denoising with RawForge's TreeNet models, 16-bit linear DNG export, a motorsport event and session workflow, incremental backup, and external SSD / SMB / FTP / SFTP / WebDAV file management.
 
             **Install:** the IPA is not code signed. Sideload it with AltStore, Sideloadly or Xcode using your own Apple ID, or sign it with your team before installing. In LiveContainer, turn on "Fix File Picker" (and leave "(Legacy) Fix File Picker" off) in PhotoForge's settings so external drives can be added.
+
+            **What's new in v2.0.1**
+            - **OpenClaw Connection Fixes:** Uses the `connect.challenge` server timestamp (`ts`) as `device.signedAt`, serializes `connect()` / `disconnect()` / `reconnect()` lifecycle tasks so `stop()` can no longer race after `start()`, fixes WebSocket `1008` classification so non-pairing auth/protocol failures report `.error(message)` and halt reconnect loops, bumps handshake timeouts (`connect.challenge` 6s → 15s, `connect` 15s → 20s), preserves inline port/scheme in `gatewayWebSocketURL`, removes thousands grouping on port fields, displays a connecting spinner plus real error/pairing messages in Live Status, and updates `testConnection()` to wait up to 10s for state to settle.
+            - **Built-in Gear Database Expansion:** Expanded catalog from 654 → **817** unique items (added pro audio, Nextorage/Delkin/OWC cards, light modifiers/stands, cables/routers, support/heads, telephoto covers, trackside utility, straps/cleaning/care, power banks, wireless audio, and chargers).
 
             **What's new in v2.0.0**
             - **Bidirectional OpenClaw Agent Integration:** Connects directly to an OpenClaw Gateway on your LAN or router VPN via native Gateway Protocol v4 WebSockets (`role: operator` for in-app chat and `role: node` for tool calls using Ed25519 V3 device auth), plus an optional local Streamable HTTP MCP server (`:18795` with Bearer auth). Includes a unified 22-tool registry across Motorsport & Culling, Gear Planner & Power, Workflows/Denoise/Files, and Backups/Sync (never exposing permanent file deletion or Keychain secrets), tiered permissions with a Read-Only kill switch, on-screen approval prompts and audit log, dedicated `photoforge` session with session/agent picker, GPS-stripped JPEG previews, configurable background power policy, a new **OpenClaw Agent** Workflow step, a 4-tab OpenClaw Hub, and contextual "Ask OpenClaw" actions across Photo Review, Motorsport, and Gear Planner.
