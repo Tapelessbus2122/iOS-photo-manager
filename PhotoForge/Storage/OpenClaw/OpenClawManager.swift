@@ -120,6 +120,8 @@ final class OpenClawManager: ObservableObject {
     private var isBackgrounded = false
     private var wasPausedForBackground = false
     private var wantsConnection = false
+    private var connectionRevision: UInt64 = 0
+    private var lifecycleTask: Task<Void, Never>?
     private var approvalContinuations: [UUID: CheckedContinuation<Bool, Never>] = [:]
     private var approvalTimeoutTasks: [UUID: Task<Void, Never>] = [:]
     private var workflowReplyWaiters: [String: CheckedContinuation<String, Error>] = [:]
@@ -167,10 +169,10 @@ final class OpenClawManager: ObservableObject {
         if !parts.isEmpty {
             return "Connected · \(parts.joined(separator: " + "))"
         }
-        if case .connecting = operatorState { return "Connecting…" }
-        if case .connecting = nodeState { return "Connecting…" }
         if case .error(let msg) = operatorState { return msg }
         if case .error(let msg) = nodeState { return msg }
+        if case .connecting = operatorState { return "Connecting…" }
+        if case .connecting = nodeState { return "Connecting…" }
         return "Offline"
     }
 
@@ -315,46 +317,90 @@ final class OpenClawManager: ObservableObject {
         wantsConnection = true
         wasPausedForBackground = false
         saveState()
+        launchConnectSequence(stopFirst: false)
+    }
 
-        if let wsURL = config.gatewayWebSocketURL {
-            let displayName = config.deviceDisplayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? OpenClawDeviceIdentity.defaultDisplayName()
-                : config.deviceDisplayName
-            let sharedProvider = sharedTokenProvider
-            let opTokenProvider = cachedOperatorTokenProvider
-            let ndTokenProvider = cachedNodeTokenProvider
+    func disconnect(userInitiated: Bool = true) {
+        if userInitiated {
+            wantsConnection = false
+            wasPausedForBackground = false
+        }
+        connectionRevision &+= 1
+        lifecycleTask?.cancel()
+        let opClient = operatorClient
+        let ndClient = nodeClient
+        lifecycleTask = Task {
+            await opClient.stop()
+            await ndClient.stop()
+        }
+        mcpServer.stop()
+    }
 
-            if config.enableOperatorRole {
-                Task {
-                    await operatorClient.start(
-                        url: wsURL,
-                        displayName: displayName,
-                        sharedTokenProvider: sharedProvider,
-                        cachedDeviceTokenProvider: opTokenProvider,
-                        autoReconnect: true
-                    )
-                }
-            } else {
-                Task { await operatorClient.stop() }
+    func reconnect() {
+        wantsConnection = true
+        wasPausedForBackground = false
+        saveState()
+        mcpServer.stop()
+        launchConnectSequence(stopFirst: true)
+    }
+
+    private func launchConnectSequence(stopFirst: Bool) {
+        connectionRevision &+= 1
+        let rev = connectionRevision
+        lifecycleTask?.cancel()
+
+        let wsURL = config.gatewayWebSocketURL
+        let enableOp = config.enableOperatorRole
+        let enableNode = config.enableNodeRole
+        let displayName = config.deviceDisplayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? OpenClawDeviceIdentity.defaultDisplayName()
+            : config.deviceDisplayName
+        let sharedProvider = sharedTokenProvider
+        let opTokenProvider = cachedOperatorTokenProvider
+        let ndTokenProvider = cachedNodeTokenProvider
+        let opClient = operatorClient
+        let ndClient = nodeClient
+
+        lifecycleTask = Task { [weak self] in
+            if stopFirst {
+                await opClient.stop()
+                await ndClient.stop()
             }
+            guard !Task.isCancelled else { return }
+            let isCurrent = await MainActor.run { self?.connectionRevision == rev }
+            guard isCurrent else { return }
 
-            if config.enableNodeRole {
-                Task {
-                    await nodeClient.start(
-                        url: wsURL,
-                        displayName: displayName,
-                        sharedTokenProvider: sharedProvider,
-                        cachedDeviceTokenProvider: ndTokenProvider,
-                        autoReconnect: true
-                    )
-                }
+            if let wsURL {
+                async let opWork: Void = {
+                    if enableOp {
+                        await opClient.start(
+                            url: wsURL,
+                            displayName: displayName,
+                            sharedTokenProvider: sharedProvider,
+                            cachedDeviceTokenProvider: opTokenProvider,
+                            autoReconnect: true
+                        )
+                    } else {
+                        await opClient.stop()
+                    }
+                }()
+                async let ndWork: Void = {
+                    if enableNode {
+                        await ndClient.start(
+                            url: wsURL,
+                            displayName: displayName,
+                            sharedTokenProvider: sharedProvider,
+                            cachedDeviceTokenProvider: ndTokenProvider,
+                            autoReconnect: true
+                        )
+                    } else {
+                        await ndClient.stop()
+                    }
+                }()
+                _ = await (opWork, ndWork)
             } else {
-                Task { await nodeClient.stop() }
-            }
-        } else {
-            Task {
-                await operatorClient.stop()
-                await nodeClient.stop()
+                await opClient.stop()
+                await ndClient.stop()
             }
         }
 
@@ -365,30 +411,23 @@ final class OpenClawManager: ObservableObject {
         }
     }
 
-    func disconnect(userInitiated: Bool = true) {
-        if userInitiated {
-            wantsConnection = false
-            wasPausedForBackground = false
-        }
-        Task {
-            await operatorClient.stop()
-            await nodeClient.stop()
-        }
-        mcpServer.stop()
-    }
-
-    func reconnect() {
-        disconnect(userInitiated: false)
-        connect()
-    }
-
     func testConnection() async -> String {
         guard config.gatewayWebSocketURL != nil else {
             return OpenClawManagerError.invalidGatewayURL.localizedDescription
         }
         if !operatorState.isConnected {
-            connect()
-            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            reconnect()
+            let deadline = Date().addingTimeInterval(10.0)
+            while Date() < deadline {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                switch operatorState {
+                case .connected, .pairingRequired, .error:
+                    break
+                case .disconnected, .connecting:
+                    continue
+                }
+                break
+            }
         }
         if operatorState.isConnected {
             do {
@@ -397,6 +436,9 @@ final class OpenClawManager: ObservableObject {
             } catch {
                 return "Connected, status check returned: \(error.localizedDescription)"
             }
+        }
+        if let detail = operatorState.detailMessage {
+            return detail
         }
         return statusSummary
     }

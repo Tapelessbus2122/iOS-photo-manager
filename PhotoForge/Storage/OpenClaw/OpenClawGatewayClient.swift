@@ -158,12 +158,18 @@ actor OpenClawGatewayClient {
     var onChatEvent: (@Sendable (OpenClawChatStreamEvent) -> Void)?
     var onNodeInvokeRequest: (@Sendable (OpenClawNodeInvokeRequest) -> Void)?
 
+    private struct ChallengePayload: Sendable {
+        let nonce: String
+        let ts: Int64?
+    }
+
     private var transport: OpenClawWebSocketTransport?
     private var receiveTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var watchdogTask: Task<Void, Never>?
+    private var challengeTimeoutTask: Task<Void, Never>?
     private var pending: [String: CheckedContinuation<OpenClawJSONValue, Error>] = [:]
-    private var challengeContinuation: CheckedContinuation<String, Error>?
+    private var challengeContinuation: CheckedContinuation<ChallengePayload, Error>?
     private var lastInboundAt = Date()
     private var shouldReconnect = false
     private var reconnectAttempt = 0
@@ -260,9 +266,9 @@ actor OpenClawGatewayClient {
             await self?.runReceiveLoop(transport: ws, generation: gen)
         }
 
-        let nonce: String
+        let challenge: ChallengePayload
         do {
-            nonce = try await waitForChallengeNonce(timeoutSeconds: 6.0)
+            challenge = try await waitForChallengeNonce(timeoutSeconds: 15.0)
         } catch {
             guard gen == connectionGeneration else { return }
             teardownSocket()
@@ -275,6 +281,7 @@ actor OpenClawGatewayClient {
         let cachedDeviceToken = cachedDeviceTokenProvider()?.trimmingCharacters(in: .whitespacesAndNewlines)
         // Always sign with the exact same effective token sent in auth.token
         let effectiveToken = !sharedToken.isEmpty ? sharedToken : (cachedDeviceToken ?? "")
+        let signedAtMs = challenge.ts ?? Int64(Date().timeIntervalSince1970 * 1000)
 
         do {
             let deviceObj = try identity.makeConnectDeviceObject(
@@ -283,9 +290,10 @@ actor OpenClawGatewayClient {
                 role: role.rawValue,
                 scopes: role.requestedScopes,
                 token: effectiveToken,
-                nonce: nonce,
+                nonce: challenge.nonce,
                 platform: platform,
-                deviceFamily: deviceFamily
+                deviceFamily: deviceFamily,
+                signedAtMs: signedAtMs
             )
 
             var authObj: [String: OpenClawJSONValue] = [:]
@@ -321,7 +329,7 @@ actor OpenClawGatewayClient {
                 params["auth"] = .object(authObj)
             }
 
-            let payload = try await sendRequest(method: "connect", params: .object(params), timeoutSeconds: 15.0)
+            let payload = try await sendRequest(method: "connect", params: .object(params), timeoutSeconds: 20.0)
             guard gen == connectionGeneration else { return }
 
             let hello = parseHelloOk(payload)
@@ -336,46 +344,63 @@ actor OpenClawGatewayClient {
             onHello?(hello)
         } catch let error as OpenClawGatewayError {
             guard gen == connectionGeneration else { return }
+            let message = error.localizedDescription
             if case .pairingRequired = error {
                 shouldReconnect = false
                 teardownSocket()
-                updateState(.pairingRequired(deviceID: identity.deviceID, message: error.localizedDescription))
+                updateState(.pairingRequired(deviceID: identity.deviceID, message: message))
                 return
             }
-            if isPairingErrorMessage(error.localizedDescription) {
+            if isPairingErrorMessage(message) {
                 shouldReconnect = false
                 teardownSocket()
-                updateState(.pairingRequired(deviceID: identity.deviceID, message: error.localizedDescription))
+                updateState(.pairingRequired(deviceID: identity.deviceID, message: message))
+                return
+            }
+            if isNonRetryableAuthOrProtocolError(message) {
+                shouldReconnect = false
+                teardownSocket()
+                updateState(.error(message))
                 return
             }
             teardownSocket()
-            updateState(.error(error.localizedDescription))
+            updateState(.error(message))
             scheduleReconnectIfNeeded(gen: connectionGeneration)
         } catch {
             guard gen == connectionGeneration else { return }
-            if isPairingErrorMessage(error.localizedDescription) {
+            let message = error.localizedDescription
+            if isPairingErrorMessage(message) {
                 shouldReconnect = false
                 teardownSocket()
-                updateState(.pairingRequired(deviceID: identity.deviceID, message: error.localizedDescription))
+                updateState(.pairingRequired(deviceID: identity.deviceID, message: message))
+                return
+            }
+            if isNonRetryableAuthOrProtocolError(message) {
+                shouldReconnect = false
+                teardownSocket()
+                updateState(.error(message))
                 return
             }
             teardownSocket()
-            updateState(.error(error.localizedDescription))
+            updateState(.error(message))
             scheduleReconnectIfNeeded(gen: connectionGeneration)
         }
     }
 
-    private func waitForChallengeNonce(timeoutSeconds: Double) async throws -> String {
-        try await withCheckedThrowingContinuation { continuation in
+    private func waitForChallengeNonce(timeoutSeconds: Double) async throws -> ChallengePayload {
+        challengeTimeoutTask?.cancel()
+        return try await withCheckedThrowingContinuation { continuation in
             self.challengeContinuation = continuation
-            Task { [weak self] in
+            self.challengeTimeoutTask = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                guard !Task.isCancelled else { return }
                 await self?.expireChallengeWaiter()
             }
         }
     }
 
     private func expireChallengeWaiter() {
+        challengeTimeoutTask = nil
         guard let cont = challengeContinuation else { return }
         challengeContinuation = nil
         cont.resume(throwing: OpenClawGatewayError.challengeTimeout)
@@ -396,6 +421,9 @@ actor OpenClawGatewayClient {
                 if isPairingErrorMessage(msg) {
                     shouldReconnect = false
                     updateState(.pairingRequired(deviceID: identity.deviceID, message: msg))
+                } else if isNonRetryableAuthOrProtocolError(msg) {
+                    shouldReconnect = false
+                    updateState(.error(msg))
                 } else if shouldReconnect {
                     updateState(.error(wasConnected ? "Connection lost: \(msg)" : msg))
                     scheduleReconnectIfNeeded(gen: connectionGeneration)
@@ -440,7 +468,11 @@ actor OpenClawGatewayClient {
                 if let nonce = payload?["nonce"]?.stringValue, !nonce.isEmpty,
                    let cont = challengeContinuation {
                     challengeContinuation = nil
-                    cont.resume(returning: nonce)
+                    challengeTimeoutTask?.cancel()
+                    challengeTimeoutTask = nil
+                    let rawTS = payload?["ts"]?.int64Value
+                    let validTS = rawTS.flatMap { $0 >= 0 ? $0 : nil }
+                    cont.resume(returning: ChallengePayload(nonce: nonce, ts: validTS))
                 }
 
             case "tick":
@@ -523,6 +555,8 @@ actor OpenClawGatewayClient {
         receiveTask = nil
         watchdogTask?.cancel()
         watchdogTask = nil
+        challengeTimeoutTask?.cancel()
+        challengeTimeoutTask = nil
         transport?.close(code: .normalClosure, reason: "closing")
         transport = nil
         if let cont = challengeContinuation {
@@ -545,8 +579,22 @@ actor OpenClawGatewayClient {
         let lower = message.lowercased()
         return lower.contains("pairing required")
             || lower.contains("not_paired")
-            || lower.contains("1008")
             || lower.contains("device_not_paired")
+            || lower.contains("not approved yet")
+    }
+
+    private func isNonRetryableAuthOrProtocolError(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return lower.contains("unauthorized")
+            || lower.contains("token mismatch")
+            || lower.contains("token missing")
+            || lower.contains("auth_token_")
+            || lower.contains("auth_scope_")
+            || lower.contains("device identity required")
+            || lower.contains("invalid connect")
+            || lower.contains("protocol mismatch")
+            || lower.contains("origin not allowed")
+            || lower.contains("forbidden")
     }
 
     // MARK: - Raw RPC

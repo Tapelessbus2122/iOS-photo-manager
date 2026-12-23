@@ -325,6 +325,134 @@ final class OpenClawTests: XCTestCase {
         }
     }
 
+    func testChallengeTimestampUsedAsDeviceSignedAt() async {
+        let identity = OpenClawDeviceIdentity.generate()
+        let mock = MockOpenClawTransport()
+        let expectedTS: Int64 = 1_755_000_123_456
+        let connectedExp = expectation(description: "connected using challenge ts")
+        var observedSignedAt: Int64?
+
+        mock.onSend = { text, transport in
+            guard let frame = OpenClawJSONValue.parse(text),
+                  frame["method"]?.stringValue == "connect",
+                  let id = frame["id"]?.stringValue else { return }
+            observedSignedAt = frame["params"]?["device"]?["signedAt"]?.int64Value
+            transport.enqueueInbound(.object([
+                "type": .string("res"),
+                "id": .string(id),
+                "ok": .bool(true),
+                "payload": .object([
+                    "type": .string("hello-ok"),
+                    "protocol": .int(4),
+                    "server": .object(["version": .string("2026.12.12")]),
+                    "auth": .object(["scopes": .array([.string("operator.read")])])
+                ])
+            ]))
+        }
+
+        let client = OpenClawGatewayClient(
+            role: .operator,
+            identity: identity,
+            deviceFamily: "iPhone",
+            transportFactory: { mock }
+        )
+        await client.setCallbacks(onStateChange: { state in
+            if case .connected = state {
+                connectedExp.fulfill()
+            }
+        })
+
+        mock.enqueueInbound(.object([
+            "type": .string("event"),
+            "event": .string("connect.challenge"),
+            "payload": .object([
+                "nonce": .string("nonce-ts"),
+                "ts": .int(expectedTS)
+            ])
+        ]))
+
+        await client.start(
+            url: URL(string: "ws://192.168.1.50:18789")!,
+            displayName: "PhotoForge iPhone",
+            sharedTokenProvider: { "tok" },
+            cachedDeviceTokenProvider: { nil },
+            autoReconnect: false
+        )
+
+        await fulfillment(of: [connectedExp], timeout: 3.0)
+        XCTAssertEqual(observedSignedAt, expectedTS)
+        await client.stop()
+    }
+
+    func testUnauthorized1008ReportsErrorNotPairingRequired() async {
+        let identity = OpenClawDeviceIdentity.generate()
+        let mock = MockOpenClawTransport()
+        let errorExp = expectation(description: "error state for unauthorized 1008")
+
+        mock.onSend = { text, transport in
+            guard let frame = OpenClawJSONValue.parse(text),
+                  frame["method"]?.stringValue == "connect",
+                  let id = frame["id"]?.stringValue else { return }
+            transport.enqueueInbound(.object([
+                "type": .string("res"),
+                "id": .string(id),
+                "ok": .bool(false),
+                "error": .object([
+                    "code": .string("1008"),
+                    "message": .string("unauthorized: gateway token mismatch")
+                ])
+            ]))
+        }
+
+        let client = OpenClawGatewayClient(
+            role: .operator,
+            identity: identity,
+            deviceFamily: "iPhone",
+            transportFactory: { mock }
+        )
+        await client.setCallbacks(onStateChange: { state in
+            if case .error(let msg) = state {
+                XCTAssertTrue(msg.lowercased().contains("token mismatch"))
+                errorExp.fulfill()
+            }
+        })
+
+        mock.enqueueInbound(.object([
+            "type": .string("event"),
+            "event": .string("connect.challenge"),
+            "payload": .object(["nonce": .string("n-unauth")])
+        ]))
+
+        await client.start(
+            url: URL(string: "ws://192.168.1.50:18789")!,
+            displayName: "PhotoForge iPhone",
+            sharedTokenProvider: { "wrong" },
+            cachedDeviceTokenProvider: { nil },
+            autoReconnect: true
+        )
+
+        await fulfillment(of: [errorExp], timeout: 3.0)
+        let state = await client.currentState
+        guard case .error = state else {
+            return XCTFail("Expected .error state for unauthorized 1008, got \(state)")
+        }
+    }
+
+    func testGatewayWebSocketURLPreservesInlinePortAndScheme() {
+        var cfg = OpenClawConnectionConfig()
+        cfg.port = 18789
+        cfg.useTLS = false
+
+        cfg.host = "192.168.1.50:19000"
+        XCTAssertEqual(cfg.gatewayWebSocketURL?.absoluteString, "ws://192.168.1.50:19000")
+
+        cfg.host = "wss://nas.example.com:8443/ws"
+        XCTAssertEqual(cfg.gatewayWebSocketURL?.absoluteString, "wss://nas.example.com:8443")
+
+        cfg.host = "[::1]:19123"
+        XCTAssertEqual(cfg.gatewayWebSocketURL?.absoluteString, "ws://[::1]:19123")
+    }
+
     func testNodeHandshakeToolsUpdateAndInvokeResult() async throws {
         let identity = OpenClawDeviceIdentity.generate()
         let mock = MockOpenClawTransport()
