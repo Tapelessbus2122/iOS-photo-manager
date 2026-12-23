@@ -524,10 +524,12 @@ final class GearPlannerTests: XCTestCase {
                 + ThirdPartyGearDatabase.allEntries.count
                 + ExtendedGearDatabase.allEntries.count
                 + FieldAndStudioGearDatabase.allEntries.count
+                + ProFieldGearDatabase.allEntries.count
         )
         XCTAssertEqual(ExtendedGearDatabase.allEntries.count, 154)
         XCTAssertEqual(FieldAndStudioGearDatabase.allEntries.count, 154)
-        XCTAssertEqual(entries.count, 654)
+        XCTAssertEqual(ProFieldGearDatabase.allEntries.count, 119)
+        XCTAssertEqual(entries.count, 773)
         XCTAssertEqual(BuiltInGearDatabase.byID.count, entries.count)
         XCTAssertEqual(Set(entries.map(\.id)).count, entries.count)
 
@@ -1129,9 +1131,9 @@ final class GearPlannerTests: XCTestCase {
         XCTAssertEqual(GearCategory.allCases.count, 12)
         let presentCategories = Set(allEntries.map(\.category))
         XCTAssertEqual(presentCategories, Set(GearCategory.allCases))
-        XCTAssertEqual(allEntries.count, 654)
-        XCTAssertEqual(allEntries.filter { $0.category == .chargers }.count, 26)
-        XCTAssertEqual(allEntries.filter { $0.category == .power }.count, 47)
+        XCTAssertEqual(allEntries.count, 773)
+        XCTAssertEqual(allEntries.filter { $0.category == .chargers }.count, 34)
+        XCTAssertEqual(allEntries.filter { $0.category == .power }.count, 49)
 
         // 1. Portable SSDs & Pro Card Readers (24)
         let storageItems = FieldAndStudioGearDatabase.portableSSDsAndReaders
@@ -1438,5 +1440,117 @@ final class GearPlannerTests: XCTestCase {
         XCTAssertEqual(importStore.inventory.first { $0.id == legacyAdapterItem.id }?.category, .chargers)
         XCTAssertEqual(importStore.inventory.first { $0.id == legacyBatteryItem.id }?.category, .power)
         XCTAssertEqual(importStore.inventory.first { $0.id == legacyBankItem.id }?.category, .power)
+    }
+
+    @MainActor
+    func testProFieldGearDatabaseAndAirlineChecks() throws {
+        let proEntries = ProFieldGearDatabase.allEntries
+        XCTAssertEqual(proEntries.count, 119)
+        let byModelCode = Dictionary(uniqueKeysWithValues: proEntries.compactMap { entry -> (String, GearCatalogEntry)? in
+            guard !entry.modelCode.isEmpty else { return nil }
+            return (entry.modelCode, entry)
+        })
+
+        // 1. Nextorage, Delkin & OWC Memory Cards (19)
+        let cards = ProFieldGearDatabase.nextorageDelkinOWCCards
+        XCTAssertEqual(cards.count, 19)
+        for card in cards {
+            XCTAssertEqual(card.category, .memoryCards)
+            XCTAssertFalse(card.specs.cardType.isEmpty)
+            XCTAssertGreaterThan(card.specs.capacityGB ?? 0, 0)
+            XCTAssertGreaterThan(card.specs.readSpeedMBs ?? 0, 0)
+            XCTAssertGreaterThan(card.specs.writeSpeedMBs ?? 0, 0)
+        }
+        for code in ["NX-A2PRO640G", "NX-B2PRO660G", "DDCA-P480", "OWC-ATLP-CFEA-960"] {
+            XCTAssertEqual(byModelCode[code]?.category, .memoryCards)
+        }
+
+        // 2. Pro Audio Recorders, Lavaliers, Timecode & Headphones (18)
+        let audio = ProFieldGearDatabase.proAudioAndMonitoring
+        XCTAssertEqual(audio.count, 18)
+        for item in audio {
+            XCTAssertEqual(item.category, .audio)
+            XCTAssertFalse(item.specs.interfaceType.isEmpty)
+            XCTAssertGreaterThan(item.weightGrams ?? 0, 0)
+        }
+        XCTAssertEqual(byModelCode["ZOM-F3"]?.series, "Field Recorder")
+        XCTAssertEqual(byModelCode["DPA-4060C"]?.series, "Lavalier Mic")
+        XCTAssertEqual(byModelCode["TS-E2"]?.series, "Timecode Sync")
+        XCTAssertEqual(byModelCode["MDR-7506"]?.series, "Headphones")
+
+        // 3. Light Modifiers & Stands (14)
+        let mods = ProFieldGearDatabase.lightModifiersAndStands
+        XCTAssertEqual(mods.count, 14)
+        for item in mods {
+            XCTAssertEqual(item.category, .lighting)
+            XCTAssertFalse(item.specs.interfaceType.isEmpty)
+            XCTAssertGreaterThan(item.weightGrams ?? 0, 0)
+        }
+        XCTAssertEqual(byModelCode["APU-LD3"]?.series, "Light Modifier")
+        XCTAssertEqual(byModelCode["MAN-5001B"]?.series, "Light Stand")
+
+        // 4. Cables, Docks, Travel Routers & Trackside Essentials (32)
+        let cables = ProFieldGearDatabase.cablesDocksAndRouters
+        let trackside = ProFieldGearDatabase.tracksideEssentials
+        XCTAssertEqual(cables.count, 18)
+        XCTAssertEqual(trackside.count, 14)
+        for item in cables + trackside {
+            XCTAssertEqual(item.category, .accessories)
+            XCTAssertNil(item.specs.filterThreadMM)
+            XCTAssertTrue(item.specs.mountSystem.isEmpty)
+            XCTAssertGreaterThan(item.weightGrams ?? 0, 0)
+        }
+        XCTAssertEqual(byModelCode["GL-MT3000"]?.series, "Cables & Tether")
+        XCTAssertEqual(byModelCode["RMT-P1BT"]?.series, "Trackside / Utility")
+
+        // 5. Support Heads, Monopods & Tripods (14)
+        let support = ProFieldGearDatabase.proSupportAndHeads
+        XCTAssertEqual(support.count, 14)
+        for item in support {
+            XCTAssertEqual(item.category, .support)
+            XCTAssertGreaterThan(item.specs.maxLoadKg ?? 0, 0)
+            XCTAssertFalse(item.specs.material.isEmpty)
+            XCTAssertGreaterThan(item.weightGrams ?? 0, 0)
+        }
+        XCTAssertEqual(byModelCode["WMB-WH200-2"]?.specs.maxLoadKg, 25.0)
+
+        // 6. LensCoat & Bags (12)
+        let covers = ProFieldGearDatabase.telephotoCoversAndBags
+        XCTAssertEqual(covers.count, 12)
+        for item in covers {
+            XCTAssertEqual(item.category, .weather)
+            XCTAssertFalse(item.specs.material.isEmpty)
+            XCTAssertNil(item.specs.filterThreadMM)
+            XCTAssertTrue(item.specs.mountSystem.isEmpty)
+        }
+        XCTAssertEqual(byModelCode["LC-S200600"]?.brand, "LensCoat")
+
+        // 7. Chargers, V-Mount & Portable Power Stations (10)
+        let power = ProFieldGearDatabase.proPowerAndChargers
+        XCTAssertEqual(power.count, 10)
+        for entry in power where entry.category == .chargers {
+            XCTAssertNil(entry.specs.energyCapacityWh)
+            if entry.specs.powerKind == .acAdapter {
+                XCTAssertTrue(entry.specs.batteryType.isEmpty)
+            } else {
+                XCTAssertFalse(entry.specs.batteryType.isEmpty)
+            }
+        }
+        let vb155 = try XCTUnwrap(byModelCode["SR-3581"])
+        let river3Plus = try XCTUnwrap(byModelCode["EF-RIVER3P"])
+        XCTAssertEqual(vb155.category, .power)
+        XCTAssertEqual(river3Plus.category, .power)
+        XCTAssertEqual(river3Plus.series, "Power Station")
+
+        let airlineList = GearPackingList(
+            title: "Trackside High-Wh Check",
+            entries: [
+                GearChecklistEntry(from: vb155),
+                GearChecklistEntry(from: river3Plus)
+            ]
+        )
+        let report = GearKitAnalyzer.analyze(list: airlineList)
+        XCTAssertGreaterThan(report.criticalCount, 0, "EcoFlow RIVER 3 Plus (286Wh) should flag airline limit")
+        XCTAssertGreaterThan(report.warningCount, 0, "SmallRig VB155 (155Wh) should flag 100-160Wh approval")
     }
 }
