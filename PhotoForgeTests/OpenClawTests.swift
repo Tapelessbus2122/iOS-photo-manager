@@ -462,17 +462,18 @@ final class OpenClawTests: XCTestCase {
         let stateURL = tempDir.appendingPathComponent("openclaw-state.json")
 
         // 1. Seed a legacy v1 state file (no presets / activePresetID keys) to verify auto-migration.
+        var legacyConfig = OpenClawConnectionConfig()
+        legacyConfig.host = "192.168.1.50"
+        legacyConfig.port = 18789
+        legacyConfig.useTLS = false
+        legacyConfig.defaultSessionKey = "photoforge"
+        legacyConfig.deviceDisplayName = "PhotoForge iPad"
+        legacyConfig.enableOperatorRole = true
+        legacyConfig.enableNodeRole = true
+        let legacyConfigObject = try JSONSerialization.jsonObject(with: JSONEncoder().encode(legacyConfig))
         let legacyJSON: [String: Any] = [
             "version": 1,
-            "config": [
-                "host": "192.168.1.50",
-                "port": 18789,
-                "useTLS": false,
-                "defaultSessionKey": "photoforge",
-                "deviceDisplayName": "PhotoForge iPad",
-                "enableOperatorRole": true,
-                "enableNodeRole": true
-            ]
+            "config": legacyConfigObject
         ]
         try JSONSerialization.data(withJSONObject: legacyJSON).write(to: stateURL)
 
