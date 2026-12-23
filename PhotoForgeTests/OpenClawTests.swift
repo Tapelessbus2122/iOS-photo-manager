@@ -453,6 +453,102 @@ final class OpenClawTests: XCTestCase {
         XCTAssertEqual(cfg.gatewayWebSocketURL?.absoluteString, "ws://[::1]:19123")
     }
 
+    @MainActor
+    func testConnectionPresetsCRUDPersistenceAndMigration() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openclaw-presets-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let stateURL = tempDir.appendingPathComponent("openclaw-state.json")
+
+        // 1. Seed a legacy v1 state file (no presets / activePresetID keys) to verify auto-migration.
+        let legacyJSON: [String: Any] = [
+            "version": 1,
+            "config": [
+                "host": "192.168.1.50",
+                "port": 18789,
+                "useTLS": false,
+                "defaultSessionKey": "photoforge",
+                "deviceDisplayName": "PhotoForge iPad",
+                "enableOperatorRole": true,
+                "enableNodeRole": true
+            ]
+        ]
+        try JSONSerialization.data(withJSONObject: legacyJSON).write(to: stateURL)
+
+        let mgr = OpenClawManager(
+            storageURL: stateURL,
+            identity: OpenClawDeviceIdentity.generate(),
+            sharedTokenProvider: { "" },
+            cachedOperatorTokenProvider: { nil },
+            cachedNodeTokenProvider: { nil },
+            localMCPTokenProvider: { "test-mcp-token" },
+            onDeviceTokenStore: { _, _ in },
+            autoStart: false
+        )
+
+        XCTAssertEqual(mgr.connectionPresets.count, 1)
+        XCTAssertEqual(mgr.activePreset?.name, "Default")
+        XCTAssertEqual(mgr.activePreset?.endpointSubtitle, "ws://192.168.1.50:18789")
+
+        // 2. Create a second preset with different host/port/TLS/session/roles.
+        mgr.config.host = "nas.example.com"
+        mgr.config.port = 8443
+        mgr.config.useTLS = true
+        mgr.config.defaultSessionKey = "trackside"
+        mgr.config.enableNodeRole = false
+        let remote = mgr.saveCurrentAsPreset(name: "Remote VPS", token: "super-secret-remote-token")
+        defer { OpenClawSecretStore.deletePresetTokens(for: remote.id) }
+        if let firstID = mgr.connectionPresets.first?.id {
+            defer { OpenClawSecretStore.deletePresetTokens(for: firstID) }
+        }
+
+        XCTAssertEqual(mgr.connectionPresets.count, 2)
+        XCTAssertEqual(mgr.activePresetID, remote.id)
+        XCTAssertEqual(remote.endpointSubtitle, "wss://nas.example.com:8443")
+
+        // Ensure secrets never leaked to JSON on disk.
+        let diskText = try String(contentsOf: stateURL, encoding: .utf8)
+        XCTAssertFalse(diskText.contains("super-secret-remote-token"))
+
+        // 3. Reload from disk and verify presets persist.
+        let reloaded = OpenClawManager(
+            storageURL: stateURL,
+            identity: OpenClawDeviceIdentity.generate(),
+            sharedTokenProvider: { "" },
+            cachedOperatorTokenProvider: { nil },
+            cachedNodeTokenProvider: { nil },
+            localMCPTokenProvider: { "test-mcp-token" },
+            onDeviceTokenStore: { _, _ in },
+            autoStart: false
+        )
+        XCTAssertEqual(reloaded.connectionPresets.count, 2)
+        XCTAssertEqual(reloaded.activePresetID, remote.id)
+
+        // 4. Switch back to Default without auto-reconnect and verify config updated.
+        let defaultPreset = reloaded.connectionPresets[0]
+        reloaded.selectPreset(id: defaultPreset.id, autoReconnect: false)
+        XCTAssertEqual(reloaded.config.host, "192.168.1.50")
+        XCTAssertEqual(reloaded.config.port, 18789)
+        XCTAssertFalse(reloaded.config.useTLS)
+        XCTAssertEqual(reloaded.activeSessionKey, "photoforge")
+        XCTAssertTrue(reloaded.config.enableNodeRole)
+
+        // 5. Rename, update unsaved changes, and delete.
+        reloaded.renamePreset(id: defaultPreset.id, to: "Home LAN")
+        XCTAssertEqual(reloaded.activePreset?.name, "Home LAN")
+
+        reloaded.config.port = 18799
+        XCTAssertTrue(reloaded.activePresetHasUnsavedChanges)
+        reloaded.updateActivePresetFromCurrentConfig()
+        XCTAssertFalse(reloaded.activePresetHasUnsavedChanges)
+        XCTAssertEqual(reloaded.activePreset?.port, 18799)
+
+        reloaded.deletePreset(id: remote.id)
+        XCTAssertEqual(reloaded.connectionPresets.count, 1)
+        OpenClawSecretStore.deletePresetTokens(for: defaultPreset.id)
+    }
+
     func testNodeHandshakeToolsUpdateAndInvokeResult() async throws {
         let identity = OpenClawDeviceIdentity.generate()
         let mock = MockOpenClawTransport()
