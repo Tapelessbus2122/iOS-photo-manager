@@ -27,6 +27,7 @@ struct OpenClawHubView: View {
     @State private var presetNameDraft = ""
     @State private var renamingPreset: OpenClawConnectionPreset?
     @State private var renamePresetDraft = ""
+    @FocusState private var isComposerFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -184,6 +185,12 @@ struct OpenClawHubView: View {
                         }
                     }
                     .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    dismissKeyboard()
                 }
                 .onChange(of: openClaw.messages.count) { _, _ in
                     if let last = openClaw.messages.last {
@@ -355,7 +362,7 @@ struct OpenClawHubView: View {
                 if msg.isStreaming {
                     HStack(spacing: 4) {
                         ProgressView().controlSize(.mini)
-                        Text("Streaming…")
+                        Text(msg.text.isEmpty ? "Thinking…" : "Streaming…")
                             .font(.system(size: 10, design: .rounded))
                             .foregroundStyle(Theme.textSecondary)
                     }
@@ -447,6 +454,7 @@ struct OpenClawHubView: View {
 
             TextField("Message OpenClaw…", text: $openClaw.draftText, axis: .vertical)
                 .lineLimit(1...5)
+                .focused($isComposerFocused)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(RoundedRectangle(cornerRadius: 16).fill(Theme.surfaceRaised))
@@ -488,6 +496,17 @@ struct OpenClawHubView: View {
             Section("Live Status") {
                 statusRow(title: "Operator Chat (WS)", state: openClaw.operatorState)
                 statusRow(title: "Node Tool Provider (WS)", state: openClaw.nodeState)
+                if openClaw.nodeState.isConnected {
+                    if let toolErr = openClaw.lastToolPublishError, !toolErr.isEmpty {
+                        Text("Tool publish failed: \(toolErr)")
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(.orange)
+                    } else if openClaw.publishedToolCount > 0 {
+                        Text("\(openClaw.publishedToolCount) PhotoForge tools published to Gateway")
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
                 HStack {
                     Text("Local MCP Server (HTTP)")
                     Spacer()
@@ -1003,6 +1022,11 @@ struct OpenClawHubView: View {
     }
 
     // MARK: - Helpers
+
+    private func dismissKeyboard() {
+        isComposerFocused = false
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
 
     private func copyText(_ value: String, label: String) {
         UIPasteboard.general.string = value

@@ -669,13 +669,33 @@ actor OpenClawGatewayClient {
         return rawMessages.compactMap { msg in
             let roleStr = msg["role"]?.stringValue?.lowercased() ?? "assistant"
             let role: OpenClawChatMessage.Role = roleStr == "user" ? .user : (roleStr == "system" ? .system : .assistant)
-            let text = Self.extractMessageText(from: msg)
+            let rawText = Self.extractMessageText(from: msg)
+            let text: String
+            switch role {
+            case .assistant:
+                text = OpenClawMessageFormatter.stripThinking(rawText)
+            case .user:
+                text = Self.stripInjectedContextBlock(from: rawText)
+            case .system:
+                text = rawText
+            }
             guard !text.isEmpty else { return nil }
             let id = msg["id"]?.stringValue ?? UUID().uuidString
             let tsMs = msg["timestamp"]?.int64Value ?? msg["ts"]?.int64Value
             let timestamp = tsMs.map { Date(timeIntervalSince1970: Double($0) / 1000.0) } ?? Date()
             return OpenClawChatMessage(id: id, role: role, text: text, timestamp: timestamp)
         }
+    }
+
+    static func stripInjectedContextBlock(from text: String) -> String {
+        let startMarker = "[PhotoForge Context]"
+        let endMarker = "[/PhotoForge Context]"
+        var result = text
+        while let start = result.range(of: startMarker),
+              let end = result.range(of: endMarker, range: start.upperBound..<result.endIndex) {
+            result.removeSubrange(start.lowerBound..<end.upperBound)
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     @discardableResult
@@ -686,9 +706,27 @@ actor OpenClawGatewayClient {
         contexts: [OpenClawContextDraft] = [],
         idempotencyKey: String = UUID().uuidString
     ) async throws -> String? {
+        let wireMessage: String
+        if contexts.isEmpty {
+            wireMessage = message
+        } else {
+            let contextLines = contexts.prefix(6).map { ctx -> String in
+                var block = "\(ctx.title): \(String(ctx.summary.prefix(1200)))"
+                if !ctx.detail.isEmpty {
+                    let details = ctx.detail.prefix(16)
+                        .sorted(by: { $0.key < $1.key })
+                        .map { "\($0.key)=\(String($0.value.prefix(400)))" }
+                        .joined(separator: "; ")
+                    block += " [\(details)]"
+                }
+                return block
+            }.joined(separator: "\n")
+            wireMessage = "[PhotoForge Context]\n\(contextLines)\n[/PhotoForge Context]\n\n\(message)"
+        }
+
         var params: [String: OpenClawJSONValue] = [
             "sessionKey": .string(sessionKey),
-            "message": .string(message),
+            "message": .string(wireMessage),
             "idempotencyKey": .string(idempotencyKey)
         ]
 
@@ -711,7 +749,7 @@ actor OpenClawGatewayClient {
             let appContexts: [OpenClawJSONValue] = contexts.prefix(6).map { ctx in
                 .object([
                     "title": .string(String(ctx.title.prefix(120))),
-                    "description": .string(String(ctx.summary.prefix(1000)))
+                    "description": .string(String(ctx.summary.prefix(1200)))
                 ])
             }
             params["appContext"] = .array(appContexts)

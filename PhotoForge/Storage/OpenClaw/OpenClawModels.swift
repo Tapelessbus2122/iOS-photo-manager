@@ -889,6 +889,48 @@ struct OpenClawChatMessage: Identifiable, Equatable, Sendable {
     }
 }
 
+enum OpenClawMessageFormatter {
+    private static let closedTagPatterns: [NSRegularExpression] = {
+        let tags = ["think", "thinking", "thought", "reasoning", "analysis"]
+        return tags.compactMap { tag in
+            try? NSRegularExpression(
+                pattern: "<\\s*\(tag)\\b[^>]*>[\\s\\S]*?<\\s*/\\s*\(tag)\\s*>",
+                options: [.caseInsensitive]
+            )
+        }
+    }()
+
+    private static let unclosedTagPatterns: [NSRegularExpression] = {
+        let tags = ["think", "thinking", "thought", "reasoning", "analysis"]
+        return tags.compactMap { tag in
+            try? NSRegularExpression(
+                pattern: "<\\s*\(tag)\\b[^>]*>[\\s\\S]*$",
+                options: [.caseInsensitive]
+            )
+        }
+    }()
+
+    static func stripThinking(_ text: String) -> String {
+        guard text.contains("<") else {
+            return text
+        }
+        var result = text
+        for regex in closedTagPatterns {
+            let range = NSRange(result.startIndex..., in: result)
+            result = regex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "")
+        }
+        for regex in unclosedTagPatterns {
+            let range = NSRange(result.startIndex..., in: result)
+            result = regex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "")
+        }
+        // Collapse 3+ consecutive newlines left behind after removing blocks.
+        while result.contains("\n\n\n") {
+            result = result.replacingOccurrences(of: "\n\n\n", with: "\n\n")
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
 // MARK: - Approvals, Audit Log & MCP Payloads
 
 struct OpenClawApprovalRequest: Identifiable, Equatable, Sendable {

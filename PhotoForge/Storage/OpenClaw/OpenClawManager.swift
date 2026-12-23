@@ -115,6 +115,8 @@ final class OpenClawManager: ObservableObject {
     @Published private(set) var localMCPActivePort: UInt16?
     @Published private(set) var localMCPError: String?
     @Published private(set) var lastChatError: String?
+    @Published private(set) var publishedToolCount: Int = 0
+    @Published private(set) var lastToolPublishError: String?
 
     private let storageURL: URL
     private let operatorClient: OpenClawGatewayClient
@@ -136,6 +138,7 @@ final class OpenClawManager: ObservableObject {
     private var approvalTimeoutTasks: [UUID: Task<Void, Never>] = [:]
     private var workflowReplyWaiters: [String: CheckedContinuation<String, Error>] = [:]
     private var workflowReplyBuffers: [String: String] = [:]
+    private var chatRawBuffers: [String: String] = [:]
 
     var isAnyConnected: Bool {
         operatorState.isConnected || nodeState.isConnected || localMCPRunning
@@ -626,7 +629,11 @@ final class OpenClawManager: ObservableObject {
         let descriptors = OpenClawToolRegistry.nodePluginToolDescriptors(for: permissions)
         do {
             try await nodeClient.nodePluginToolsUpdate(tools: descriptors)
+            publishedToolCount = descriptors.count
+            lastToolPublishError = nil
         } catch {
+            publishedToolCount = 0
+            lastToolPublishError = error.localizedDescription
             AppDiagnostics.record("openclaw.nodeToolsUpdate.failed \(error.localizedDescription)")
         }
         do {
@@ -724,13 +731,21 @@ final class OpenClawManager: ObservableObject {
             return
         }
 
+        var contextsToSend: [OpenClawContextDraft] = []
+        if let context {
+            contextsToSend.append(context)
+        }
+        if let liveSnapshot = toolRegistry.buildLiveContextSnapshot(permissions: permissions) {
+            contextsToSend.append(liveSnapshot)
+        }
+
         do {
             isStreaming = true
             let runID = try await operatorClient.chatSend(
                 sessionKey: activeSessionKey,
                 message: text,
                 attachments: attachments,
-                contexts: context.map { [$0] } ?? []
+                contexts: contextsToSend
             )
             if let runID, !runID.isEmpty {
                 activeRunID = runID
@@ -1034,7 +1049,8 @@ final class OpenClawManager: ObservableObject {
                     }
                 }
             case "final":
-                let finalText = event.messageText ?? workflowReplyBuffers[event.runID] ?? ""
+                let rawFinal = event.messageText ?? workflowReplyBuffers[event.runID] ?? ""
+                let finalText = OpenClawMessageFormatter.stripThinking(rawFinal)
                 workflowReplyBuffers.removeValue(forKey: event.runID)
                 workflowReplyWaiters.removeValue(forKey: event.runID)?.resume(returning: finalText)
             case "error":
@@ -1056,24 +1072,28 @@ final class OpenClawManager: ObservableObject {
             isStreaming = true
             activeRunID = event.runID
             let incoming = event.deltaText ?? event.messageText ?? ""
+            if event.replace {
+                chatRawBuffers[event.runID] = incoming
+            } else {
+                chatRawBuffers[event.runID, default: ""] += incoming
+            }
+            let visible = OpenClawMessageFormatter.stripThinking(chatRawBuffers[event.runID] ?? "")
             if let idx = messages.lastIndex(where: { $0.role == .assistant && $0.runID == event.runID }) {
-                if event.replace {
-                    messages[idx].text = incoming
-                } else {
-                    messages[idx].text += incoming
-                }
+                messages[idx].text = visible
                 messages[idx].isStreaming = true
             } else {
                 messages.append(OpenClawChatMessage(
                     role: .assistant,
-                    text: incoming,
+                    text: visible,
                     runID: event.runID,
                     isStreaming: true
                 ))
             }
 
         case "final":
-            let finalText = event.messageText
+            let rawFinal = event.messageText ?? chatRawBuffers[event.runID]
+            chatRawBuffers.removeValue(forKey: event.runID)
+            let finalText = rawFinal.map(OpenClawMessageFormatter.stripThinking)
             if let idx = messages.lastIndex(where: { $0.role == .assistant && $0.runID == event.runID }) {
                 if let finalText, !finalText.isEmpty {
                     messages[idx].text = finalText
@@ -1091,6 +1111,7 @@ final class OpenClawManager: ObservableObject {
             activeRunID = nil
 
         case "aborted":
+            chatRawBuffers.removeValue(forKey: event.runID)
             if let idx = messages.lastIndex(where: { $0.role == .assistant && $0.runID == event.runID }) {
                 messages[idx].isStreaming = false
             }
@@ -1098,6 +1119,7 @@ final class OpenClawManager: ObservableObject {
             activeRunID = nil
 
         case "error":
+            chatRawBuffers.removeValue(forKey: event.runID)
             let errText = event.errorMessage ?? "OpenClaw agent encountered an error."
             lastChatError = errText
             if let idx = messages.lastIndex(where: { $0.role == .assistant && $0.runID == event.runID }) {

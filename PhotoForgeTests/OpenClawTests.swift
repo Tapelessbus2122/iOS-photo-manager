@@ -549,6 +549,47 @@ final class OpenClawTests: XCTestCase {
         OpenClawSecretStore.deletePresetTokens(for: defaultPreset.id)
     }
 
+    func testStripThinkingRemovesClosedAndStreamingBlocks() {
+        let closed = "<think>Let me check the gear list.\nLine 2</think>\n\nYou have a Sony A1."
+        XCTAssertEqual(OpenClawMessageFormatter.stripThinking(closed), "You have a Sony A1.")
+
+        let multi = "<thought>step 1</thought>Answer part 1.<reasoning>step 2</reasoning>\n\nAnswer part 2."
+        XCTAssertEqual(OpenClawMessageFormatter.stripThinking(multi), "Answer part 1.\n\nAnswer part 2.")
+
+        let streamingUnclosed = "<think>still reasoning about batteries"
+        XCTAssertEqual(OpenClawMessageFormatter.stripThinking(streamingUnclosed), "")
+
+        let mixedStreaming = "Summary:\n<analysis>checking..."
+        XCTAssertEqual(OpenClawMessageFormatter.stripThinking(mixedStreaming), "Summary:")
+
+        let clean = "Everything is packed and charged to 100%."
+        XCTAssertEqual(OpenClawMessageFormatter.stripThinking(clean), clean)
+    }
+
+    func testStripInjectedContextBlockFromUserHistory() {
+        let raw = "[PhotoForge Context]\nPhotoForge Live State: Owned Gear (2): Sony A1, NP-FZ100\n[/PhotoForge Context]\n\nWhat gear do I have?"
+        XCTAssertEqual(OpenClawGatewayClient.stripInjectedContextBlock(from: raw), "What gear do I have?")
+    }
+
+    @MainActor
+    func testBuildLiveContextSnapshotRespectsPermissions() {
+        let permsOff = OpenClawPermissionConfig(
+            readOnlyMode: false,
+            readMotorsport: false,
+            readGear: false,
+            readWorkflowsAndFiles: false,
+            readServersAndSync: false
+        )
+        XCTAssertNil(OpenClawToolRegistry.live.buildLiveContextSnapshot(permissions: permsOff))
+
+        var permsGearOnly = permsOff
+        permsGearOnly.readGear = true
+        let snapshot = OpenClawToolRegistry.live.buildLiveContextSnapshot(permissions: permsGearOnly)
+        XCTAssertNotNil(snapshot)
+        XCTAssertTrue(snapshot?.summary.contains("Owned Gear") == true)
+        XCTAssertNil(snapshot?.detail["activeEvent"])
+    }
+
     func testNodeHandshakeToolsUpdateAndInvokeResult() async throws {
         let identity = OpenClawDeviceIdentity.generate()
         let mock = MockOpenClawTransport()

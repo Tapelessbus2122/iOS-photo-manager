@@ -874,6 +874,80 @@ final class OpenClawToolRegistry {
         }
     }
 
+    // MARK: - Live Context Snapshot (for Chat Messages)
+
+    func buildLiveContextSnapshot(permissions: OpenClawPermissionConfig) -> OpenClawContextDraft? {
+        var summaryParts: [String] = []
+        var detail: [String: String] = [:]
+
+        if permissions.readGear {
+            let store = gearStoreProvider()
+            if !store.inventory.isEmpty {
+                let itemDescriptions: [String] = store.inventory.prefix(40).map { item in
+                    var desc = item.name
+                    if item.defaultQuantity > 1 {
+                        desc += " x\(item.defaultQuantity)"
+                    }
+                    let units = item.resolvedBatteryUnits
+                    if !units.isEmpty {
+                        let charges = units.map { "\($0.chargePercent)%" }.joined(separator: "/")
+                        desc += " [chg \(charges)]"
+                    }
+                    return desc
+                }
+                let overflow = store.inventory.count > 40 ? " (+\(store.inventory.count - 40) more)" : ""
+                summaryParts.append("Owned Gear (\(store.inventory.count)): \(itemDescriptions.joined(separator: ", "))\(overflow)")
+                detail["gearCount"] = "\(store.inventory.count)"
+                let byCat = Dictionary(grouping: store.inventory, by: { $0.category.title })
+                    .sorted(by: { $0.key < $1.key })
+                    .map { "\($0.key): \($0.value.count)" }
+                    .joined(separator: ", ")
+                if !byCat.isEmpty {
+                    detail["gearByCategory"] = byCat
+                }
+            } else {
+                summaryParts.append("Owned Gear: none added yet")
+                detail["gearCount"] = "0"
+            }
+
+            if !store.lists.isEmpty {
+                let listSummaries = store.lists.prefix(8).map { list -> String in
+                    let packed = list.entries.filter(\.isPacked).count
+                    return "\(list.title) (\(packed)/\(list.entries.count) packed)"
+                }.joined(separator: ", ")
+                summaryParts.append("Packing Lists (\(store.lists.count)): \(listSummaries)")
+                detail["packingListCount"] = "\(store.lists.count)"
+            }
+        }
+
+        if permissions.readMotorsport {
+            let lib = motorsportProvider()
+            if let eventID = lib.selectedEventID,
+               let event = lib.events.first(where: { $0.id == eventID }) {
+                var eventLine = "Active Event: \(event.name)"
+                if !event.track.isEmpty {
+                    eventLine += " @ \(event.track)"
+                }
+                if let sessionID = lib.selectedSessionID,
+                   let session = event.sessions.first(where: { $0.id == sessionID }) {
+                    eventLine += " / Session: \(session.name) (\(lib.photos.count) photos)"
+                    detail["activeSession"] = session.name
+                }
+                summaryParts.append(eventLine)
+                detail["activeEvent"] = event.name
+                detail["activeSessionPhotos"] = "\(lib.photos.count)"
+            }
+        }
+
+        guard !summaryParts.isEmpty else { return nil }
+        return OpenClawContextDraft(
+            title: "PhotoForge Live State",
+            summary: summaryParts.joined(separator: " | "),
+            page: "OpenClaw Chat",
+            detail: detail
+        )
+    }
+
     // MARK: - Gear Planner & Power Handlers
 
     private func executeListGearInventory(_ args: [String: OpenClawJSONValue]) -> OpenClawMCPToolResult {
