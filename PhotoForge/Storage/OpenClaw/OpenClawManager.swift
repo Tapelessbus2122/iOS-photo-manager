@@ -2,30 +2,36 @@ import Foundation
 import SwiftUI
 
 private struct OpenClawPersistedState: Codable {
-    var version: Int = 1
+    var version: Int = 2
     var config: OpenClawConnectionConfig = OpenClawConnectionConfig()
     var permissions: OpenClawPermissionConfig = OpenClawPermissionConfig()
     var auditLog: [OpenClawAuditEntry] = []
     var activeSessionKey: String? = nil
+    var presets: [OpenClawConnectionPreset] = []
+    var activePresetID: UUID? = nil
 
     enum CodingKeys: String, CodingKey {
-        case version, config, permissions, auditLog, activeSessionKey
+        case version, config, permissions, auditLog, activeSessionKey, presets, activePresetID
     }
 
     init() {}
 
     init(
-        version: Int = 1,
+        version: Int = 2,
         config: OpenClawConnectionConfig,
         permissions: OpenClawPermissionConfig,
         auditLog: [OpenClawAuditEntry],
-        activeSessionKey: String
+        activeSessionKey: String,
+        presets: [OpenClawConnectionPreset] = [],
+        activePresetID: UUID? = nil
     ) {
         self.version = version
         self.config = config
         self.permissions = permissions
         self.auditLog = auditLog
         self.activeSessionKey = activeSessionKey
+        self.presets = presets
+        self.activePresetID = activePresetID
     }
 
     init(from decoder: Decoder) throws {
@@ -35,6 +41,8 @@ private struct OpenClawPersistedState: Codable {
         permissions = try c.decodeIfPresent(OpenClawPermissionConfig.self, forKey: .permissions) ?? OpenClawPermissionConfig()
         auditLog = try c.decodeIfPresent([OpenClawAuditEntry].self, forKey: .auditLog) ?? []
         activeSessionKey = try c.decodeIfPresent(String.self, forKey: .activeSessionKey)
+        presets = try c.decodeIfPresent([OpenClawConnectionPreset].self, forKey: .presets) ?? []
+        activePresetID = try c.decodeIfPresent(UUID.self, forKey: .activePresetID)
     }
 }
 
@@ -85,6 +93,8 @@ final class OpenClawManager: ObservableObject {
     }
 
     @Published private(set) var auditLog: [OpenClawAuditEntry] = []
+    @Published private(set) var connectionPresets: [OpenClawConnectionPreset] = []
+    @Published private(set) var activePresetID: UUID?
 
     let identity: OpenClawDeviceIdentity
     let toolRegistry: OpenClawToolRegistry
@@ -105,6 +115,8 @@ final class OpenClawManager: ObservableObject {
     @Published private(set) var localMCPActivePort: UInt16?
     @Published private(set) var localMCPError: String?
     @Published private(set) var lastChatError: String?
+    @Published private(set) var publishedToolCount: Int = 0
+    @Published private(set) var lastToolPublishError: String?
 
     private let storageURL: URL
     private let operatorClient: OpenClawGatewayClient
@@ -126,6 +138,7 @@ final class OpenClawManager: ObservableObject {
     private var approvalTimeoutTasks: [UUID: Task<Void, Never>] = [:]
     private var workflowReplyWaiters: [String: CheckedContinuation<String, Error>] = [:]
     private var workflowReplyBuffers: [String: String] = [:]
+    private var chatRawBuffers: [String: String] = [:]
 
     var isAnyConnected: Bool {
         operatorState.isConnected || nodeState.isConnected || localMCPRunning
@@ -278,7 +291,13 @@ final class OpenClawManager: ObservableObject {
 
     var gatewayToken: String {
         get { sharedTokenProvider() }
-        set { OpenClawSecretStore.setGatewayToken(newValue) }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            OpenClawSecretStore.setGatewayToken(trimmed)
+            if let activePresetID {
+                OpenClawSecretStore.setPresetGatewayToken(trimmed, for: activePresetID)
+            }
+        }
     }
 
     var localMCPToken: String {
@@ -293,6 +312,106 @@ final class OpenClawManager: ObservableObject {
     func clearDeviceTokens() {
         onDeviceTokenStore(nil, .operator)
         onDeviceTokenStore(nil, .node)
+        if let activePresetID {
+            OpenClawSecretStore.setPresetDeviceToken(nil, for: activePresetID, role: .operator)
+            OpenClawSecretStore.setPresetDeviceToken(nil, for: activePresetID, role: .node)
+        }
+    }
+
+    // MARK: - Connection Presets
+
+    var activePreset: OpenClawConnectionPreset? {
+        guard let activePresetID else { return nil }
+        return connectionPresets.first { $0.id == activePresetID }
+    }
+
+    var activePresetHasUnsavedChanges: Bool {
+        guard let activePreset else { return false }
+        return !activePreset.matchesConnectionFields(of: config)
+    }
+
+    @discardableResult
+    func saveCurrentAsPreset(name: String, token: String? = nil) -> OpenClawConnectionPreset {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallback = config.trimmedHost.isEmpty ? "OpenClaw Gateway" : config.trimmedHost
+        let finalName = trimmedName.isEmpty ? fallback : trimmedName
+        let preset = OpenClawConnectionPreset(name: finalName, config: config)
+        connectionPresets.append(preset)
+        activePresetID = preset.id
+
+        let resolvedToken = (token ?? gatewayToken).trimmingCharacters(in: .whitespacesAndNewlines)
+        OpenClawSecretStore.setGatewayToken(resolvedToken)
+        OpenClawSecretStore.setPresetGatewayToken(resolvedToken, for: preset.id)
+        if let opToken = cachedOperatorTokenProvider() {
+            OpenClawSecretStore.setPresetDeviceToken(opToken, for: preset.id, role: .operator)
+        }
+        if let ndToken = cachedNodeTokenProvider() {
+            OpenClawSecretStore.setPresetDeviceToken(ndToken, for: preset.id, role: .node)
+        }
+
+        saveState()
+        return preset
+    }
+
+    func updateActivePresetFromCurrentConfig(token: String? = nil) {
+        guard let activePresetID,
+              let idx = connectionPresets.firstIndex(where: { $0.id == activePresetID }) else {
+            return
+        }
+        let existingName = connectionPresets[idx].name
+        connectionPresets[idx] = OpenClawConnectionPreset(id: activePresetID, name: existingName, config: config)
+        if let token {
+            let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            OpenClawSecretStore.setGatewayToken(trimmed)
+            OpenClawSecretStore.setPresetGatewayToken(trimmed, for: activePresetID)
+        }
+        saveState()
+    }
+
+    func renamePreset(id: UUID, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let idx = connectionPresets.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        connectionPresets[idx].name = trimmed
+        saveState()
+    }
+
+    func deletePreset(id: UUID) {
+        connectionPresets.removeAll { $0.id == id }
+        OpenClawSecretStore.deletePresetTokens(for: id)
+        if activePresetID == id {
+            activePresetID = nil
+        }
+        saveState()
+    }
+
+    func selectPreset(id: UUID, autoReconnect: Bool = true) {
+        guard let preset = connectionPresets.first(where: { $0.id == id }) else { return }
+
+        // Save current active preset's tokens before switching away.
+        if let currentID = activePresetID, currentID != id {
+            OpenClawSecretStore.setPresetGatewayToken(gatewayToken, for: currentID)
+            OpenClawSecretStore.setPresetDeviceToken(cachedOperatorTokenProvider(), for: currentID, role: .operator)
+            OpenClawSecretStore.setPresetDeviceToken(cachedNodeTokenProvider(), for: currentID, role: .node)
+        }
+
+        activePresetID = preset.id
+        config = preset.applying(to: config)
+        activeSessionKey = config.normalizedSessionKey
+        availableSessions = Self.mergedSessions(availableSessions, defaultKey: config.normalizedSessionKey, activeKey: activeSessionKey)
+        lastChatError = nil
+
+        let presetToken = OpenClawSecretStore.presetGatewayToken(for: preset.id)
+        OpenClawSecretStore.setGatewayToken(presetToken)
+        onDeviceTokenStore(OpenClawSecretStore.presetDeviceToken(for: preset.id, role: .operator), .operator)
+        onDeviceTokenStore(OpenClawSecretStore.presetDeviceToken(for: preset.id, role: .node), .node)
+
+        saveState()
+        if autoReconnect {
+            reconnect()
+        }
     }
 
     func currentMediaConfig() -> OpenClawToolMediaConfig {
@@ -510,7 +629,11 @@ final class OpenClawManager: ObservableObject {
         let descriptors = OpenClawToolRegistry.nodePluginToolDescriptors(for: permissions)
         do {
             try await nodeClient.nodePluginToolsUpdate(tools: descriptors)
+            publishedToolCount = descriptors.count
+            lastToolPublishError = nil
         } catch {
+            publishedToolCount = 0
+            lastToolPublishError = error.localizedDescription
             AppDiagnostics.record("openclaw.nodeToolsUpdate.failed \(error.localizedDescription)")
         }
         do {
@@ -608,13 +731,21 @@ final class OpenClawManager: ObservableObject {
             return
         }
 
+        var contextsToSend: [OpenClawContextDraft] = []
+        if let context {
+            contextsToSend.append(context)
+        }
+        if let liveSnapshot = toolRegistry.buildLiveContextSnapshot(permissions: permissions) {
+            contextsToSend.append(liveSnapshot)
+        }
+
         do {
             isStreaming = true
             let runID = try await operatorClient.chatSend(
                 sessionKey: activeSessionKey,
                 message: text,
                 attachments: attachments,
-                contexts: context.map { [$0] } ?? []
+                contexts: contextsToSend
             )
             if let runID, !runID.isEmpty {
                 activeRunID = runID
@@ -863,7 +994,13 @@ final class OpenClawManager: ObservableObject {
                     }
                 },
                 onDeviceTokenIssued: { [weak self] token in
-                    self?.onDeviceTokenStore(token, .operator)
+                    guard let self else { return }
+                    self.onDeviceTokenStore(token, .operator)
+                    Task { @MainActor in
+                        if let presetID = self.activePresetID {
+                            OpenClawSecretStore.setPresetDeviceToken(token, for: presetID, role: .operator)
+                        }
+                    }
                 },
                 onChatEvent: { [weak self] event in
                     Task { @MainActor in self?.handleChatEvent(event) }
@@ -882,7 +1019,13 @@ final class OpenClawManager: ObservableObject {
                     }
                 },
                 onDeviceTokenIssued: { [weak self] token in
-                    self?.onDeviceTokenStore(token, .node)
+                    guard let self else { return }
+                    self.onDeviceTokenStore(token, .node)
+                    Task { @MainActor in
+                        if let presetID = self.activePresetID {
+                            OpenClawSecretStore.setPresetDeviceToken(token, for: presetID, role: .node)
+                        }
+                    }
                 },
                 onNodeInvokeRequest: { [weak self] req in
                     Task { @MainActor in
@@ -906,7 +1049,8 @@ final class OpenClawManager: ObservableObject {
                     }
                 }
             case "final":
-                let finalText = event.messageText ?? workflowReplyBuffers[event.runID] ?? ""
+                let rawFinal = event.messageText ?? workflowReplyBuffers[event.runID] ?? ""
+                let finalText = OpenClawMessageFormatter.stripThinking(rawFinal)
                 workflowReplyBuffers.removeValue(forKey: event.runID)
                 workflowReplyWaiters.removeValue(forKey: event.runID)?.resume(returning: finalText)
             case "error":
@@ -928,24 +1072,28 @@ final class OpenClawManager: ObservableObject {
             isStreaming = true
             activeRunID = event.runID
             let incoming = event.deltaText ?? event.messageText ?? ""
+            if event.replace {
+                chatRawBuffers[event.runID] = incoming
+            } else {
+                chatRawBuffers[event.runID, default: ""] += incoming
+            }
+            let visible = OpenClawMessageFormatter.stripThinking(chatRawBuffers[event.runID] ?? "")
             if let idx = messages.lastIndex(where: { $0.role == .assistant && $0.runID == event.runID }) {
-                if event.replace {
-                    messages[idx].text = incoming
-                } else {
-                    messages[idx].text += incoming
-                }
+                messages[idx].text = visible
                 messages[idx].isStreaming = true
             } else {
                 messages.append(OpenClawChatMessage(
                     role: .assistant,
-                    text: incoming,
+                    text: visible,
                     runID: event.runID,
                     isStreaming: true
                 ))
             }
 
         case "final":
-            let finalText = event.messageText
+            let rawFinal = event.messageText ?? chatRawBuffers[event.runID]
+            chatRawBuffers.removeValue(forKey: event.runID)
+            let finalText = rawFinal.map(OpenClawMessageFormatter.stripThinking)
             if let idx = messages.lastIndex(where: { $0.role == .assistant && $0.runID == event.runID }) {
                 if let finalText, !finalText.isEmpty {
                     messages[idx].text = finalText
@@ -963,6 +1111,7 @@ final class OpenClawManager: ObservableObject {
             activeRunID = nil
 
         case "aborted":
+            chatRawBuffers.removeValue(forKey: event.runID)
             if let idx = messages.lastIndex(where: { $0.role == .assistant && $0.runID == event.runID }) {
                 messages[idx].isStreaming = false
             }
@@ -970,6 +1119,7 @@ final class OpenClawManager: ObservableObject {
             activeRunID = nil
 
         case "error":
+            chatRawBuffers.removeValue(forKey: event.runID)
             let errText = event.errorMessage ?? "OpenClaw agent encountered an error."
             lastChatError = errText
             if let idx = messages.lastIndex(where: { $0.role == .assistant && $0.runID == event.runID }) {
@@ -1076,6 +1226,27 @@ final class OpenClawManager: ObservableObject {
         if let savedSession = decoded.activeSessionKey, !savedSession.isEmpty {
             activeSessionKey = savedSession
         }
+        connectionPresets = decoded.presets
+        activePresetID = decoded.activePresetID.flatMap { id in
+            connectionPresets.contains(where: { $0.id == id }) ? id : nil
+        }
+
+        // Auto-migrate an existing single-host setup into an initial preset so it appears in the list.
+        if connectionPresets.isEmpty && !config.trimmedHost.isEmpty {
+            let migrated = OpenClawConnectionPreset(name: "Default", config: config)
+            connectionPresets = [migrated]
+            activePresetID = migrated.id
+            let existingToken = gatewayToken
+            if !existingToken.isEmpty {
+                OpenClawSecretStore.setPresetGatewayToken(existingToken, for: migrated.id)
+            }
+            if let opToken = cachedOperatorTokenProvider() {
+                OpenClawSecretStore.setPresetDeviceToken(opToken, for: migrated.id, role: .operator)
+            }
+            if let ndToken = cachedNodeTokenProvider() {
+                OpenClawSecretStore.setPresetDeviceToken(ndToken, for: migrated.id, role: .node)
+            }
+        }
     }
 
     private func saveState() {
@@ -1083,7 +1254,9 @@ final class OpenClawManager: ObservableObject {
             config: config,
             permissions: permissions,
             auditLog: Array(auditLog.prefix(Self.maxAuditEntries)),
-            activeSessionKey: activeSessionKey
+            activeSessionKey: activeSessionKey,
+            presets: connectionPresets,
+            activePresetID: activePresetID
         )
         guard let data = try? JSONEncoder().encode(state) else { return }
         let dir = storageURL.deletingLastPathComponent()

@@ -364,6 +364,90 @@ struct OpenClawConnectionConfig: Codable, Equatable, Sendable {
     }
 }
 
+struct OpenClawConnectionPreset: Codable, Equatable, Identifiable, Sendable {
+    var id: UUID
+    var name: String
+    var host: String
+    var port: Int
+    var useTLS: Bool
+    var defaultSessionKey: String
+    var deviceDisplayName: String
+    var enableOperatorRole: Bool
+    var enableNodeRole: Bool
+
+    init(
+        id: UUID = UUID(),
+        name: String,
+        host: String,
+        port: Int = OpenClawProtocolConstants.defaultGatewayPort,
+        useTLS: Bool = false,
+        defaultSessionKey: String = OpenClawProtocolConstants.defaultSessionKey,
+        deviceDisplayName: String = OpenClawDeviceIdentity.defaultDisplayName(),
+        enableOperatorRole: Bool = true,
+        enableNodeRole: Bool = true
+    ) {
+        self.id = id
+        self.name = name
+        self.host = host
+        self.port = port
+        self.useTLS = useTLS
+        self.defaultSessionKey = defaultSessionKey
+        self.deviceDisplayName = deviceDisplayName
+        self.enableOperatorRole = enableOperatorRole
+        self.enableNodeRole = enableNodeRole
+    }
+
+    init(id: UUID = UUID(), name: String, config: OpenClawConnectionConfig) {
+        self.init(
+            id: id,
+            name: name,
+            host: config.host,
+            port: config.effectivePort,
+            useTLS: config.useTLS,
+            defaultSessionKey: config.normalizedSessionKey,
+            deviceDisplayName: config.deviceDisplayName,
+            enableOperatorRole: config.enableOperatorRole,
+            enableNodeRole: config.enableNodeRole
+        )
+    }
+
+    func applying(to config: OpenClawConnectionConfig) -> OpenClawConnectionConfig {
+        var updated = config
+        updated.host = host
+        updated.port = min(65535, max(1, port))
+        updated.useTLS = useTLS
+        let trimmedSession = defaultSessionKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.defaultSessionKey = trimmedSession.isEmpty ? OpenClawProtocolConstants.defaultSessionKey : trimmedSession
+        if !deviceDisplayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            updated.deviceDisplayName = deviceDisplayName
+        }
+        updated.enableOperatorRole = enableOperatorRole
+        updated.enableNodeRole = enableNodeRole
+        return updated
+    }
+
+    func matchesConnectionFields(of config: OpenClawConnectionConfig) -> Bool {
+        host == config.host
+            && min(65535, max(1, port)) == config.effectivePort
+            && useTLS == config.useTLS
+            && (defaultSessionKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? OpenClawProtocolConstants.defaultSessionKey : defaultSessionKey.trimmingCharacters(in: .whitespacesAndNewlines)) == config.normalizedSessionKey
+            && deviceDisplayName == config.deviceDisplayName
+            && enableOperatorRole == config.enableOperatorRole
+            && enableNodeRole == config.enableNodeRole
+    }
+
+    var endpointSubtitle: String {
+        var temp = OpenClawConnectionConfig()
+        temp.host = host
+        temp.port = port
+        temp.useTLS = useTLS
+        if let url = temp.gatewayWebSocketURL {
+            return url.absoluteString
+        }
+        return "No host configured"
+    }
+}
+
 enum OpenClawToolDomain: String, Codable, CaseIterable, Identifiable, Sendable {
     case motorsport
     case gear
@@ -481,6 +565,37 @@ enum OpenClawSecretStore {
     static func clearDeviceTokens() {
         Keychain.set("", for: operatorDeviceTokenAccount)
         Keychain.set("", for: nodeDeviceTokenAccount)
+    }
+
+    private static func presetGatewayTokenAccount(_ presetID: UUID) -> String {
+        "openclaw.preset.\(presetID.uuidString).gatewayToken"
+    }
+
+    private static func presetDeviceTokenAccount(_ presetID: UUID, role: OpenClawRole) -> String {
+        "openclaw.preset.\(presetID.uuidString).deviceToken.\(role.rawValue)"
+    }
+
+    static func presetGatewayToken(for presetID: UUID) -> String {
+        Keychain.secret(for: presetGatewayTokenAccount(presetID))
+    }
+
+    static func setPresetGatewayToken(_ token: String, for presetID: UUID) {
+        Keychain.set(token.trimmingCharacters(in: .whitespacesAndNewlines), for: presetGatewayTokenAccount(presetID))
+    }
+
+    static func presetDeviceToken(for presetID: UUID, role: OpenClawRole) -> String? {
+        let value = Keychain.secret(for: presetDeviceTokenAccount(presetID, role: role)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+
+    static func setPresetDeviceToken(_ token: String?, for presetID: UUID, role: OpenClawRole) {
+        Keychain.set(token ?? "", for: presetDeviceTokenAccount(presetID, role: role))
+    }
+
+    static func deletePresetTokens(for presetID: UUID) {
+        Keychain.set("", for: presetGatewayTokenAccount(presetID))
+        Keychain.set("", for: presetDeviceTokenAccount(presetID, role: .operator))
+        Keychain.set("", for: presetDeviceTokenAccount(presetID, role: .node))
     }
 
     static func loadOrCreatePrivateKeyData() -> Data {
@@ -771,6 +886,48 @@ struct OpenClawChatMessage: Identifiable, Equatable, Sendable {
         self.attachmentNames = attachmentNames
         self.contextTitle = contextTitle
         self.errorMessage = errorMessage
+    }
+}
+
+enum OpenClawMessageFormatter {
+    private static let closedTagPatterns: [NSRegularExpression] = {
+        let tags = ["think", "thinking", "thought", "reasoning", "analysis"]
+        return tags.compactMap { tag in
+            try? NSRegularExpression(
+                pattern: "<\\s*\(tag)\\b[^>]*>[\\s\\S]*?<\\s*/\\s*\(tag)\\s*>",
+                options: [.caseInsensitive]
+            )
+        }
+    }()
+
+    private static let unclosedTagPatterns: [NSRegularExpression] = {
+        let tags = ["think", "thinking", "thought", "reasoning", "analysis"]
+        return tags.compactMap { tag in
+            try? NSRegularExpression(
+                pattern: "<\\s*\(tag)\\b[^>]*>[\\s\\S]*$",
+                options: [.caseInsensitive]
+            )
+        }
+    }()
+
+    static func stripThinking(_ text: String) -> String {
+        guard text.contains("<") else {
+            return text
+        }
+        var result = text
+        for regex in closedTagPatterns {
+            let range = NSRange(result.startIndex..., in: result)
+            result = regex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "")
+        }
+        for regex in unclosedTagPatterns {
+            let range = NSRange(result.startIndex..., in: result)
+            result = regex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "")
+        }
+        // Collapse 3+ consecutive newlines left behind after removing blocks.
+        while result.contains("\n\n\n") {
+            result = result.replacingOccurrences(of: "\n\n\n", with: "\n\n")
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 

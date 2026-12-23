@@ -23,6 +23,11 @@ struct OpenClawHubView: View {
     @State private var isTestingConnection = false
     @State private var selectedPickerItems: [PhotosPickerItem] = []
     @State private var showAllTools = false
+    @State private var showSavePresetAlert = false
+    @State private var presetNameDraft = ""
+    @State private var renamingPreset: OpenClawConnectionPreset?
+    @State private var renamePresetDraft = ""
+    @FocusState private var isComposerFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -98,6 +103,36 @@ struct OpenClawHubView: View {
                     selectedPickerItems = []
                 }
             }
+            .alert("Save Connection Preset", isPresented: $showSavePresetAlert) {
+                TextField("Preset name (e.g. Home LAN)", text: $presetNameDraft)
+                Button("Save") {
+                    let saved = openClaw.saveCurrentAsPreset(name: presetNameDraft, token: gatewayTokenDraft)
+                    presetNameDraft = ""
+                    showCopiedToast("Saved preset \"\(saved.name)\"")
+                }
+                Button("Cancel", role: .cancel) {
+                    presetNameDraft = ""
+                }
+            } message: {
+                Text("Saves the current host, port, TLS, token, session key, and roles for quick switching.")
+            }
+            .alert("Rename Preset", isPresented: Binding(
+                get: { renamingPreset != nil },
+                set: { if !$0 { renamingPreset = nil } }
+            )) {
+                TextField("Preset name", text: $renamePresetDraft)
+                Button("Rename") {
+                    if let target = renamingPreset {
+                        openClaw.renamePreset(id: target.id, to: renamePresetDraft)
+                    }
+                    renamingPreset = nil
+                    renamePresetDraft = ""
+                }
+                Button("Cancel", role: .cancel) {
+                    renamingPreset = nil
+                    renamePresetDraft = ""
+                }
+            }
         }
         .preferredColorScheme(.dark)
         .tint(Theme.accent)
@@ -150,6 +185,12 @@ struct OpenClawHubView: View {
                         }
                     }
                     .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    dismissKeyboard()
                 }
                 .onChange(of: openClaw.messages.count) { _, _ in
                     if let last = openClaw.messages.last {
@@ -321,7 +362,7 @@ struct OpenClawHubView: View {
                 if msg.isStreaming {
                     HStack(spacing: 4) {
                         ProgressView().controlSize(.mini)
-                        Text("Streaming…")
+                        Text(msg.text.isEmpty ? "Thinking…" : "Streaming…")
                             .font(.system(size: 10, design: .rounded))
                             .foregroundStyle(Theme.textSecondary)
                     }
@@ -413,6 +454,7 @@ struct OpenClawHubView: View {
 
             TextField("Message OpenClaw…", text: $openClaw.draftText, axis: .vertical)
                 .lineLimit(1...5)
+                .focused($isComposerFocused)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(RoundedRectangle(cornerRadius: 16).fill(Theme.surfaceRaised))
@@ -454,6 +496,17 @@ struct OpenClawHubView: View {
             Section("Live Status") {
                 statusRow(title: "Operator Chat (WS)", state: openClaw.operatorState)
                 statusRow(title: "Node Tool Provider (WS)", state: openClaw.nodeState)
+                if openClaw.nodeState.isConnected {
+                    if let toolErr = openClaw.lastToolPublishError, !toolErr.isEmpty {
+                        Text("Tool publish failed: \(toolErr)")
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(.orange)
+                    } else if openClaw.publishedToolCount > 0 {
+                        Text("\(openClaw.publishedToolCount) PhotoForge tools published to Gateway")
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
                 HStack {
                     Text("Local MCP Server (HTTP)")
                     Spacer()
@@ -472,6 +525,89 @@ struct OpenClawHubView: View {
                             .foregroundStyle(Theme.textSecondary)
                     }
                 }
+            }
+
+            Section {
+                if openClaw.connectionPresets.isEmpty {
+                    Text("No saved presets yet. Configure a Gateway below and tap Save Current as Preset.")
+                        .font(.system(size: 12, design: .rounded))
+                        .foregroundStyle(Theme.textSecondary)
+                } else {
+                    ForEach(openClaw.connectionPresets) { preset in
+                        let isActive = openClaw.activePresetID == preset.id
+                        Button {
+                            testStatusMessage = nil
+                            openClaw.selectPreset(id: preset.id, autoReconnect: true)
+                            gatewayTokenDraft = openClaw.gatewayToken
+                            showCopiedToast("Switched to \"\(preset.name)\"")
+                        } label: {
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(preset.name)
+                                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                                        .foregroundStyle(Theme.textPrimary)
+                                    Text(preset.endpointSubtitle)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(Theme.textSecondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                if isActive {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(Theme.accent)
+                                }
+                            }
+                        }
+                        .contextMenu {
+                            Button {
+                                testStatusMessage = nil
+                                openClaw.selectPreset(id: preset.id, autoReconnect: true)
+                                gatewayTokenDraft = openClaw.gatewayToken
+                            } label: {
+                                Label("Use & Connect", systemImage: "bolt.horizontal.fill")
+                            }
+                            Button {
+                                renamingPreset = preset
+                                renamePresetDraft = preset.name
+                            } label: {
+                                Label("Rename", systemImage: "pencil")
+                            }
+                            Button(role: .destructive) {
+                                openClaw.deletePreset(id: preset.id)
+                            } label: {
+                                Label("Delete", systemImage: "trash")
+                            }
+                        }
+                    }
+                    .onDelete { offsets in
+                        for idx in offsets {
+                            guard openClaw.connectionPresets.indices.contains(idx) else { continue }
+                            openClaw.deletePreset(id: openClaw.connectionPresets[idx].id)
+                        }
+                    }
+                }
+
+                if let active = openClaw.activePreset, openClaw.activePresetHasUnsavedChanges {
+                    Button {
+                        openClaw.updateActivePresetFromCurrentConfig(token: gatewayTokenDraft)
+                        showCopiedToast("Updated \"\(active.name)\"")
+                    } label: {
+                        Label("Update \"\(active.name)\"", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    }
+                }
+
+                Button {
+                    presetNameDraft = openClaw.config.trimmedHost.isEmpty ? "" : openClaw.config.trimmedHost
+                    showSavePresetAlert = true
+                } label: {
+                    Label("Save Current as Preset", systemImage: "plus.circle.fill")
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                }
+            } header: {
+                Text("Connection Presets")
+            } footer: {
+                Text("Each preset stores its own host, port, TLS, session key, roles, and Keychain tokens so you can switch between LAN, VPN, and remote Gateways with one tap.")
             }
 
             Section {
@@ -886,6 +1022,11 @@ struct OpenClawHubView: View {
     }
 
     // MARK: - Helpers
+
+    private func dismissKeyboard() {
+        isComposerFocused = false
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
 
     private func copyText(_ value: String, label: String) {
         UIPasteboard.general.string = value

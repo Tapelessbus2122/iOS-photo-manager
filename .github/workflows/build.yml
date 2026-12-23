@@ -19,7 +19,7 @@ permissions:
   actions: read
 
 env:
-  VERSION: "2.0.1"
+  VERSION: "2.1.0"
 
 jobs:
   check:
@@ -346,6 +346,12 @@ jobs:
             Unsigned iOS build of PhotoForge — RAW denoising with RawForge's TreeNet models, 16-bit linear DNG export, a motorsport event and session workflow, incremental backup, and external SSD / SMB / FTP / SFTP / WebDAV file management.
 
             **Install:** the IPA is not code signed. Sideload it with AltStore, Sideloadly or Xcode using your own Apple ID, or sign it with your team before installing. In LiveContainer, turn on "Fix File Picker" (and leave "(Legacy) Fix File Picker" off) in PhotoForge's settings so external drives can be added.
+
+            **What's new in v2.1.0**
+            - **Multiple OpenClaw Connection Presets:** Save, switch, update, rename, and delete multiple Gateway presets (each with its own host, port, TLS, session key, display name, role toggles, and per-preset Keychain tokens), with automatic migration of existing single-host setups into a `Default` preset.
+            - **Tap Chat Area to Hide Keyboard:** Tap or drag interactively inside the OpenClaw chat area to dismiss the keyboard cleanly.
+            - **Hide Thinking Blocks:** Automatically strips `<think>`, `<thinking>`, `<thought>`, `<reasoning>`, and `<analysis>` blocks across live streamed deltas, final replies, workflow replies, and `chat.history`, showing a subtle `Thinking…` indicator while reasoning.
+            - **Live PhotoForge Gear & Session Context:** Automatically attaches a compact `[PhotoForge Context]` snapshot (owned gear inventory, quantities, battery/power bank charge %, packing lists, and active motorsport event/session — honoring `readGear` / `readMotorsport` permissions) to outgoing OpenClaw chat messages and strips it from user history bubbles. Displays `publishedToolCount` or `lastToolPublishError` under Node Tool Provider in Live Status.
 
             **What's new in v2.0.1**
             - **OpenClaw Connection Fixes:** Uses the `connect.challenge` server timestamp (`ts`) as `device.signedAt`, serializes `connect()` / `disconnect()` / `reconnect()` lifecycle tasks so `stop()` can no longer race after `start()`, fixes WebSocket `1008` classification so non-pairing auth/protocol failures report `.error(message)` and halt reconnect loops, bumps handshake timeouts (`connect.challenge` 6s → 15s, `connect` 15s → 20s), preserves inline port/scheme in `gatewayWebSocketURL`, removes thousands grouping on port fields, displays a connecting spinner plus real error/pairing messages in Live Status, and updates `testConnection()` to wait up to 10s for state to settle.
