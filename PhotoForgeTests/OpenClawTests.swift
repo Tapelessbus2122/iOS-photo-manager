@@ -447,7 +447,32 @@ final class OpenClawTests: XCTestCase {
         XCTAssertEqual(cfg.gatewayWebSocketURL?.absoluteString, "ws://192.168.1.50:19000")
 
         cfg.host = "wss://nas.example.com:8443/ws"
-        XCTAssertEqual(cfg.gatewayWebSocketURL?.absoluteString, "wss://nas.example.com:8443")
+        XCTAssertEqual(cfg.gatewayWebSocketURL?.absoluteString, "wss://nas.example.com:8443/ws")
+
+        cfg.host = "wss://nassssss.tail639c0d.ts.net"
+        cfg.port = 18789
+        cfg.useTLS = false
+        XCTAssertEqual(cfg.gatewayWebSocketURL?.absoluteString, "wss://nassssss.tail639c0d.ts.net")
+
+        cfg.host = "nassssss.tail639c0d.ts.net"
+        cfg.port = 18789
+        cfg.useTLS = true
+        XCTAssertEqual(cfg.gatewayWebSocketURL?.absoluteString, "wss://nassssss.tail639c0d.ts.net")
+
+        cfg.host = "nassssss.tail639c0d.ts.net/openclaw/"
+        cfg.port = 18789
+        cfg.useTLS = true
+        XCTAssertEqual(cfg.gatewayWebSocketURL?.absoluteString, "wss://nassssss.tail639c0d.ts.net/openclaw")
+
+        cfg.host = "nassssss.tail639c0d.ts.net"
+        cfg.port = 8443
+        cfg.useTLS = true
+        XCTAssertEqual(cfg.gatewayWebSocketURL?.absoluteString, "wss://nassssss.tail639c0d.ts.net:8443")
+
+        cfg.host = "192.168.1.50"
+        cfg.port = 18789
+        cfg.useTLS = false
+        XCTAssertEqual(cfg.gatewayWebSocketURL?.absoluteString, "ws://192.168.1.50:18789")
 
         cfg.host = "[::1]:19123"
         XCTAssertEqual(cfg.gatewayWebSocketURL?.absoluteString, "ws://[::1]:19123")

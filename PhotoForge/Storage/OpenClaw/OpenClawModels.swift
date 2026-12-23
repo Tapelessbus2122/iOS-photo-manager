@@ -311,31 +311,47 @@ struct OpenClawConnectionConfig: Codable, Equatable, Sendable {
         var cleaned = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return nil }
         var scheme = useTLS ? "wss" : "ws"
-        if cleaned.lowercased().hasPrefix("wss://") {
+        var hasExplicitScheme = false
+        let lower = cleaned.lowercased()
+        if lower.hasPrefix("wss://") {
             scheme = "wss"
+            hasExplicitScheme = true
             cleaned = String(cleaned.dropFirst(6))
-        } else if cleaned.lowercased().hasPrefix("ws://") {
+        } else if lower.hasPrefix("ws://") {
             scheme = "ws"
+            hasExplicitScheme = true
             cleaned = String(cleaned.dropFirst(5))
-        } else if cleaned.lowercased().hasPrefix("https://") {
+        } else if lower.hasPrefix("https://") {
             scheme = "wss"
+            hasExplicitScheme = true
             cleaned = String(cleaned.dropFirst(8))
-        } else if cleaned.lowercased().hasPrefix("http://") {
+        } else if lower.hasPrefix("http://") {
             scheme = "ws"
+            hasExplicitScheme = true
             cleaned = String(cleaned.dropFirst(7))
         }
+
+        var path = ""
         if let slashIdx = cleaned.firstIndex(of: "/") {
+            path = String(cleaned[slashIdx...])
+            while path.hasSuffix("/") && path.count > 1 {
+                path.removeLast()
+            }
+            if path == "/" {
+                path = ""
+            }
             cleaned = String(cleaned[..<slashIdx])
         }
+
         var resolvedHost = cleaned
-        var resolvedPort = effectivePort
+        var explicitPort: Int?
         if cleaned.hasPrefix("["), let close = cleaned.firstIndex(of: "]") {
             resolvedHost = String(cleaned[cleaned.index(after: cleaned.startIndex)..<close])
             let afterBracket = cleaned[cleaned.index(after: close)...]
             if afterBracket.hasPrefix(":"),
                let parsedPort = Int(afterBracket.dropFirst()),
                (1...65535).contains(parsedPort) {
-                resolvedPort = parsedPort
+                explicitPort = parsedPort
             }
         } else if cleaned.filter({ $0 == ":" }).count == 1,
                   let colon = cleaned.lastIndex(of: ":") {
@@ -345,12 +361,25 @@ struct OpenClawConnectionConfig: Codable, Equatable, Sendable {
                 resolvedHost = hostPart
             }
             if let parsedPort = Int(portPart), (1...65535).contains(parsedPort) {
-                resolvedPort = parsedPort
+                explicitPort = parsedPort
             }
         }
         guard !resolvedHost.isEmpty else { return nil }
+
+        let isTailscaleHost = resolvedHost.lowercased().hasSuffix(".ts.net")
+        let resolvedPort: Int
+        if let explicitPort {
+            resolvedPort = explicitPort
+        } else if scheme == "wss" && (hasExplicitScheme || isTailscaleHost) && effectivePort == OpenClawProtocolConstants.defaultGatewayPort {
+            resolvedPort = 443
+        } else {
+            resolvedPort = effectivePort
+        }
+
         let formattedHost = resolvedHost.contains(":") ? "[\(resolvedHost)]" : resolvedHost
-        return URL(string: "\(scheme)://\(formattedHost):\(resolvedPort)")
+        let omitPort = (scheme == "wss" && resolvedPort == 443) || (scheme == "ws" && resolvedPort == 80)
+        let portSegment = omitPort ? "" : ":\(resolvedPort)"
+        return URL(string: "\(scheme)://\(formattedHost)\(portSegment)\(path)")
     }
 
     var normalizedSessionKey: String {

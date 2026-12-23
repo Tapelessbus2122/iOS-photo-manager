@@ -624,6 +624,27 @@ struct OpenClawHubView: View {
                         .frame(width: 90)
                 }
                 Toggle("Use TLS (wss://)", isOn: $openClaw.config.useTLS)
+                    .onChange(of: openClaw.config.useTLS) { _, isTLS in
+                        if isTLS,
+                           openClaw.config.trimmedHost.lowercased().hasSuffix(".ts.net"),
+                           openClaw.config.port == OpenClawProtocolConstants.defaultGatewayPort {
+                            openClaw.config.port = 443
+                        }
+                    }
+                if let resolvedURL = openClaw.config.gatewayWebSocketURL {
+                    HStack {
+                        Text("Resolved URL")
+                            .font(.system(size: 12, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                        Spacer()
+                        Text(resolvedURL.absoluteString)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                    }
+                }
                 SecureField("Shared Gateway Token (Keychain)", text: $gatewayTokenDraft)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
