@@ -19,7 +19,7 @@ permissions:
   actions: read
 
 env:
-  VERSION: "2.1.0"
+  VERSION: "2.1.1"
 
 jobs:
   check:
@@ -346,6 +346,9 @@ jobs:
             Unsigned iOS build of PhotoForge — RAW denoising with RawForge's TreeNet models, 16-bit linear DNG export, a motorsport event and session workflow, incremental backup, and external SSD / SMB / FTP / SFTP / WebDAV file management.
 
             **Install:** the IPA is not code signed. Sideload it with AltStore, Sideloadly or Xcode using your own Apple ID, or sign it with your team before installing. In LiveContainer, turn on "Fix File Picker" (and leave "(Legacy) Fix File Picker" off) in PhotoForge's settings so external drives can be added.
+
+            **What's new in v2.1.1**
+            - **Tailscale Funnel / `wss://` Fix:** Resolves `*.ts.net` hosts and explicit `wss://` / `https://` URLs with default port `18789` to standard port **443** (omitting `:18789` and `:443` from the WebSocket URL), preserves URL paths (e.g. `/openclaw`), auto-switches `18789 → 443` when enabling TLS on a `*.ts.net` host, and displays a live **Resolved URL** preview row in the OpenClaw Connection tab.
 
             **What's new in v2.1.0**
             - **Multiple OpenClaw Connection Presets:** Save, switch, update, rename, and delete multiple Gateway presets (each with its own host, port, TLS, session key, display name, role toggles, and per-preset Keychain tokens), with automatic migration of existing single-host setups into a `Default` preset.
