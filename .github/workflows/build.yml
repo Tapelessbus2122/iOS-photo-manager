@@ -19,7 +19,7 @@ permissions:
   actions: read
 
 env:
-  VERSION: "2.1.1"
+  VERSION: "2.2.0"
 
 jobs:
   check:
@@ -347,7 +347,10 @@ jobs:
 
             **Install:** the IPA is not code signed. Sideload it with AltStore, Sideloadly or Xcode using your own Apple ID, or sign it with your team before installing. In LiveContainer, turn on "Fix File Picker" (and leave "(Legacy) Fix File Picker" off) in PhotoForge's settings so external drives can be added.
 
-            **What's new in v2.1.1**
+            **What's new in v2.2.0**
+            - **Tone Curve:** New draggable RGB tone curve in the photo adjustments panel — tap the curve to add points, drag to shape highlights/mids/shadows, double-tap any slider value to reset. The curve is saved non-destructively with the edit and applied before `.cube` LUTs so they stack.
+            - **Bundled CC0 LUT Pack:** Four new open-source presets (**Channel Cooler**, **Channel Separator**, **Cold vs Warm**, **RED Manager V2**) seeded into the LUT Library under an "Open Source" pack on first launch (from [darkyboys/opensource-luts](https://github.com/darkyboys/opensource-luts), CC0 1.0).
+            - **Motorsport Auto-Session Grouping:** New **Auto-Group Sessions** action scans an event's photos by corrected capture time (camera clock offsets respected), clusters them with an adjustable 10–240 minute gap, and applies a suggestion by creating the session and moving the photos in — annotations and XMP sidecars migrate, with full rollback on failure.
             - **Tailscale Funnel / `wss://` Fix:** Resolves `*.ts.net` hosts and explicit `wss://` / `https://` URLs with default port `18789` to standard port **443** (omitting `:18789` and `:443` from the WebSocket URL), preserves URL paths (e.g. `/openclaw`), auto-switches `18789 → 443` when enabling TLS on a `*.ts.net` host, and displays a live **Resolved URL** preview row in the OpenClaw Connection tab.
 
             **What's new in v2.1.0**
