@@ -109,6 +109,7 @@ struct MotorsportView: View {
     @State private var showEditEventEditor = false
     @State private var showSessionEditor = false
     @State private var showEditSessionEditor = false
+    @State private var showAutoGroupSheet = false
     @State private var deleteConfirmation: MotorsportDeleteConfirmation?
     @State private var showImporter = false
     @State private var showCardIngest = false
@@ -319,6 +320,12 @@ struct MotorsportView: View {
                     }
                     .disabled(library.selectedEvent == nil)
                     Button {
+                        showAutoGroupSheet = true
+                    } label: {
+                        Label("Auto-Group Sessions", systemImage: "sparkles.rectangle.stack")
+                    }
+                    .disabled(library.selectedEvent == nil)
+                    Button {
                         showEntryList = true
                     } label: {
                         Label("Entry List (\(library.currentRoster.count))", systemImage: "list.bullet.rectangle")
@@ -461,6 +468,9 @@ struct MotorsportView: View {
                     }
                 }
             }
+        }
+        .sheet(isPresented: $showAutoGroupSheet) {
+            MotorsportAutoGroupSheet()
         }
         .sheet(isPresented: $showSessionEditor) {
             MotorsportSessionEditor(defaultDate: library.selectedEvent?.date ?? Date()) { name, scheduledStart, scheduledEnd in
@@ -4762,6 +4772,155 @@ private struct MotorsportPreviewTile: View {
             guard !Task.isCancelled, photo.id == expectedID else { return }
             analysis = result
             isAnalyzing = false
+        }
+    }
+}
+
+// MARK: - Auto-Session Grouping
+
+private struct MotorsportAutoGroupSheet: View {
+    @EnvironmentObject private var library: MotorsportLibrary
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var suggestions: [MotorsportLibrary.AutoSessionSuggestion] = []
+    @State private var minuteGap: Double = 45
+    @State private var isLoading = false
+    @State private var isApplying = false
+    @State private var errorMessage: String?
+    @State private var statusMessage: String?
+    @State private var confirmingSuggestion: MotorsportLibrary.AutoSessionSuggestion?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let event = library.selectedEvent {
+                    Section {
+                        Stepper(value: $minuteGap, in: 10...240, step: 5) {
+                            HStack {
+                                Text("Time-gap threshold")
+                                Spacer()
+                                Text("\(Int(minuteGap)) min")
+                                    .foregroundStyle(Theme.accent)
+                                    .font(.system(size: 13, design: .rounded).monospacedDigit())
+                            }
+                        }
+                        .onChange(of: minuteGap) { _, _ in
+                            reloadSuggestions()
+                        }
+                        Text("Photos whose captures are at least \(Int(minuteGap)) minutes apart start a new suggested session. Nothing is moved until you apply a suggestion.")
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                    } header: {
+                        SectionLabel(text: "Grouping")
+                    } footer: {
+                        Text("Scans all sessions in \(event.name) using EXIF capture times (camera clock offsets applied).")
+                    }
+                }
+
+                if isLoading {
+                    Section {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("Scanning capture times…")
+                                .font(.system(size: 13, design: .rounded))
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                    }
+                } else if suggestions.isEmpty {
+                    Section {
+                        Text(statusMessage ?? "No time-gap clusters found. Try a smaller gap, or import photos into this event first.")
+                            .font(.system(size: 13, design: .rounded))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                } else {
+                    Section {
+                        ForEach(suggestions) { suggestion in
+                            Button {
+                                confirmingSuggestion = suggestion
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(suggestion.name)
+                                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                                        .foregroundStyle(Theme.textPrimary)
+                                    Text("\(suggestion.photoCount) photo\(suggestion.photoCount == 1 ? "" : "s") · \(suggestion.start.shortString) – \(suggestion.end.shortString)")
+                                        .font(.system(size: 11, design: .rounded).monospacedDigit())
+                                        .foregroundStyle(Theme.textSecondary)
+                                }
+                            }
+                            .disabled(isApplying)
+                        }
+                    } header: {
+                        SectionLabel(text: "\(suggestions.count) suggested session\(suggestions.count == 1 ? "" : "s")")
+                    }
+                }
+
+                if let statusMessage, !suggestions.isEmpty {
+                    Section {
+                        Text(statusMessage)
+                            .font(.system(size: 12, design: .rounded))
+                            .foregroundStyle(Theme.success)
+                    }
+                }
+
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage)
+                            .font(.system(size: 12, design: .rounded))
+                            .foregroundStyle(Theme.danger)
+                    }
+                }
+            }
+            .navigationTitle("Auto-Group Sessions")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .onAppear(perform: reloadSuggestions)
+            .alert("Apply Suggestion",
+                   isPresented: Binding(get: { confirmingSuggestion != nil },
+                                        set: { if !$0 { confirmingSuggestion = nil } })) {
+                Button("Create Session & Move \(confirmingSuggestion?.photoCount ?? 0) Photos", role: .destructive) {
+                    apply(confirmingSuggestion)
+                }
+                Button("Cancel", role: .cancel) { confirmingSuggestion = nil }
+            } message: {
+                Text("A new session will be created on “\(library.selectedEvent?.name ?? "")” and the grouped photos will be moved into it. Existing backup copies are not affected.")
+            }
+        }
+    }
+
+    private func reloadSuggestions() {
+        isLoading = true
+        errorMessage = nil
+        statusMessage = nil
+        Task { @MainActor in
+            // MotorsportLibrary is @MainActor-bound; the scan runs there too.
+            do {
+                suggestions = try library.autoSessionSuggestions(minuteGap: minuteGap)
+            } catch {
+                suggestions = []
+                errorMessage = error.localizedDescription
+            }
+            isLoading = false
+        }
+    }
+
+    private func apply(_ suggestion: MotorsportLibrary.AutoSessionSuggestion?) {
+        guard let suggestion else { return }
+        confirmingSuggestion = nil
+        isApplying = true
+        errorMessage = nil
+        Task {
+            do {
+                let moved = try library.applyAutoSessionSuggestion(suggestion, minuteGap: minuteGap)
+                statusMessage = "Created “\(suggestion.name)” and moved \(moved) photo\(moved == 1 ? "" : "s")."
+                reloadSuggestions()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            isApplying = false
         }
     }
 }

@@ -28,6 +28,10 @@ struct PhotoForgeApp: App {
     var body: some Scene {
         WindowGroup {
             RootView()
+                .task {
+                    // Seed bundled CC0 LUTs into the library (first launch only).
+                    BundledLUTSeeder.seedIfNeeded(library: CubeLUTLibrary.shared)
+                }
                 .environmentObject(servers)
                 .environmentObject(drives)
                 .environmentObject(queue)

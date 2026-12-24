@@ -132,6 +132,10 @@ open PhotoForge.xcodeproj
 
 The GitHub Actions workflow builds an unsigned IPA on every push to `main`, and attaches the IPA to a GitHub release when a `v*` tag is pushed.
 
+## Third-party assets
+
+The bundled `.cube` presets in `PhotoForge/Resources/BundledLUTs/` (**Channel Cooler**, **Channel Separator**, **Cold vs Warm**, **RED Manager V2**) come from [darkyboys/opensource-luts](https://github.com/darkyboys/opensource-luts) by Tanishq Pal and are dedicated to the public domain under **CC0 1.0 Universal** (https://creativecommons.org/publicdomain/zero/1.0/). They are seeded into the LUT Library on first launch under the “Open Source” pack. Attribution is not required by the license; see `PhotoForge/Resources/BundledLUTS-CREDITS.md` for the file-to-source mapping.
+
 ## Notes and limitations
 
 - **Unsigned IPA.** The release artifact is not code signed. Install it with AltStore, Sideloadly, or sign it with your own team in Xcode. A free Apple ID requires re-signing every seven days.

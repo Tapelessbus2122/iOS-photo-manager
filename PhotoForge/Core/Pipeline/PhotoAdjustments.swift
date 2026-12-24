@@ -80,6 +80,7 @@ struct PhotoAdjustments: Codable, Equatable, Hashable, Sendable {
     var cropRect: NormalizedCropRect? = nil
     var lutID: String? = nil
     var lutIntensity: Double = 1.0
+    var toneCurvePoints: [CurvePoint] = []
 
     enum CodingKeys: String, CodingKey {
         case exposureEV
@@ -94,6 +95,12 @@ struct PhotoAdjustments: Codable, Equatable, Hashable, Sendable {
         case cropRect
         case lutID
         case lutIntensity
+        case toneCurvePoints
+    }
+
+    struct CurvePoint: Codable, Equatable, Hashable, Sendable {
+        var x: Double
+        var y: Double
     }
 
     init(
@@ -108,7 +115,8 @@ struct PhotoAdjustments: Codable, Equatable, Hashable, Sendable {
         cropAspect: CropAspectPreset = .original,
         cropRect: NormalizedCropRect? = nil,
         lutID: String? = nil,
-        lutIntensity: Double = 1.0
+        lutIntensity: Double = 1.0,
+        toneCurvePoints: [CurvePoint] = []
     ) {
         self.exposureEV = exposureEV
         self.temperatureShift = temperatureShift
@@ -122,6 +130,7 @@ struct PhotoAdjustments: Codable, Equatable, Hashable, Sendable {
         self.cropRect = cropRect
         self.lutID = lutID
         self.lutIntensity = min(max(lutIntensity, 0), 1)
+        self.toneCurvePoints = toneCurvePoints
     }
 
     init(from decoder: Decoder) throws {
@@ -138,6 +147,7 @@ struct PhotoAdjustments: Codable, Equatable, Hashable, Sendable {
         cropRect = try container.decodeIfPresent(NormalizedCropRect.self, forKey: .cropRect)
         lutID = try container.decodeIfPresent(String.self, forKey: .lutID)
         lutIntensity = min(max(try container.decodeIfPresent(Double.self, forKey: .lutIntensity) ?? 1.0, 0), 1)
+        toneCurvePoints = (try? container.decodeIfPresent([CurvePoint].self, forKey: .toneCurvePoints)) ?? []
     }
 
     var hasActiveLUT: Bool {
@@ -157,6 +167,7 @@ struct PhotoAdjustments: Codable, Equatable, Hashable, Sendable {
             && cropAspect == .original
             && cropRect == nil
             && !hasActiveLUT
+            && toneCurvePoints.isEmpty
     }
 
     func xmpCameraRawAttributes() -> String {
@@ -184,6 +195,10 @@ struct PhotoAdjustments: Codable, Equatable, Hashable, Sendable {
         }
         if abs(straightenDegrees) >= 0.05 {
             attrs.append(String(format: "crs:CropAngle=\"%.2f\"", straightenDegrees))
+        }
+        if !toneCurvePoints.isEmpty {
+            let flattened = toneCurvePoints.map { String(format: "%.4f %.4f", $0.x, $0.y) }.joined(separator: ",")
+            attrs.append("crs:ToneCurve=\"\(flattened)\"")
         }
         if let crop = cropRect?.clamped() {
             attrs.append("crs:HasCrop=\"True\"")
@@ -298,6 +313,18 @@ enum PhotoAdjustmentRenderer {
             filter.shadowAmount = Float(min(max(adjustments.shadows, -1.0), 1.0))
             if let out = filter.outputImage {
                 image = out
+            }
+        }
+
+        if !adjustments.toneCurvePoints.isEmpty {
+            if let toneCube = toneCubeImage(points: adjustments.toneCurvePoints),
+               let filter = CIFilter(name: "CIColorCube") {
+                filter.setValue(image, forKey: kCIInputImageKey)
+                filter.setValue(toneCube, forKey: "inputCubeImage")
+                filter.setValue(Float(toneCube.extent.width), forKey: "inputCubeDimension")
+                if let out = filter.outputImage {
+                    image = out
+                }
             }
         }
 
@@ -722,6 +749,64 @@ enum PhotoAdjustmentRenderer {
         guard CGImageDestinationFinalize(destination) else {
             throw CocoaError(.fileWriteUnknown)
         }
+    }
+
+    private static func toneCubeImage(points: [PhotoAdjustments.CurvePoint]) -> CIImage? {
+        let dimension = 16
+        guard dimension * dimension * dimension > 0 else { return nil }
+
+        var buffer = [Float](repeating: 0, count: dimension * dimension * dimension * 4)
+
+        func clamp(_ v: Float) -> Float { max(0, min(1, v)) }
+
+        func curve(_ channelPoints: [PhotoAdjustments.CurvePoint], _ x: Float) -> Float {
+            guard !channelPoints.isEmpty else { return x }
+            var pts = channelPoints
+            pts.append(contentsOf: [PhotoAdjustments.CurvePoint(x: 0, y: 0), PhotoAdjustments.CurvePoint(x: 1, y: 1)])
+            pts.sort { $0.x < $1.x }
+            var lo = pts[0], hi = pts[pts.count - 1]
+            for i in pts.indices.dropLast() {
+                if x >= Float(pts[i].x) && x <= Float(pts[i + 1].x) {
+                    lo = pts[i]; hi = pts[i + 1]; break
+                }
+            }
+            let t = hi.x == lo.x ? 0 : (Float(x) - Float(lo.x)) / Float(hi.x - lo.x)
+            return Float(lo.y) + (Float(hi.y) - Float(lo.y)) * t
+        }
+
+        var index = 0
+        for z in 0..<dimension {
+            let b = Float(z) / Float(dimension - 1)
+            for y in 0..<dimension {
+                let g = Float(y) / Float(dimension - 1)
+                for x in 0..<dimension {
+                    let r = Float(x) / Float(dimension - 1)
+                    buffer[index + 0] = clamp(curve(points, r))
+                    buffer[index + 1] = clamp(curve(points, g))
+                    buffer[index + 2] = clamp(curve(points, b))
+                    buffer[index + 3] = 1.0
+                    index += 4
+                }
+            }
+        }
+
+        let data = Data(buffer)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        guard let cgImage = CGImage(
+            width: dimension,
+            height: dimension,
+            bitsPerComponent: 32,
+            bitsPerPixel: 32 * 4,
+            bytesPerRow: dimension * 4 * 4,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        ) else { return nil }
+        return CIImage(cgImage: cgImage)
     }
 
     private static func resolvedCropRect(for adjustments: PhotoAdjustments, extent: CGRect) -> NormalizedCropRect? {

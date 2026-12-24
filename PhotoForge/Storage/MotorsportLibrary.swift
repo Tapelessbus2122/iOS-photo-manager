@@ -2020,6 +2020,201 @@ final class MotorsportLibrary: ObservableObject {
         }
     }
 
+    // MARK: - Auto-Session Grouping
+
+    /// A suggested time-gap cluster built from a photo scan, before any
+    /// session is created. Photo IDs are MotorsportPhoto ids (source paths).
+    struct AutoSessionSuggestion: Identifiable, Equatable {
+        let id: Int
+        let name: String
+        let start: Date
+        let end: Date
+        let photoCount: Int
+        let photoIDs: Set<String>
+    }
+
+    /// Scans the event's session folders and groups photos into clusters by
+    /// capture-time gaps. Read-only: nothing is created or moved until the
+    /// user applies a suggestion. Uses corrected capture dates (camera clock
+    /// offsets applied) and falls back to file dates like refreshPhotos does.
+    func autoSessionSuggestions(minuteGap: Double = 45) throws -> [AutoSessionSuggestion] {
+        guard let event = selectedEvent else { return [] }
+
+        struct ScannedPhoto {
+            let date: Date
+            let id: String
+            let eventID: UUID
+            let sessionID: UUID
+            let sessionName: String
+            let folder: URL
+        }
+
+        var scanned: [ScannedPhoto] = []
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .creationDateKey, .fileSizeKey]
+        let allowed = supportedMediaExtensions
+        for session in event.sessions {
+            let folder = sessionFolderURL(eventID: event.id, sessionID: session.id)
+            guard fileManager.fileExists(atPath: folder.path) else { continue }
+            let entries = try fileManager.contentsOfDirectory(at: folder,
+                                                              includingPropertiesForKeys: keys,
+                                                              options: [.skipsHiddenFiles])
+            for url in entries {
+                guard !url.hasDirectoryPath, allowed.contains(url.pathExtension.lowercased()) else { continue }
+                let values = try? url.resourceValues(forKeys: Set(keys))
+                let capture = Self.cachedCaptureDetails(at: url,
+                                                        size: Int64(values?.fileSize ?? 0),
+                                                        modified: values?.contentModificationDate)
+                let offset = capture.date == nil ? 0 : (cameraClockOffsets[capture.camera.id] ?? 0)
+                let date = capture.date
+                    .map { $0.addingTimeInterval(TimeInterval(offset)) }
+                    ?? values?.creationDate
+                    ?? values?.contentModificationDate
+                    ?? Date.distantPast
+                scanned.append(ScannedPhoto(date: date,
+                                            id: url.path,
+                                            eventID: event.id,
+                                            sessionID: session.id,
+                                            sessionName: session.name,
+                                            folder: folder))
+            }
+        }
+        guard !scanned.isEmpty else { return [] }
+
+        let sorted = scanned.sorted { $0.date < $1.date }
+        let gap: TimeInterval = minuteGap * 60
+        var clusters: [[ScannedPhoto]] = []
+        var current: [ScannedPhoto] = [sorted[0]]
+        for photo in sorted.dropFirst() {
+            if photo.date.timeIntervalSince(current.last!.date) >= gap {
+                clusters.append(current)
+                current = [photo]
+            } else {
+                current.append(photo)
+            }
+        }
+        clusters.append(current)
+
+        // A single cluster covering every photo adds no structure.
+        guard clusters.count > 1 else { return [] }
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm"
+
+        return clusters.enumerated().compactMap { index, cluster in
+            guard let start = cluster.first?.date, let end = cluster.last?.date else { return nil }
+            let timeRange = "\(formatter.string(from: start))–\(formatter.string(from: end))"
+            return AutoSessionSuggestion(
+                id: index,
+                name: "Session \(index + 1) · \(timeRange)",
+                start: start,
+                end: end,
+                photoCount: cluster.count,
+                photoIDs: Set(cluster.map(\.id))
+            )
+        }
+    }
+
+    /// Applies one suggestion: creates a new session on the selected event
+    /// (unless one with the same name already exists), then moves the grouped
+    /// photo files into it and migrates annotations/sidecar-compatible
+    /// metadata. Photos already in the right place are skipped.
+    @discardableResult
+    func applyAutoSessionSuggestion(_ suggestion: AutoSessionSuggestion, minuteGap: Double = 45) throws -> Int {
+        try ensureCatalogCanChange()
+        guard let eventIndex = events.firstIndex(where: { $0.id == selectedEventID }) else {
+            throw MotorsportFileError.noEventOrSession
+        }
+
+        // Create the target session folder without touching the catalog yet.
+        let session = MotorsportSession(name: suggestion.name)
+        try createSessionFolder(eventID: events[eventIndex].id, sessionID: session.id)
+        let destinationFolder = sessionFolderURL(eventID: events[eventIndex].id, sessionID: session.id)
+
+        struct SourceRecord {
+            let url: URL
+            let eventID: UUID
+            let sessionID: UUID
+        }
+
+        // Re-scan to resolve the suggestion's photo IDs to their current
+        // locations; captures read-only scan state and never mutates the catalog.
+        var sources: [SourceRecord] = []
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .creationDateKey, .fileSizeKey]
+        let allowed = supportedMediaExtensions
+        for sessionRecord in events[eventIndex].sessions {
+            let folder = sessionFolderURL(eventID: events[eventIndex].id, sessionID: sessionRecord.id)
+            guard fileManager.fileExists(atPath: folder.path) else { continue }
+            let entries = try fileManager.contentsOfDirectory(at: folder,
+                                                              includingPropertiesForKeys: keys,
+                                                              options: [.skipsHiddenFiles])
+            for url in entries {
+                guard !url.hasDirectoryPath, allowed.contains(url.pathExtension.lowercased()) else { continue }
+                guard suggestion.photoIDs.contains(url.path) else { continue }
+                sources.append(SourceRecord(url: url,
+                                            eventID: events[eventIndex].id,
+                                            sessionID: sessionRecord.id))
+            }
+        }
+
+        let destinationNames = Set((try? fileManager.contentsOfDirectory(at: destinationFolder,
+                                                                          includingPropertiesForKeys: nil,
+                                                                          options: [.skipsHiddenFiles]))?.map(\.lastPathComponent) ?? [])
+        let previousEvents = events
+        var moved: [(from: URL, to: URL, fromSessionID: UUID)] = []
+        var movedCount = 0
+        do {
+            for source in sources {
+                let destination = destinationFolder.appendingPathComponent(source.url.lastPathComponent)
+                if destinationNames.contains(source.url.lastPathComponent) || source.url.standardizedFileURL == destination.standardizedFileURL {
+                    continue
+                }
+                try fileManager.moveItem(at: source.url, to: destination)
+                moved.append((from: source.url, to: destination, fromSessionID: source.sessionID))
+                movedCount += 1
+            }
+
+            events[eventIndex].sessions.append(session)
+            selectedSessionID = session.id
+            try persist()
+            try refreshPhotos()
+
+            // Migrate Motorsport annotations for moved files.
+            for move in moved {
+                let fromName = move.from.lastPathComponent
+                let toName = move.to.lastPathComponent
+                for (sessionIndex, sessionRecord) in events[eventIndex].sessions.enumerated() where sessionRecord.id == move.fromSessionID {
+                    if let metadata = events[eventIndex].sessions[sessionIndex].annotations.removeValue(forKey: fromName) {
+                        events[eventIndex].sessions[sessionIndex].annotations[toName] = metadata
+                    }
+                }
+            }
+            try persist()
+
+            // Rename XMP sidecars so they stay with their photos.
+            for move in moved {
+                let fromSidecar = move.from.deletingPathExtension().appendingPathExtension("xmp")
+                let toSidecar = move.to.deletingPathExtension().appendingPathExtension("xmp")
+                if fileManager.fileExists(atPath: fromSidecar.path) {
+                    try? fileManager.removeItem(at: toSidecar)
+                    try? fileManager.moveItem(at: fromSidecar, to: toSidecar)
+                }
+            }
+            return movedCount
+        } catch {
+            // Roll back partial moves so nothing is lost mid-operation.
+            for move in moved.reversed() {
+                try? fileManager.removeItem(at: move.to)
+            }
+            for move in moved {
+                try? fileManager.moveItem(at: move.to, to: move.from)
+            }
+            try? fileManager.removeItem(at: destinationFolder)
+            events = previousEvents
+            throw error
+        }
+    }
+
     func saveMetadataPreset(name: String, metadata: MotorsportPhotoMetadata) throws {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {
