@@ -790,7 +790,7 @@ enum PhotoAdjustmentRenderer {
             }
         }
 
-        let data = Data(buffer)
+        let data = buffer.withUnsafeBufferPointer { Data(buffer: $0) }
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let provider = CGDataProvider(data: data as CFData) else { return nil }
         guard let cgImage = CGImage(
