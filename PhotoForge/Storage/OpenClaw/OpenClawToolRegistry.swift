@@ -1004,8 +1004,8 @@ final class OpenClawToolRegistry {
         let groupingInterval = max(0.2, min(10.0, args["groupingIntervalSeconds"]?.doubleValue ?? 1.5))
         let profile = args["profile"]?.stringValue.flatMap(BurstScoringProfile.init(rawValue:)) ?? .motorsportPanning
         let winnerStarRating = max(1, min(5, args["winnerStarRating"]?.intValue ?? 4))
-        let winnerColorLabel = args["winnerColorLabel"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            .flatMap { MotorsportColorLabel(rawValue: $0) }
+        let winnerColorRaw = args["winnerColorLabel"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let winnerColorLabel: MotorsportColorLabel? = winnerColorRaw.flatMap { MotorsportColorLabel(rawValue: $0) }
         let autoReject = args["autoReject"]?.boolValue ?? false
         let applyChanges = args["apply"]?.boolValue ?? true
         let limit = max(1, min(300, args["limit"]?.intValue ?? 120))
@@ -1029,7 +1029,7 @@ final class OpenClawToolRegistry {
             groupingInterval: groupingInterval,
             profile: profile
         )
-        let plan = BurstPickPlan.batchPickPlan(
+        let plan = MotorsportBurstGroup.batchPickPlan(
             groups: groups,
             profile: profile,
             winnerStarRating: winnerStarRating,
@@ -1069,7 +1069,8 @@ final class OpenClawToolRegistry {
             ])
         }
 
-        return .json([
+        let winnerIDsJSON: [OpenClawJSONValue] = plan.winnerIDs.map(OpenClawJSONValue.string)
+        let payload: [String: OpenClawJSONValue] = [
             "profile": .string(profile.rawValue),
             "groupingIntervalSeconds": .double(groupingInterval),
             "analyzedPhotos": .int(Int64(inputs.count)),
@@ -1079,9 +1080,10 @@ final class OpenClawToolRegistry {
             "winnerStarRating": .int(Int64(plan.winnerStarRating)),
             "autoReject": .bool(plan.rejectNonWinners),
             "applied": .bool(applied),
-            "winnerIds": .array(plan.winnerIDs.map(OpenClawJSONValue.string)),
+            "winnerIds": .array(winnerIDsJSON),
             "groups": .array(groupSummaries)
-        ])
+        ]
+        return .json(payload)
     }
 
     private func executeRunCarNumberOCR(_ args: [String: OpenClawJSONValue]) async -> OpenClawMCPToolResult {
