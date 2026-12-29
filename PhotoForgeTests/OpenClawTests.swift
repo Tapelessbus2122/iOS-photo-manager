@@ -616,6 +616,74 @@ final class OpenClawTests: XCTestCase {
         XCTAssertNil(snapshot?.detail["activeEvent"])
     }
 
+    @MainActor
+    func testNewTrackPlanningOpticsAndAnalyticsTools() async {
+        let circuitsRes = await OpenClawToolRegistry.live.execute(
+            toolName: "search_race_circuits",
+            arguments: ["query": .string("Laguna")]
+        )
+        XCTAssertFalse(circuitsRes.isError)
+        XCTAssertGreaterThan(circuitsRes.structuredContent?["totalMatched"]?.intValue ?? 0, 0)
+
+        let sunRes = await OpenClawToolRegistry.live.execute(
+            toolName: "get_sun_and_light_plan",
+            arguments: [
+                "circuitQuery": .string("Laguna Seca"),
+                "date": .string("2026-07-15T18:00:00Z"),
+                "aimBearingDegrees": .double(270)
+            ]
+        )
+        XCTAssertFalse(sunRes.isError)
+        XCTAssertNotNil(sunRes.structuredContent?["sunrise"]?.stringValue)
+        XCTAssertNotNil(sunRes.structuredContent?["sunset"]?.stringValue)
+        XCTAssertNotNil(sunRes.structuredContent?["lightingAssessment"]?["headline"]?.stringValue)
+
+        let opticsRes = await OpenClawToolRegistry.live.execute(
+            toolName: "calculate_optics_and_panning",
+            arguments: [
+                "focalLengthMM": .double(200),
+                "aperture": .double(8.0),
+                "distanceMeters": .double(25),
+                "speedKPH": .double(180)
+            ]
+        )
+        XCTAssertFalse(opticsRes.isError)
+        XCTAssertGreaterThan(opticsRes.structuredContent?["depthOfField"]?["hyperfocalMeters"]?.doubleValue ?? 0, 0)
+        XCTAssertNotNil(opticsRes.structuredContent?["panning"]?["sweetSpotPanShutter"]?.stringValue)
+        XCTAssertNotNil(opticsRes.structuredContent?["framing"]?["verdict"]?.stringValue)
+
+        let analyticsRes = await OpenClawToolRegistry.live.execute(
+            toolName: "get_session_analytics",
+            arguments: [:]
+        )
+        XCTAssertFalse(analyticsRes.isError)
+        XCTAssertNotNil(analyticsRes.structuredContent?["totalPhotos"]?.intValue)
+    }
+
+    func testHandsOffPresetAndEventPingConfig() {
+        var perms = OpenClawPermissionConfig()
+        perms.readOnlyMode = true
+        perms.requireApprovalForMetadataWrites = true
+        perms.requireApprovalForHeavyJobs = true
+        XCTAssertFalse(perms.isHandsOffPresetActive)
+
+        perms.applyHandsOffPreset()
+        XCTAssertTrue(perms.isHandsOffPresetActive)
+        XCTAssertFalse(perms.readOnlyMode)
+        XCTAssertFalse(perms.requireApprovalForMetadataWrites)
+        XCTAssertFalse(perms.requireApprovalForHeavyJobs)
+
+        var pings = OpenClawEventPingConfig()
+        XCTAssertFalse(pings.allows(.lowBattery))
+        pings.enabled = true
+        XCTAssertTrue(pings.allows(.lowBattery))
+        pings.lowBatteryBeforeShoot = false
+        XCTAssertFalse(pings.allows(.lowBattery))
+        XCTAssertEqual(pings.targetSessionKey(fallbackActiveKey: "photoforge"), "photoforge")
+        pings.alertsSessionKeyOverride = "photoforge-alerts"
+        XCTAssertEqual(pings.targetSessionKey(fallbackActiveKey: "photoforge"), "photoforge-alerts")
+    }
+
     func testNodeHandshakeToolsUpdateAndInvokeResult() async throws {
         let identity = OpenClawDeviceIdentity.generate()
         let mock = MockOpenClawTransport()
@@ -750,7 +818,7 @@ final class OpenClawTests: XCTestCase {
         ]).jsonString()
         let listResp = await server.handleHTTPRequest(OpenClawHTTPRequest(method: "POST", path: "/mcp", headers: authHeaders.merging(["Mcp-Session-Id": sessionID]) { $1 }, body: Data(listBody.utf8)))
         let listJSON = try XCTUnwrap(OpenClawJSONValue.parse(listResp.body))
-        XCTAssertEqual(listJSON["result"]?["tools"]?.arrayValue?.count, 22)
+        XCTAssertEqual(listJSON["result"]?["tools"]?.arrayValue?.count, 29)
 
         // tools/call
         let callBody = OpenClawJSONValue.object([
@@ -778,7 +846,7 @@ final class OpenClawTests: XCTestCase {
     // MARK: - Tool Registry, Security, Gear, Pan-Check & Approvals
 
     func testAllToolSpecsValidAndSafe() throws {
-        XCTAssertEqual(OpenClawToolRegistry.allSpecs.count, 22)
+        XCTAssertEqual(OpenClawToolRegistry.allSpecs.count, 29)
         let nameRegex = try NSRegularExpression(pattern: "^[A-Za-z][A-Za-z0-9_-]{0,63}$")
         let forbidden = ["delete", "remove", "unlink", "erase", "keychain", "secret", "password"]
 

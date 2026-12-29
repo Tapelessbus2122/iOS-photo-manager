@@ -896,6 +896,67 @@ struct OpenClawHubView: View {
             Section("On-Device Approval Prompts") {
                 Toggle("Require Approval for Metadata Writes", isOn: $openClaw.permissions.requireApprovalForMetadataWrites)
                 Toggle("Require Approval for Heavy Jobs", isOn: $openClaw.permissions.requireApprovalForHeavyJobs)
+                Button {
+                    openClaw.applyHandsOffPreset()
+                    showCopiedToast("Hands-Off Preset enabled")
+                } label: {
+                    HStack {
+                        Label(
+                            openClaw.permissions.isHandsOffPresetActive ? "Hands-Off Preset Active" : "Enable Hands-Off Preset",
+                            systemImage: openClaw.permissions.isHandsOffPresetActive ? "checkmark.shield.fill" : "bolt.shield"
+                        )
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        Spacer()
+                        if openClaw.permissions.isHandsOffPresetActive {
+                            Text("ON")
+                                .font(.system(size: 11, weight: .bold, design: .rounded))
+                                .foregroundStyle(.green)
+                        }
+                    }
+                }
+            }
+
+            Section {
+                Toggle("Enable Proactive Event Pings", isOn: $openClaw.eventPings.enabled)
+                    .tint(Theme.accent)
+                if openClaw.eventPings.enabled {
+                    Toggle("Low Battery Before Shoot", isOn: $openClaw.eventPings.lowBatteryBeforeShoot)
+                    if openClaw.eventPings.lowBatteryBeforeShoot {
+                        Stepper(
+                            "Low Battery Threshold: \(openClaw.eventPings.clampedLowBatteryThreshold)%",
+                            value: $openClaw.eventPings.lowBatteryThresholdPercent,
+                            in: 10...90,
+                            step: 5
+                        )
+                    }
+                    Toggle("Missing Entry-List Car", isOn: $openClaw.eventPings.missingEntryListCar)
+                    Toggle("FTP Live Ingest Complete", isOn: $openClaw.eventPings.ftpIngestComplete)
+                    Toggle("Backup / Sync Finished or Failed", isOn: $openClaw.eventPings.backupOrSyncComplete)
+                    Toggle("Workflow / Denoise Finished", isOn: $openClaw.eventPings.workflowOrDenoiseComplete)
+                    Stepper(
+                        "Cooldown: \(openClaw.eventPings.cooldownMinutes) min",
+                        value: $openClaw.eventPings.cooldownMinutes,
+                        in: 5...240,
+                        step: 5
+                    )
+                    TextField("Alerts Session Key (optional override)", text: $openClaw.eventPings.alertsSessionKeyOverride)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button {
+                        Task {
+                            await openClaw.evaluateProactiveChecks()
+                            showCopiedToast("Ran proactive checks")
+                        }
+                    } label: {
+                        Label("Run Proactive Checks Now", systemImage: "bell.badge")
+                            .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    }
+                    .disabled(!openClaw.operatorState.isConnected)
+                }
+            } header: {
+                Text("Proactive Event Pings")
+            } footer: {
+                Text("Sends alerts to your active OpenClaw session key (or the optional override, e.g. photoforge-alerts) with cooldown deduplication so repeated checks won't spam.")
             }
 
             Section {

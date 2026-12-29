@@ -9,9 +9,10 @@ private struct OpenClawPersistedState: Codable {
     var activeSessionKey: String? = nil
     var presets: [OpenClawConnectionPreset] = []
     var activePresetID: UUID? = nil
+    var eventPings: OpenClawEventPingConfig = OpenClawEventPingConfig()
 
     enum CodingKeys: String, CodingKey {
-        case version, config, permissions, auditLog, activeSessionKey, presets, activePresetID
+        case version, config, permissions, auditLog, activeSessionKey, presets, activePresetID, eventPings
     }
 
     init() {}
@@ -23,7 +24,8 @@ private struct OpenClawPersistedState: Codable {
         auditLog: [OpenClawAuditEntry],
         activeSessionKey: String,
         presets: [OpenClawConnectionPreset] = [],
-        activePresetID: UUID? = nil
+        activePresetID: UUID? = nil,
+        eventPings: OpenClawEventPingConfig = OpenClawEventPingConfig()
     ) {
         self.version = version
         self.config = config
@@ -32,6 +34,7 @@ private struct OpenClawPersistedState: Codable {
         self.activeSessionKey = activeSessionKey
         self.presets = presets
         self.activePresetID = activePresetID
+        self.eventPings = eventPings
     }
 
     init(from decoder: Decoder) throws {
@@ -43,6 +46,7 @@ private struct OpenClawPersistedState: Codable {
         activeSessionKey = try c.decodeIfPresent(String.self, forKey: .activeSessionKey)
         presets = try c.decodeIfPresent([OpenClawConnectionPreset].self, forKey: .presets) ?? []
         activePresetID = try c.decodeIfPresent(UUID.self, forKey: .activePresetID)
+        eventPings = try c.decodeIfPresent(OpenClawEventPingConfig.self, forKey: .eventPings) ?? OpenClawEventPingConfig()
     }
 }
 
@@ -89,6 +93,13 @@ final class OpenClawManager: ObservableObject {
             if nodeState.isConnected {
                 Task { await publishNodeToolsAndSkill() }
             }
+        }
+    }
+
+    @Published var eventPings: OpenClawEventPingConfig = OpenClawEventPingConfig() {
+        didSet {
+            guard !isBootstrapping else { return }
+            saveState()
         }
     }
 
@@ -139,6 +150,7 @@ final class OpenClawManager: ObservableObject {
     private var workflowReplyWaiters: [String: CheckedContinuation<String, Error>] = [:]
     private var workflowReplyBuffers: [String: String] = [:]
     private var chatRawBuffers: [String: String] = [:]
+    private var lastEventPingDates: [String: Date] = [:]
 
     var isAnyConnected: Bool {
         operatorState.isConnected || nodeState.isConnected || localMCPRunning
@@ -908,6 +920,107 @@ final class OpenClawManager: ObservableObject {
         saveState()
     }
 
+    func applyHandsOffPreset() {
+        var updated = permissions
+        updated.applyHandsOffPreset()
+        permissions = updated
+    }
+
+    // MARK: - Proactive Event Pings
+
+    func shouldEmitEventPing(kind: OpenClawEventPingKind, dedupKey: String, now: Date = Date()) -> Bool {
+        guard eventPings.allows(kind) else { return false }
+        if let last = lastEventPingDates[dedupKey],
+           now.timeIntervalSince(last) < eventPings.clampedCooldownSeconds {
+            return false
+        }
+        return true
+    }
+
+    @discardableResult
+    func emitEventPing(
+        kind: OpenClawEventPingKind,
+        dedupKey: String,
+        message: String,
+        now: Date = Date()
+    ) async -> Bool {
+        guard shouldEmitEventPing(kind: kind, dedupKey: dedupKey, now: now) else {
+            return false
+        }
+        guard operatorState.isConnected else {
+            return false
+        }
+
+        let targetSession = eventPings.targetSessionKey(fallbackActiveKey: activeSessionKey)
+        var contextsToSend: [OpenClawContextDraft] = []
+        if let liveSnapshot = toolRegistry.buildLiveContextSnapshot(permissions: permissions) {
+            contextsToSend.append(liveSnapshot)
+        }
+
+        do {
+            lastEventPingDates[dedupKey] = now
+            let alertText = "[PhotoForge Alert · \(kind.rawValue)] \(message)"
+            _ = try await operatorClient.chatSend(
+                sessionKey: targetSession,
+                message: alertText,
+                contexts: contextsToSend
+            )
+            return true
+        } catch {
+            AppDiagnostics.record("openclaw.eventPing.failed \(kind.rawValue): \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    func evaluateProactiveChecks() async {
+        guard eventPings.enabled, operatorState.isConnected else { return }
+
+        if eventPings.lowBatteryBeforeShoot {
+            let threshold = eventPings.clampedLowBatteryThreshold
+            let lowItems = GearPlannerStore.shared.inventory.filter { item in
+                guard item.isEssential else { return false }
+                let units = item.resolvedBatteryUnits
+                guard !units.isEmpty else { return false }
+                return units.contains { $0.chargePercent < threshold }
+            }
+            if !lowItems.isEmpty {
+                let summary = lowItems.prefix(6).map { item -> String in
+                    let minCharge = item.resolvedBatteryUnits.map(\.chargePercent).min() ?? 0
+                    return "\(item.name) (\(minCharge)%)"
+                }.joined(separator: ", ")
+                _ = await emitEventPing(
+                    kind: .lowBattery,
+                    dedupKey: "lowBattery.\(threshold)",
+                    message: "Essential batteries below \(threshold)%: \(summary)."
+                )
+            }
+        }
+
+        if eventPings.missingEntryListCar {
+            let lib = MotorsportLibrary.shared
+            if let eventID = lib.selectedEventID,
+               let event = lib.events.first(where: { $0.id == eventID }),
+               !event.roster.isEmpty {
+                let coverage = MotorsportAnalyticsEngine.computeEntryCoverage(
+                    roster: event.roster,
+                    annotations: lib.photos.map(\.metadata)
+                )
+                if coverage.missingCount > 0 {
+                    let missingCars = coverage.entries
+                        .filter { $0.status == .missing }
+                        .prefix(10)
+                        .map { "#\($0.entry.carNumber)" }
+                        .joined(separator: ", ")
+                    _ = await emitEventPing(
+                        kind: .missingCar,
+                        dedupKey: "missingCar.\(event.id.uuidString).\(coverage.missingCount)",
+                        message: "\(coverage.missingCount) entry-list car(s) still missing in \(event.name): \(missingCars)."
+                    )
+                }
+            }
+        }
+    }
+
     private enum ApprovalOutcome {
         case approved
         case denied
@@ -1230,6 +1343,7 @@ final class OpenClawManager: ObservableObject {
         activePresetID = decoded.activePresetID.flatMap { id in
             connectionPresets.contains(where: { $0.id == id }) ? id : nil
         }
+        eventPings = decoded.eventPings
 
         // Auto-migrate an existing single-host setup into an initial preset so it appears in the list.
         if connectionPresets.isEmpty && !config.trimmedHost.isEmpty {
@@ -1256,7 +1370,8 @@ final class OpenClawManager: ObservableObject {
             auditLog: Array(auditLog.prefix(Self.maxAuditEntries)),
             activeSessionKey: activeSessionKey,
             presets: connectionPresets,
-            activePresetID: activePresetID
+            activePresetID: activePresetID,
+            eventPings: eventPings
         )
         guard let data = try? JSONEncoder().encode(state) else { return }
         let dir = storageURL.deletingLastPathComponent()

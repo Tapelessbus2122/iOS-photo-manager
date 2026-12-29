@@ -561,6 +561,80 @@ struct OpenClawPermissionConfig: Codable, Equatable, Sendable {
         case .heavyJob: return requireApprovalForHeavyJobs
         }
     }
+
+    var isHandsOffPresetActive: Bool {
+        !readOnlyMode
+            && readMotorsport
+            && readGear
+            && readWorkflowsAndFiles
+            && readServersAndSync
+            && writeMotorsportMetadata
+            && writeGearAndPower
+            && allowWorkflowAndDenoiseJobs
+            && allowBackupAndSyncJobs
+            && !requireApprovalForMetadataWrites
+            && !requireApprovalForHeavyJobs
+    }
+
+    mutating func applyHandsOffPreset() {
+        readOnlyMode = false
+        readMotorsport = true
+        readGear = true
+        readWorkflowsAndFiles = true
+        readServersAndSync = true
+        writeMotorsportMetadata = true
+        writeGearAndPower = true
+        allowWorkflowAndDenoiseJobs = true
+        allowBackupAndSyncJobs = true
+        requireApprovalForMetadataWrites = false
+        requireApprovalForHeavyJobs = false
+    }
+}
+
+enum OpenClawEventPingKind: String, Codable, CaseIterable, Identifiable, Sendable {
+    case lowBattery
+    case missingCar
+    case ftpIngest
+    case backupOrSync
+    case workflowOrDenoise
+
+    var id: String { rawValue }
+}
+
+struct OpenClawEventPingConfig: Codable, Equatable, Sendable {
+    var enabled: Bool = false
+    var lowBatteryBeforeShoot: Bool = true
+    var lowBatteryThresholdPercent: Int = 40
+    var missingEntryListCar: Bool = true
+    var ftpIngestComplete: Bool = true
+    var backupOrSyncComplete: Bool = true
+    var workflowOrDenoiseComplete: Bool = true
+    var alertsSessionKeyOverride: String = ""
+    var cooldownMinutes: Int = 30
+
+    func allows(_ kind: OpenClawEventPingKind) -> Bool {
+        guard enabled else { return false }
+        switch kind {
+        case .lowBattery: return lowBatteryBeforeShoot
+        case .missingCar: return missingEntryListCar
+        case .ftpIngest: return ftpIngestComplete
+        case .backupOrSync: return backupOrSyncComplete
+        case .workflowOrDenoise: return workflowOrDenoiseComplete
+        }
+    }
+
+    func targetSessionKey(fallbackActiveKey: String) -> String {
+        let trimmed = alertsSessionKeyOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? fallbackActiveKey : trimmed
+    }
+
+    var clampedCooldownSeconds: TimeInterval {
+        TimeInterval(max(1, min(240, cooldownMinutes)) * 60)
+    }
+
+    var clampedLowBatteryThreshold: Int {
+        max(5, min(95, lowBatteryThresholdPercent))
+    }
 }
 
 // MARK: - Keychain Secret Store & Ed25519 Device Identity
