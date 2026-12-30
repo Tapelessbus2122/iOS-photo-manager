@@ -1,6 +1,7 @@
 import CoreGraphics
 import CoreLocation
 import Foundation
+import ImageIO
 import UIKit
 
 struct OpenClawToolSpec: Identifiable, Sendable {
@@ -824,7 +825,21 @@ final class OpenClawToolRegistry {
         guard let resolved = resolvePhotoURL(from: args) else {
             return .error("Photo not found. Provide a valid photoId or relativePath.")
         }
-        guard let uiImage = UIImage(contentsOfFile: resolved.url.path) else {
+        let photoURL = resolved.url
+        let uiImage = await Task.detached(priority: .utility) { () -> UIImage? in
+            let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            guard let source = CGImageSourceCreateWithURL(photoURL as CFURL, srcOpts as CFDictionary) else {
+                return nil
+            }
+            let thumbOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 512,
+                kCGImageSourceShouldCache: false
+            ]
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary).map(UIImage.init(cgImage:))
+        }.value
+        guard let uiImage else {
             return .error("Could not decode image \(resolved.url.lastPathComponent).")
         }
         let x = args["x"]?.doubleValue ?? 0.5

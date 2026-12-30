@@ -88,6 +88,19 @@ final class JobLiveActivityController {
     private var activeActivity: Activity<PhotoForgeJobActivityAttributes>?
     private var trackedJobID: UUID?
     private var lastActivityState: PhotoForgeJobActivityAttributes.ContentState?
+    private var cachedActivitiesEnabled: Bool?
+    private var cachedActivitiesCheckedAt: CFAbsoluteTime = 0
+
+    private func areActivitiesEnabledCached() -> Bool {
+        let now = CFAbsoluteTimeGetCurrent()
+        if let cached = cachedActivitiesEnabled, (now - cachedActivitiesCheckedAt) < 30.0 {
+            return cached
+        }
+        let enabled = ActivityAuthorizationInfo().areActivitiesEnabled
+        cachedActivitiesEnabled = enabled
+        cachedActivitiesCheckedAt = now
+        return enabled
+    }
     #endif
 
     func sync(
@@ -120,7 +133,7 @@ final class JobLiveActivityController {
         #if canImport(ActivityKit)
         guard Self.hasWidgetExtension,
               settings.liveActivityEnabled,
-              ActivityAuthorizationInfo().areActivitiesEnabled else {
+              areActivitiesEnabledCached() else {
             endActivityIfNeeded()
             return
         }

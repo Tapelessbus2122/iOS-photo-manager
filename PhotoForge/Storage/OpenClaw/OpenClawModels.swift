@@ -993,38 +993,28 @@ struct OpenClawChatMessage: Identifiable, Equatable, Sendable {
 }
 
 enum OpenClawMessageFormatter {
-    private static let closedTagPatterns: [NSRegularExpression] = {
-        let tags = ["think", "thinking", "thought", "reasoning", "analysis"]
-        return tags.compactMap { tag in
-            try? NSRegularExpression(
-                pattern: "<\\s*\(tag)\\b[^>]*>[\\s\\S]*?<\\s*/\\s*\(tag)\\s*>",
-                options: [.caseInsensitive]
-            )
-        }
-    }()
+    private static let closedTagPattern: NSRegularExpression? = try? NSRegularExpression(
+        pattern: "<\\s*(think|thinking|thought|reasoning|analysis)\\b[^>]*>[\\s\\S]*?<\\s*/\\s*\\1\\s*>",
+        options: [.caseInsensitive]
+    )
 
-    private static let unclosedTagPatterns: [NSRegularExpression] = {
-        let tags = ["think", "thinking", "thought", "reasoning", "analysis"]
-        return tags.compactMap { tag in
-            try? NSRegularExpression(
-                pattern: "<\\s*\(tag)\\b[^>]*>[\\s\\S]*$",
-                options: [.caseInsensitive]
-            )
-        }
-    }()
+    private static let unclosedTagPattern: NSRegularExpression? = try? NSRegularExpression(
+        pattern: "<\\s*(think|thinking|thought|reasoning|analysis)\\b[^>]*>[\\s\\S]*$",
+        options: [.caseInsensitive]
+    )
 
     static func stripThinking(_ text: String) -> String {
         guard text.contains("<") else {
             return text
         }
         var result = text
-        for regex in closedTagPatterns {
+        if let closedTagPattern {
             let range = NSRange(result.startIndex..., in: result)
-            result = regex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "")
+            result = closedTagPattern.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "")
         }
-        for regex in unclosedTagPatterns {
+        if let unclosedTagPattern {
             let range = NSRange(result.startIndex..., in: result)
-            result = regex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "")
+            result = unclosedTagPattern.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "")
         }
         // Collapse 3+ consecutive newlines left behind after removing blocks.
         while result.contains("\n\n\n") {

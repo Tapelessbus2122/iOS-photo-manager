@@ -1363,6 +1363,9 @@ final class OpenClawManager: ObservableObject {
         }
     }
 
+    private static let saveQueue = DispatchQueue(label: "com.tapelessbus.photoforge.openclaw-save", qos: .utility)
+    private static let saveEncoder = JSONEncoder()
+
     private func saveState() {
         let state = OpenClawPersistedState(
             config: config,
@@ -1373,9 +1376,15 @@ final class OpenClawManager: ObservableObject {
             activePresetID: activePresetID,
             eventPings: eventPings
         )
-        guard let data = try? JSONEncoder().encode(state) else { return }
-        let dir = storageURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? data.write(to: storageURL, options: .atomic)
+        let targetURL = storageURL
+        Self.saveQueue.async {
+            guard let data = try? Self.saveEncoder.encode(state) else { return }
+            let dir = targetURL.deletingLastPathComponent()
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: dir.path) {
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            try? data.write(to: targetURL, options: .atomic)
+        }
     }
 }

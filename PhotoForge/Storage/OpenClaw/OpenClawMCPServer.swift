@@ -273,12 +273,23 @@ final class OpenClawMCPServer: @unchecked Sendable {
 
     // MARK: - HTTP/1.1 Connection Handling
 
-    private func accept(_ conn: NWConnection) {
-        conn.start(queue: queue)
-        receiveHTTP(on: conn, buffer: Data())
+    private static let headerSeparator = Data("\r\n\r\n".utf8)
+
+    private struct ParsedHTTPHeader {
+        let method: String
+        let path: String
+        let headers: [String: String]
+        let contentLength: Int
+        let isChunked: Bool
+        let bodyStartOffset: Int
     }
 
-    private func receiveHTTP(on conn: NWConnection, buffer: Data) {
+    private func accept(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        receiveHTTP(on: conn, buffer: Data(), parsedHeader: nil)
+    }
+
+    private func receiveHTTP(on conn: NWConnection, buffer: Data, parsedHeader: ParsedHTTPHeader?) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, isComplete, error in
             guard let self else {
                 conn.cancel()
@@ -293,20 +304,93 @@ final class OpenClawMCPServer: @unchecked Sendable {
                 self.sendAndClose(resp, on: conn)
                 return
             }
-            if let request = Self.parseHTTPRequest(from: accumulated) {
-                Task {
-                    let response = await self.handleHTTPRequest(request)
-                    self.sendAndClose(response, on: conn)
-                }
-                return
+
+            var header = parsedHeader
+            if header == nil, let headerEndRange = accumulated.range(of: Self.headerSeparator) {
+                header = Self.parseHTTPHeader(from: accumulated, headerEndRange: headerEndRange)
             }
+
+            if let header {
+                let bodyStart = accumulated.index(accumulated.startIndex, offsetBy: header.bodyStartOffset)
+                if header.isChunked {
+                    if let decoded = Self.decodeChunkedBody(Data(accumulated[bodyStart...])) {
+                        let request = OpenClawHTTPRequest(
+                            method: header.method,
+                            path: header.path,
+                            headers: header.headers,
+                            body: decoded
+                        )
+                        Task {
+                            let response = await self.handleHTTPRequest(request)
+                            self.sendAndClose(response, on: conn)
+                        }
+                        return
+                    }
+                } else {
+                    let bodyLength = accumulated.count - header.bodyStartOffset
+                    if bodyLength >= header.contentLength {
+                        let bodyEnd = accumulated.index(bodyStart, offsetBy: max(0, header.contentLength))
+                        let request = OpenClawHTTPRequest(
+                            method: header.method,
+                            path: header.path,
+                            headers: header.headers,
+                            body: Data(accumulated[bodyStart..<bodyEnd])
+                        )
+                        Task {
+                            let response = await self.handleHTTPRequest(request)
+                            self.sendAndClose(response, on: conn)
+                        }
+                        return
+                    }
+                }
+            }
+
             if error != nil || isComplete {
                 let resp = OpenClawHTTPResponse.json(400, reason: "Bad Request", object: .object(["error": .string("Malformed HTTP request.")]))
                 self.sendAndClose(resp, on: conn)
                 return
             }
-            self.receiveHTTP(on: conn, buffer: accumulated)
+            self.receiveHTTP(on: conn, buffer: accumulated, parsedHeader: header)
         }
+    }
+
+    private static func parseHTTPHeader(from data: Data, headerEndRange: Range<Data.Index>) -> ParsedHTTPHeader? {
+        let headerData = data[..<headerEndRange.lowerBound]
+        guard let headerText = String(data: headerData, encoding: .utf8) else {
+            return nil
+        }
+        let lines = headerText.split(separator: "\r\n", omittingEmptySubsequences: false)
+        guard let requestLine = lines.first else { return nil }
+        let parts = requestLine.split(separator: " ", maxSplits: 2)
+        guard parts.count >= 2 else { return nil }
+        let method = parts[0].uppercased()
+        let path = String(parts[1])
+
+        var headers: [String: String] = [:]
+        headers.reserveCapacity(lines.count)
+        var contentLength = 0
+        var isChunked = false
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let key = line[..<colon].trimmingCharacters(in: .whitespaces)
+            let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            headers[key] = val
+            if key.caseInsensitiveCompare("Content-Length") == .orderedSame, let parsedLen = Int(val) {
+                contentLength = max(0, parsedLen)
+            } else if key.caseInsensitiveCompare("Transfer-Encoding") == .orderedSame,
+                      val.localizedCaseInsensitiveContains("chunked") {
+                isChunked = true
+            }
+        }
+        let bodyStartOffset = data.distance(from: data.startIndex, to: headerEndRange.upperBound)
+        return ParsedHTTPHeader(
+            method: method,
+            path: path,
+            headers: headers,
+            contentLength: contentLength,
+            isChunked: isChunked,
+            bodyStartOffset: bodyStartOffset
+        )
     }
 
     private func sendAndClose(_ response: OpenClawHTTPResponse, on conn: NWConnection) {
@@ -317,8 +401,7 @@ final class OpenClawMCPServer: @unchecked Sendable {
     }
 
     static func parseHTTPRequest(from data: Data) -> OpenClawHTTPRequest? {
-        let separator = Data("\r\n\r\n".utf8)
-        guard let headerEndRange = data.range(of: separator) else {
+        guard let headerEndRange = data.range(of: headerSeparator) else {
             return nil
         }
         let headerData = data[..<headerEndRange.lowerBound]

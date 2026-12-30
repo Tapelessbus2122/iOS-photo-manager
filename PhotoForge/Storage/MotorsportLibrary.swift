@@ -2629,22 +2629,31 @@ final class MotorsportLibrary: ObservableObject {
             }
         }
 
+        var stemsByFolder: [URL: Set<String>] = [:]
         for pair in deletedPhotoDirsAndStems {
+            stemsByFolder[pair.folder, default: []].insert(pair.stemLower)
+        }
+        for (folder, stems) in stemsByFolder {
             let entries = (try? fileManager.contentsOfDirectory(
-                at: pair.folder,
+                at: folder,
                 includingPropertiesForKeys: nil,
                 options: [.skipsHiddenFiles]
             )) ?? []
-            let hasRemainingPhotoForStem = entries.contains { entry in
-                !entry.hasDirectoryPath
-                    && PhotoFileFormat.isPhoto(entry.lastPathComponent)
-                    && PhotoFileFormat.stem(of: entry.lastPathComponent).lowercased() == pair.stemLower
+            var remainingPhotoStems = Set<String>()
+            var sidecarsByStem: [String: [URL]] = [:]
+            for entry in entries where !entry.hasDirectoryPath {
+                let name = entry.lastPathComponent
+                let stemLower = PhotoFileFormat.stem(of: name).lowercased()
+                guard stems.contains(stemLower) else { continue }
+                if PhotoFileFormat.isPhoto(name) {
+                    remainingPhotoStems.insert(stemLower)
+                } else if PhotoFileFormat.isSidecar(name) {
+                    sidecarsByStem[stemLower, default: []].append(entry)
+                }
             }
-            if !hasRemainingPhotoForStem {
-                for entry in entries where !entry.hasDirectoryPath
-                    && PhotoFileFormat.isSidecar(entry.lastPathComponent)
-                    && PhotoFileFormat.stem(of: entry.lastPathComponent).lowercased() == pair.stemLower {
-                    try? fileManager.removeItem(at: entry)
+            for stemLower in stems where !remainingPhotoStems.contains(stemLower) {
+                for sidecar in sidecarsByStem[stemLower] ?? [] {
+                    try? fileManager.removeItem(at: sidecar)
                 }
             }
         }
