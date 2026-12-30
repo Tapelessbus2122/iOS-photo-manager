@@ -55,7 +55,7 @@ targets:
       properties:
         CFBundleDisplayName: PhotoForge
         CFBundleShortVersionString: "2.3.0"
-        CFBundleVersion: "80"
+        CFBundleVersion: "81"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -148,7 +148,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tapelessbus.photoforge
         MARKETING_VERSION: "2.3.0"
-        CURRENT_PROJECT_VERSION: "80"
+        CURRENT_PROJECT_VERSION: "81"
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
@@ -178,14 +178,14 @@ targets:
       properties:
         CFBundleDisplayName: PhotoForge Widgets
         CFBundleShortVersionString: "2.3.0"
-        CFBundleVersion: "80"
+        CFBundleVersion: "81"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tapelessbus.photoforge.widgets
         MARKETING_VERSION: "2.3.0"
-        CURRENT_PROJECT_VERSION: "80"
+        CURRENT_PROJECT_VERSION: "81"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Manual
         DEVELOPMENT_TEAM: ""
