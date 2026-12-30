@@ -19,7 +19,7 @@ permissions:
   actions: read
 
 env:
-  VERSION: "2.3.0"
+  VERSION: "2.3.1"
 
 jobs:
   check:
@@ -346,6 +346,10 @@ jobs:
             Unsigned iOS build of PhotoForge — RAW denoising with RawForge's TreeNet models, 16-bit linear DNG export, a motorsport event and session workflow, incremental backup, and external SSD / SMB / FTP / SFTP / WebDAV file management.
 
             **Install:** the IPA is not code signed. Sideload it with AltStore, Sideloadly or Xcode using your own Apple ID, or sign it with your team before installing. In LiveContainer, turn on "Fix File Picker" (and leave "(Legacy) Fix File Picker" off) in PhotoForge's settings so external drives can be added.
+
+            **What's new in v2.3.1**
+            - **Custom Background Layout Overflow Fix:** Restored `GeometryReader` with explicit container framing and `.allowsHitTesting(false)` in `AppAppearanceBackground` so wide or portrait custom background photos using `.scaledToFill()` stay bounded to screen dimensions while keeping pre-blurred rendering (no live full-screen SwiftUI blur).
+            - **Background Loading Polish:** Prevented startup blur slider changes from being overwritten by async background loading, applied newly selected background photos immediately before the pre-blurred render finishes, preserved `UIImage.imageOrientation` when pre-blurring, and added a SwiftUI layout regression test (206 passing unit tests).
 
             **What's new in v2.3.0**
             - **5-Phase Performance & Battery Optimization (61 Swift files):**
