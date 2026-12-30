@@ -1329,6 +1329,7 @@ final class OpenClawManager: ObservableObject {
     }
 
     private func loadState() {
+        Self.saveQueue.sync {}
         guard let data = try? Data(contentsOf: storageURL),
               let decoded = try? JSONDecoder().decode(OpenClawPersistedState.self, from: data) else {
             return

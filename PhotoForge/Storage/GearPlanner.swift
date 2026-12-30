@@ -2617,6 +2617,7 @@ final class GearPlannerStore: ObservableObject {
     }
 
     private func load() {
+        Self.persistQueue.sync {}
         guard let data = try? Data(contentsOf: storageURL) else { return }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601

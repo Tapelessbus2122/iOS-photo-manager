@@ -101,8 +101,7 @@ final class ProgressThrottle: @unchecked Sendable {
             return true
         }
         let elapsed = now - lastEmitTime
-        let floorInterval = min(0.05, minInterval)
-        if lastEmitTime == 0 || elapsed >= minInterval || (elapsed >= floorInterval && abs(clamped - lastValue) >= minDelta) {
+        if lastEmitTime == 0 || elapsed >= minInterval || abs(clamped - lastValue) >= minDelta {
             lastEmitTime = now
             lastValue = clamped
             return true
