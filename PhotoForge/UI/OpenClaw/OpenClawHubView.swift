@@ -399,19 +399,7 @@ struct OpenClawHubView: View {
                     HStack(spacing: 8) {
                         ForEach(openClaw.pendingAttachments) { att in
                             ZStack(alignment: .topTrailing) {
-                                if let uiImage = UIImage(data: att.jpegData) {
-                                    Image(uiImage: uiImage)
-                                        .resizable()
-                                        .scaledToFill()
-                                        .frame(width: 56, height: 56)
-                                        .clipped()
-                                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                                } else {
-                                    RoundedRectangle(cornerRadius: 8)
-                                        .fill(Theme.surfaceRaised)
-                                        .frame(width: 56, height: 56)
-                                        .overlay(Image(systemName: "photo"))
-                                }
+                                CachedAttachmentThumbnailView(data: att.jpegData)
                                 Button {
                                     openClaw.pendingAttachments.removeAll { $0.id == att.id }
                                 } label: {
@@ -1164,6 +1152,37 @@ struct OpenClawHubView: View {
                 width: encoded.width,
                 height: encoded.height
             ))
+        }
+    }
+}
+
+private struct CachedAttachmentThumbnailView: View {
+    let data: Data
+    @State private var image: UIImage?
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 56, height: 56)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            } else {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Theme.surfaceRaised)
+                    .frame(width: 56, height: 56)
+                    .overlay(Image(systemName: "photo"))
+            }
+        }
+        .task(id: data) {
+            let decoded = await Task.detached(priority: .utility) {
+                UIImage(data: data)
+            }.value
+            if !Task.isCancelled {
+                image = decoded
+            }
         }
     }
 }

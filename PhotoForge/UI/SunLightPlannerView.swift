@@ -285,6 +285,7 @@ struct SunLightPlannerSheet: View {
     @State private var timeZoneIdentifier: String?
     @State private var dayDate: Date
     @State private var minutesFromMidnight: Int
+    @State private var cachedSchedule: DailySolarSchedule?
     @State private var aimEnabled: Bool
     @State private var aimBearingDegrees: Double
     @State private var isPickingAimOnMap = false
@@ -335,11 +336,17 @@ struct SunLightPlannerSheet: View {
         SolarLunarCalculator.date(on: dayDate, minutesFromMidnight: minutesFromMidnight, in: resolvedTimeZone)
     }
 
+    private var resolvedScheduleKey: String? {
+        guard let coordinate else { return nil }
+        let dayBucket = Int(dayDate.timeIntervalSince1970 / 86_400.0)
+        return "\(dayBucket)|\(Int((coordinate.latitude * 10_000).rounded()))|\(Int((coordinate.longitude * 10_000).rounded()))|\(resolvedTimeZone.identifier)"
+    }
+
     var body: some View {
         NavigationStack {
             List {
                 if let coordinate {
-                    let schedule = SolarLunarCalculator.dailySolarSchedule(for: dayDate, coordinate: coordinate, timeZone: resolvedTimeZone)
+                    let schedule = cachedSchedule ?? SolarLunarCalculator.dailySolarSchedule(for: dayDate, coordinate: coordinate, timeZone: resolvedTimeZone)
                     let sun = SolarLunarCalculator.solarPosition(at: selectedTimestamp, coordinate: coordinate)
                     let lunar = SolarLunarCalculator.lunarSnapshot(at: selectedTimestamp, coordinate: coordinate, timeZone: resolvedTimeZone)
                     let assessment = SolarLunarCalculator.assessLighting(
@@ -541,6 +548,17 @@ struct SunLightPlannerSheet: View {
             .background { AppAppearanceBackground(appearance: .shared) }
             .navigationTitle(locationName.isEmpty ? title : "\(title) · \(locationName)")
             .navigationBarTitleDisplayMode(.inline)
+            .task(id: resolvedScheduleKey) {
+                guard let coordinate else {
+                    cachedSchedule = nil
+                    return
+                }
+                let day = dayDate
+                let tz = resolvedTimeZone
+                cachedSchedule = await Task.detached(priority: .utility) {
+                    SolarLunarCalculator.dailySolarSchedule(for: day, coordinate: coordinate, timeZone: tz)
+                }.value
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { dismiss() }

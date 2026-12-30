@@ -721,10 +721,21 @@ enum GearKitAnalyzer {
             .replacingOccurrences(of: "microsdhc", with: "")
             .replacingOccurrences(of: "microsd", with: "")
             .replacingOccurrences(of: "micro sd", with: "")
-        if strippedMicro.range(of: #"\b(sdxc|sdhc|sd)\b"#, options: .regularExpression) != nil {
+        if Self.matchesSDFormat(strippedMicro) {
             formats.insert(.sd)
         }
         return formats
+    }
+
+    private static let sdFormatRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\b(sdxc|sdhc|sd)\b"#,
+        options: [.caseInsensitive]
+    )
+
+    private static func matchesSDFormat(_ text: String) -> Bool {
+        guard let regex = sdFormatRegex else { return false }
+        let range = NSRange(text.startIndex..., in: text)
+        return regex.firstMatch(in: text, options: [], range: range) != nil
     }
 
     private static func normalizeMount(_ raw: String) -> String {

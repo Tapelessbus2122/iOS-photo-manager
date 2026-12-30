@@ -344,13 +344,9 @@ enum SolarLunarCalculator {
         let declRad = ecl.declinationRad
         let eotMinutes = ecl.equationOfTimeMinutes
 
-        var utcCalendar = Calendar(identifier: .gregorian)
-        utcCalendar.timeZone = TimeZone(secondsFromGMT: 0)!
-        let comps = utcCalendar.dateComponents([.hour, .minute, .second, .nanosecond], from: date)
-        let utcMinutes = Double(comps.hour ?? 0) * 60.0
-            + Double(comps.minute ?? 0)
-            + Double(comps.second ?? 0) / 60.0
-            + Double(comps.nanosecond ?? 0) / 60_000_000_000.0
+        var utcSeconds = date.timeIntervalSince1970.truncatingRemainder(dividingBy: 86_400.0)
+        if utcSeconds < 0 { utcSeconds += 86_400.0 }
+        let utcMinutes = utcSeconds / 60.0
 
         var trueSolarTime = (utcMinutes + eotMinutes + 4.0 * coordinate.longitude)
             .truncatingRemainder(dividingBy: 1440.0)

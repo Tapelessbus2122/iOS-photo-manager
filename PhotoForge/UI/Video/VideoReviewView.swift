@@ -400,13 +400,19 @@ struct VideoReviewView: View {
     }
 
     private func attachTimeObserver(_ avPlayer: AVPlayer) {
-        let interval = CMTime(seconds: 0.1, preferredTimescale: 600)
+        let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
         timeObserverToken = avPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { time in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 if !isScrubbing && time.seconds.isFinite {
-                    currentTime = max(0, time.seconds)
+                    let next = max(0, time.seconds)
+                    if abs(currentTime - next) >= 0.05 {
+                        currentTime = next
+                    }
                 }
-                isPlaying = (avPlayer.rate > 0.01)
+                let playingNow = (avPlayer.rate > 0.01)
+                if isPlaying != playingNow {
+                    isPlaying = playingNow
+                }
             }
         }
     }
@@ -458,7 +464,12 @@ struct VideoReviewView: View {
 
     private func seek(to seconds: Double) {
         let time = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
-        player?.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
+        if isScrubbing {
+            let tolerance = CMTime(seconds: 0.2, preferredTimescale: 600)
+            player?.seek(to: time, toleranceBefore: tolerance, toleranceAfter: tolerance)
+        } else {
+            player?.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
+        }
     }
 
     private func persistAnnotation() {

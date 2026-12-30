@@ -1160,7 +1160,8 @@ struct FieldCalculatorsSheet: View {
                 await MainActor.run {
                     timerRemainingSeconds = remaining
                 }
-                try? await Task.sleep(for: .milliseconds(200))
+                let step = remaining > 1.0 ? 1.0 : max(0.05, remaining)
+                try? await Task.sleep(for: .seconds(step))
             }
         }
     }
