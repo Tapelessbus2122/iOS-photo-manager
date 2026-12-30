@@ -92,8 +92,17 @@ struct SecondaryButtonStyle: ButtonStyle {
 }
 
 extension Int64 {
+    private static let byteFormatterLock = NSLock()
+    private static let byteFormatter: ByteCountFormatter = {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        return formatter
+    }()
+
     var byteString: String {
-        ByteCountFormatter.string(fromByteCount: self, countStyle: .file)
+        Self.byteFormatterLock.lock()
+        defer { Self.byteFormatterLock.unlock() }
+        return Self.byteFormatter.string(fromByteCount: self)
     }
 }
 

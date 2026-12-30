@@ -28,6 +28,10 @@ struct PhotoForgeStatusProvider: TimelineProvider {
     }
 
     func getSnapshot(in context: Context, completion: @escaping (PhotoForgeStatusEntry) -> Void) {
+        if context.isPreview {
+            completion(placeholder(in: context))
+            return
+        }
         let loaded = JobWidgetSnapshotStore.read()
         completion(PhotoForgeStatusEntry(
             date: Date(),
@@ -37,14 +41,17 @@ struct PhotoForgeStatusProvider: TimelineProvider {
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<PhotoForgeStatusEntry>) -> Void) {
+        let now = Date()
         let loaded = JobWidgetSnapshotStore.read()
+        let snapshot = loaded ?? .empty
         let entry = PhotoForgeStatusEntry(
-            date: Date(),
-            snapshot: loaded ?? .empty,
+            date: now,
+            snapshot: snapshot,
             hasSharedData: loaded != nil
         )
-        let refresh = Calendar.current.date(byAdding: .minute, value: 15, to: Date()) ?? Date().addingTimeInterval(900)
-        completion(Timeline(entries: [entry], policy: .after(refresh)))
+        let hasActiveWork = snapshot.runningCount > 0 || snapshot.queuedCount > 0
+        let policy: TimelineReloadPolicy = hasActiveWork ? .after(now.addingTimeInterval(3600)) : .never
+        completion(Timeline(entries: [entry], policy: policy))
     }
 }
 

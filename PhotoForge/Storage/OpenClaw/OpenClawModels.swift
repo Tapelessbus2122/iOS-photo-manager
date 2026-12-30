@@ -561,6 +561,80 @@ struct OpenClawPermissionConfig: Codable, Equatable, Sendable {
         case .heavyJob: return requireApprovalForHeavyJobs
         }
     }
+
+    var isHandsOffPresetActive: Bool {
+        !readOnlyMode
+            && readMotorsport
+            && readGear
+            && readWorkflowsAndFiles
+            && readServersAndSync
+            && writeMotorsportMetadata
+            && writeGearAndPower
+            && allowWorkflowAndDenoiseJobs
+            && allowBackupAndSyncJobs
+            && !requireApprovalForMetadataWrites
+            && !requireApprovalForHeavyJobs
+    }
+
+    mutating func applyHandsOffPreset() {
+        readOnlyMode = false
+        readMotorsport = true
+        readGear = true
+        readWorkflowsAndFiles = true
+        readServersAndSync = true
+        writeMotorsportMetadata = true
+        writeGearAndPower = true
+        allowWorkflowAndDenoiseJobs = true
+        allowBackupAndSyncJobs = true
+        requireApprovalForMetadataWrites = false
+        requireApprovalForHeavyJobs = false
+    }
+}
+
+enum OpenClawEventPingKind: String, Codable, CaseIterable, Identifiable, Sendable {
+    case lowBattery
+    case missingCar
+    case ftpIngest
+    case backupOrSync
+    case workflowOrDenoise
+
+    var id: String { rawValue }
+}
+
+struct OpenClawEventPingConfig: Codable, Equatable, Sendable {
+    var enabled: Bool = false
+    var lowBatteryBeforeShoot: Bool = true
+    var lowBatteryThresholdPercent: Int = 40
+    var missingEntryListCar: Bool = true
+    var ftpIngestComplete: Bool = true
+    var backupOrSyncComplete: Bool = true
+    var workflowOrDenoiseComplete: Bool = true
+    var alertsSessionKeyOverride: String = ""
+    var cooldownMinutes: Int = 30
+
+    func allows(_ kind: OpenClawEventPingKind) -> Bool {
+        guard enabled else { return false }
+        switch kind {
+        case .lowBattery: return lowBatteryBeforeShoot
+        case .missingCar: return missingEntryListCar
+        case .ftpIngest: return ftpIngestComplete
+        case .backupOrSync: return backupOrSyncComplete
+        case .workflowOrDenoise: return workflowOrDenoiseComplete
+        }
+    }
+
+    func targetSessionKey(fallbackActiveKey: String) -> String {
+        let trimmed = alertsSessionKeyOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? fallbackActiveKey : trimmed
+    }
+
+    var clampedCooldownSeconds: TimeInterval {
+        TimeInterval(max(1, min(240, cooldownMinutes)) * 60)
+    }
+
+    var clampedLowBatteryThreshold: Int {
+        max(5, min(95, lowBatteryThresholdPercent))
+    }
 }
 
 // MARK: - Keychain Secret Store & Ed25519 Device Identity
@@ -919,38 +993,28 @@ struct OpenClawChatMessage: Identifiable, Equatable, Sendable {
 }
 
 enum OpenClawMessageFormatter {
-    private static let closedTagPatterns: [NSRegularExpression] = {
-        let tags = ["think", "thinking", "thought", "reasoning", "analysis"]
-        return tags.compactMap { tag in
-            try? NSRegularExpression(
-                pattern: "<\\s*\(tag)\\b[^>]*>[\\s\\S]*?<\\s*/\\s*\(tag)\\s*>",
-                options: [.caseInsensitive]
-            )
-        }
-    }()
+    private static let closedTagPattern: NSRegularExpression? = try? NSRegularExpression(
+        pattern: "<\\s*(think|thinking|thought|reasoning|analysis)\\b[^>]*>[\\s\\S]*?<\\s*/\\s*\\1\\s*>",
+        options: [.caseInsensitive]
+    )
 
-    private static let unclosedTagPatterns: [NSRegularExpression] = {
-        let tags = ["think", "thinking", "thought", "reasoning", "analysis"]
-        return tags.compactMap { tag in
-            try? NSRegularExpression(
-                pattern: "<\\s*\(tag)\\b[^>]*>[\\s\\S]*$",
-                options: [.caseInsensitive]
-            )
-        }
-    }()
+    private static let unclosedTagPattern: NSRegularExpression? = try? NSRegularExpression(
+        pattern: "<\\s*(think|thinking|thought|reasoning|analysis)\\b[^>]*>[\\s\\S]*$",
+        options: [.caseInsensitive]
+    )
 
     static func stripThinking(_ text: String) -> String {
         guard text.contains("<") else {
             return text
         }
         var result = text
-        for regex in closedTagPatterns {
+        if let closedTagPattern {
             let range = NSRange(result.startIndex..., in: result)
-            result = regex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "")
+            result = closedTagPattern.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "")
         }
-        for regex in unclosedTagPatterns {
+        if let unclosedTagPattern {
             let range = NSRange(result.startIndex..., in: result)
-            result = regex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "")
+            result = unclosedTagPattern.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "")
         }
         // Collapse 3+ consecutive newlines left behind after removing blocks.
         while result.contains("\n\n\n") {

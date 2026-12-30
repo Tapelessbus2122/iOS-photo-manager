@@ -224,11 +224,18 @@ enum PowerChargeCalculator {
         "\(formattedInteger(mAh)) mAh"
     }
 
-    static func formattedInteger(_ value: Int) -> String {
+    private static let intFormatterLock = NSLock()
+    private static let intFormatter: NumberFormatter = {
         let formatter = NumberFormatter()
         formatter.numberStyle = .decimal
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
+        return formatter
+    }()
+
+    static func formattedInteger(_ value: Int) -> String {
+        intFormatterLock.lock()
+        defer { intFormatterLock.unlock() }
+        return intFormatter.string(from: NSNumber(value: value)) ?? "\(value)"
     }
 
     static func synchronizedUnits(_ existing: [GearBatteryUnit], quantity: Int) -> [GearBatteryUnit] {

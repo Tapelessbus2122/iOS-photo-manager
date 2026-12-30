@@ -212,21 +212,35 @@ enum BatchCubeRunner {
                         let tempDL = FileManager.default.temporaryDirectory
                             .appendingPathComponent("PhotoForge-BatchSrc-\(UUID().uuidString)")
                             .appendingPathExtension(entry.fileExtension.lowercased())
+                        downloadedSourceURL = tempDL
                         try await provider.download(path: remoteItem.path, to: tempDL) { _ in }
                         sourceURL = tempDL
-                        downloadedSourceURL = tempDL
                     }
                 }
 
                 let useCPU = AppRuntimeState.shared.isBackgrounded
-                try PhotoAdjustmentRenderer.exportAdjustedImage(
-                    from: sourceURL,
-                    adjustments: adjustments,
-                    options: spec.options,
-                    lutCube: spec.preparedCube,
-                    useCPU: useCPU,
-                    to: renderTempURL
-                )
+                let options = spec.options
+                let cube = spec.preparedCube
+                let adjCopy = adjustments
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    DispatchQueue.global(qos: .utility).async {
+                        do {
+                            try autoreleasepool {
+                                try PhotoAdjustmentRenderer.exportAdjustedImage(
+                                    from: sourceURL,
+                                    adjustments: adjCopy,
+                                    options: options,
+                                    lutCube: cube,
+                                    useCPU: useCPU,
+                                    to: renderTempURL
+                                )
+                            }
+                            continuation.resume()
+                        } catch {
+                            continuation.resume(throwing: error)
+                        }
+                    }
+                }
 
                 let delivered = try await PhotoExportDelivery.deliverFile(
                     at: renderTempURL,

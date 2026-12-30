@@ -204,50 +204,63 @@ final class SFTPProvider: RemoteProvider, @unchecked Sendable {
                     if let total, total > 32_000 {
                         let chunkSize: UInt32 = 32_000
                         let maxInFlight = 6
+                        let flushThreshold = 512 * 1024
+                        var nextRequestOffset: UInt64 = 0
+                        var nextRequestIndex = 0
+                        var nextWriteIndex = 0
+                        var pendingChunks: [Int: (UInt32, Data)] = [:]
+                        var writeBuffer = Data()
+                        writeBuffer.reserveCapacity(flushThreshold)
                         var usePipelining = true
-                        while usePipelining && !reachedEOF && offset < total {
-                            var requests: [(Int, UInt64, UInt32)] = []
-                            var waveOffset = offset
-                            for idx in 0..<maxInFlight where waveOffset < total {
-                                let remaining = total - waveOffset
-                                let reqLen = UInt32(min(UInt64(chunkSize), remaining))
-                                requests.append((idx, waveOffset, reqLen))
-                                waveOffset += UInt64(reqLen)
-                            }
-                            guard !requests.isEmpty else { break }
 
-                            let waveResults = try await withThrowingTaskGroup(of: (Int, UInt32, Data).self) { group in
-                                for (idx, reqOffset, reqLen) in requests {
+                        try await withThrowingTaskGroup(of: (Int, UInt32, Data).self) { group in
+                            func enqueueMore() {
+                                while usePipelining && (nextRequestIndex - nextWriteIndex) < maxInFlight && nextRequestOffset < total {
+                                    let reqIndex = nextRequestIndex
+                                    let reqOffset = nextRequestOffset
+                                    let reqLen = UInt32(min(UInt64(chunkSize), total - reqOffset))
+                                    nextRequestIndex += 1
+                                    nextRequestOffset += UInt64(reqLen)
                                     group.addTask {
                                         let buffer = try await remoteFile.read(from: reqOffset, length: reqLen)
-                                        return (idx, reqLen, Data(buffer.readableBytesView))
+                                        return (reqIndex, reqLen, Data(buffer.readableBytesView))
                                     }
                                 }
-                                var collected: [(Int, UInt32, Data)] = []
-                                collected.reserveCapacity(requests.count)
-                                for try await item in group {
-                                    collected.append(item)
-                                }
-                                return collected.sorted { $0.0 < $1.0 }
                             }
 
-                            for (_, reqLen, chunk) in waveResults {
-                                if chunk.isEmpty {
-                                    reachedEOF = true
-                                    usePipelining = false
-                                    break
+                            enqueueMore()
+                            while let item = try await group.next() {
+                                pendingChunks[item.0] = (item.1, item.2)
+                                while let ready = pendingChunks.removeValue(forKey: nextWriteIndex) {
+                                    let (reqLen, chunk) = ready
+                                    nextWriteIndex += 1
+                                    if chunk.isEmpty {
+                                        reachedEOF = true
+                                        usePipelining = false
+                                        group.cancelAll()
+                                        break
+                                    }
+                                    writeBuffer.append(chunk)
+                                    offset += UInt64(chunk.count)
+                                    if writeBuffer.count >= flushThreshold {
+                                        try localFile.write(contentsOf: writeBuffer)
+                                        writeBuffer.removeAll(keepingCapacity: true)
+                                    }
+                                    let fraction = min(1, Double(offset) / Double(total))
+                                    if throttle.shouldEmit(fraction) {
+                                        progress(fraction)
+                                    }
+                                    if chunk.count < Int(reqLen) {
+                                        usePipelining = false
+                                        group.cancelAll()
+                                        break
+                                    }
                                 }
-                                try localFile.write(contentsOf: chunk)
-                                offset += UInt64(chunk.count)
-                                let fraction = min(1, Double(offset) / Double(total))
-                                if throttle.shouldEmit(fraction) {
-                                    progress(fraction)
-                                }
-                                if chunk.count < Int(reqLen) {
-                                    usePipelining = false
-                                    break
-                                }
+                                enqueueMore()
                             }
+                        }
+                        if !writeBuffer.isEmpty {
+                            try localFile.write(contentsOf: writeBuffer)
                         }
                     }
 

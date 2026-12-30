@@ -156,18 +156,24 @@ final class SyncCryptoSession: @unchecked Sendable {
         let seq = sendCounter
         sendCounter += 1
 
-        var nonceBytes = Data(count: 12)
         var beSeq = seq.bigEndian
-        withUnsafeBytes(of: &beSeq) { seqRaw in
-            nonceBytes.replaceSubrange(4..<12, with: seqRaw)
+        var nonceArray: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        withUnsafeMutableBytes(of: &nonceArray) { dst in
+            withUnsafeBytes(of: &beSeq) { src in
+                dst[4] = src[0]; dst[5] = src[1]; dst[6] = src[2]; dst[7] = src[3]
+                dst[8] = src[4]; dst[9] = src[5]; dst[10] = src[6]; dst[11] = src[7]
+            }
         }
-        let nonce = try ChaChaPoly.Nonce(data: nonceBytes)
+        let nonce = try withUnsafeBytes(of: &nonceArray) { raw in
+            try ChaChaPoly.Nonce(data: raw)
+        }
         let sealed = try ChaChaPoly.seal(plaintext, using: sendKey, nonce: nonce)
 
+        let combined = sealed.combined
         var frame = Data()
-        var beSeqHeader = seq.bigEndian
-        withUnsafeBytes(of: &beSeqHeader) { frame.append(contentsOf: $0) }
-        frame.append(sealed.combined)
+        frame.reserveCapacity(8 + combined.count)
+        withUnsafeBytes(of: &beSeq) { frame.append(contentsOf: $0) }
+        frame.append(combined)
         return frame
     }
 
@@ -225,6 +231,7 @@ final class SyncCryptoSession: @unchecked Sendable {
 enum SyncWireFrame {
     static func sendRawFrame(_ payload: Data, on connection: NWConnection) async throws {
         var packet = Data()
+        packet.reserveCapacity(4 + payload.count)
         var lenBE = UInt32(payload.count).bigEndian
         withUnsafeBytes(of: &lenBE) { packet.append(contentsOf: $0) }
         packet.append(payload)
@@ -258,9 +265,10 @@ enum SyncWireFrame {
         var collected = Data()
         collected.reserveCapacity(bytes)
         while collected.count < bytes {
+            try Task.checkCancellation()
             let remaining = bytes - collected.count
             let chunk: Data = try await withCheckedThrowingContinuation { cont in
-                connection.receive(minimumIncompleteLength: 1, maximumLength: min(remaining, 131_072)) { data, _, isComplete, error in
+                connection.receive(minimumIncompleteLength: 1, maximumLength: min(remaining, 524_288)) { data, _, isComplete, error in
                     if let error {
                         cont.resume(throwing: error)
                     } else if let data, !data.isEmpty {

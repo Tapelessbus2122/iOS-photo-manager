@@ -62,10 +62,10 @@ struct AndroidPreviewCatalog: Hashable, Sendable {
             throw AndroidPreviewCatalogError.invalidUTF8
         }
 
-        var lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        if lines.last == "" { lines.removeLast() }
-        lines = lines.map { $0.hasSuffix("\r") ? String($0.dropLast()) : $0 }
-        guard let header = lines.first else { throw AndroidPreviewCatalogError.invalidHeader }
+        var lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        if lines.last?.isEmpty == true { lines.removeLast() }
+        guard let rawHeader = lines.first else { throw AndroidPreviewCatalogError.invalidHeader }
+        let header = rawHeader.hasSuffix("\r") ? rawHeader.dropLast() : rawHeader
         let headerFields = header.split(separator: "\t", omittingEmptySubsequences: false)
         guard headerFields.count == 3, headerFields[0] == "PFCAT1" else {
             if headerFields.first == "PFCAT2" { throw AndroidPreviewCatalogError.unsupportedVersion }
@@ -73,7 +73,7 @@ struct AndroidPreviewCatalog: Hashable, Sendable {
         }
         let revision = String(headerFields[1])
         guard let revisionNumber = positiveInteger(revision), revisionNumber > 0,
-              let updatedAtMilliseconds = nonNegativeInteger(headerFields[2]) else {
+              let updatedAtMilliseconds = nonNegativeInteger(String(headerFields[2])) else {
             throw AndroidPreviewCatalogError.invalidHeader
         }
         guard lines.count - 1 <= maximumEntryCount else {
@@ -83,8 +83,11 @@ struct AndroidPreviewCatalog: Hashable, Sendable {
         var entries: [AndroidPreviewEntry] = []
         entries.reserveCapacity(lines.count - 1)
         var photoIDs: Set<String> = []
+        photoIDs.reserveCapacity(lines.count - 1)
         var originalPaths: Set<String> = []
-        for (index, line) in lines.dropFirst().enumerated() {
+        originalPaths.reserveCapacity(lines.count - 1)
+        for (index, rawLine) in lines.dropFirst().enumerated() {
+            let line = rawLine.hasSuffix("\r") ? rawLine.dropLast() : rawLine
             let lineNumber = index + 2
             guard !line.isEmpty, line.utf8.count <= 16_384 else {
                 throw AndroidPreviewCatalogError.invalidEntry(line: lineNumber, reason: "empty or oversized row")

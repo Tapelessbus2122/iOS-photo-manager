@@ -574,6 +574,7 @@ struct PhotoFocusSharpnessResult: Sendable {
 }
 
 enum PhotoFocusSharpnessAnalyzer {
+    private static let deviceRGBSpace = CGColorSpaceCreateDeviceRGB()
     fileprivate static func normalizedScore(for variance: Double) -> Double {
         min(
             100.0,
@@ -630,7 +631,7 @@ enum PhotoFocusSharpnessAnalyzer {
             let bytesPerRow = width * bytesPerPixel
             let pixelCount = width * height
             var pixels = [UInt8](repeating: 0, count: pixelCount * bytesPerPixel)
-            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            let colorSpace = Self.deviceRGBSpace
             let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
 
             var visionCGImage: CGImage?

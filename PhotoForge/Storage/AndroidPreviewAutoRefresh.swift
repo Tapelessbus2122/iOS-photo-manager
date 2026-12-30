@@ -117,9 +117,24 @@ final class AndroidPreviewAutoRefreshController: ObservableObject {
             return .cancelled
         } catch {
             errors[id] = error.localizedDescription
-            retryAfter[id] = now().addingTimeInterval(retryDelay)
+            let backoff = Self.isNonTransientError(error) ? max(retryDelay * 5.0, 300.0) : retryDelay
+            retryAfter[id] = now().addingTimeInterval(backoff)
             return .failure(error)
         }
+    }
+
+    private static func isNonTransientError(_ error: Error) -> Bool {
+        let lower = error.localizedDescription.lowercased()
+        return lower.contains("auth")
+            || lower.contains("login")
+            || lower.contains("password")
+            || lower.contains("permission")
+            || lower.contains("invalid")
+            || lower.contains("parse")
+    }
+
+    private var hasEligibleFTPServer: Bool {
+        profilesProvider().contains { $0.kind == .ftp && preferences.isServerEnabled($0.id) }
     }
 
     private func refreshEligibleServers() async {
@@ -137,13 +152,15 @@ final class AndroidPreviewAutoRefreshController: ObservableObject {
         automaticTask?.cancel()
         automaticTask = nil
         guard isApplicationActive, preferences.isEnabled, !preferences.manualRefreshOnly,
-              !isHealthRecoveryManaged, !preferences.enabledServerIDs.isEmpty else { return }
+              !isHealthRecoveryManaged, !preferences.enabledServerIDs.isEmpty,
+              hasEligibleFTPServer else { return }
 
         automaticTask = Task { @MainActor [weak self] in
             guard let self else { return }
             while !Task.isCancelled, isApplicationActive,
                   preferences.isEnabled, !preferences.manualRefreshOnly,
-                  !preferences.enabledServerIDs.isEmpty {
+                  !preferences.enabledServerIDs.isEmpty,
+                  hasEligibleFTPServer {
                 await refreshEligibleServers()
                 let effectiveInterval: TimeInterval
                 if automaticInterval >= 1.0 && ProcessInfo.processInfo.isLowPowerModeEnabled {

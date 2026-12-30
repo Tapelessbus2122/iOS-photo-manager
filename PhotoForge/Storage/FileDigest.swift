@@ -78,6 +78,8 @@ enum FileDigest {
             try? input.close()
             try? existing.close()
         }
+        _ = Darwin.fcntl(input.fileDescriptor, F_NOCACHE, 1)
+        _ = Darwin.fcntl(existing.fileDescriptor, F_NOCACHE, 1)
         var remaining = length
         while remaining > 0 {
             let matches: Bool = try autoreleasepool {

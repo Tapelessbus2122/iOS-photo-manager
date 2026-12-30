@@ -2617,6 +2617,7 @@ final class GearPlannerStore: ObservableObject {
     }
 
     private func load() {
+        Self.persistQueue.sync {}
         guard let data = try? Data(contentsOf: storageURL) else { return }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -2649,17 +2650,28 @@ final class GearPlannerStore: ObservableObject {
         }
     }
 
+    private static let persistQueue = DispatchQueue(label: "com.tapelessbus.photoforge.gear-planner-persist", qos: .utility)
+    private static let persistEncoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
+    }()
+
     private func persist() {
-        do {
-            let directory = storageURL.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let snapshot = currentSnapshot()
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            let data = try encoder.encode(snapshot)
-            try data.write(to: storageURL, options: .atomic)
-        } catch {
-            AppDiagnostics.recordError("gear_planner.persist_failed", error: error)
+        let snapshot = currentSnapshot()
+        let targetURL = storageURL
+        Self.persistQueue.async {
+            do {
+                let fm = FileManager.default
+                let directory = targetURL.deletingLastPathComponent()
+                if !fm.fileExists(atPath: directory.path) {
+                    try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+                }
+                let data = try Self.persistEncoder.encode(snapshot)
+                try data.write(to: targetURL, options: .atomic)
+            } catch {
+                AppDiagnostics.recordError("gear_planner.persist_failed", error: error)
+            }
         }
         CatalogSyncEngine.shared.recordLocalChange(entityKind: .gearPlanner, entityKey: "gear")
     }

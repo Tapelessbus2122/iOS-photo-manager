@@ -18,12 +18,22 @@ struct MotorsportCarNumberSuggestion: Identifiable, Sendable {
 enum MotorsportCarNumberRecognizer {
     static func suggest(for inputs: [MotorsportCarNumberInput]) async -> [MotorsportCarNumberSuggestion] {
         await VisionWorkQueue.run {
-            inputs.map(suggestions(for:))
+            var results: [MotorsportCarNumberSuggestion] = []
+            results.reserveCapacity(inputs.count)
+            for input in inputs {
+                if Task.isCancelled { break }
+                let suggestion = autoreleasepool {
+                    suggestions(for: input)
+                }
+                results.append(suggestion)
+            }
+            return results
         }
     }
 
     private static func suggestions(for input: MotorsportCarNumberInput) -> MotorsportCarNumberSuggestion {
-        guard let source = CGImageSourceCreateWithURL(input.url as CFURL, nil) else {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(input.url as CFURL, sourceOptions as CFDictionary) else {
             return MotorsportCarNumberSuggestion(photoID: input.photoID,
                                                  candidates: [],
                                                  errorMessage: "PhotoForge could not read this image.")
@@ -31,7 +41,8 @@ enum MotorsportCarNumberRecognizer {
         let thumbnailOptions: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 2048
+            kCGImageSourceThumbnailMaxPixelSize: 2048,
+            kCGImageSourceShouldCache: false
         ]
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) else {
             return MotorsportCarNumberSuggestion(photoID: input.photoID,

@@ -17,12 +17,14 @@ struct PhotoForgeApp: App {
 
     init() {
         AppDiagnostics.record("app.started")
-        AppDiagnostics.record("signing.identity \(SigningIdentity.diagnosticsLabel)")
-        _ = WorkflowEngine.shared
-        _ = FTPLiveIngestManager.shared
-        _ = CatalogSyncEngine.shared
-        _ = AndroidBridgeJobCoordinator.shared
-        OpenClawManager.shared.startIfAutoConnectEnabled()
+        DispatchQueue.main.async {
+            AppDiagnostics.record("signing.identity \(SigningIdentity.diagnosticsLabel)")
+            _ = WorkflowEngine.shared
+            _ = FTPLiveIngestManager.shared
+            _ = CatalogSyncEngine.shared
+            _ = AndroidBridgeJobCoordinator.shared
+            OpenClawManager.shared.startIfAutoConnectEnabled()
+        }
     }
 
     var body: some Scene {

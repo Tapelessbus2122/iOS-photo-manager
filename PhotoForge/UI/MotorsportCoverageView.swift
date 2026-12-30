@@ -20,9 +20,16 @@ struct MotorsportGridCoverageSheet: View {
     @State private var statusFilter: CoverageFilterTab = .all
     @State private var selectedClass = "All Classes"
     @State private var searchText = ""
+    @State private var cachedSummary = EventCoverageSummary(entries: [], unrosteredCarNumbers: [])
 
     private var summary: EventCoverageSummary {
-        library.entryCoverage(allSessionsInEvent: allSessionsInEvent)
+        cachedSummary
+    }
+
+    private var coverageRefreshKey: String {
+        let eventID = library.selectedEventID?.uuidString ?? ""
+        let sessionID = library.selectedSessionID?.uuidString ?? ""
+        return "\(eventID)|\(sessionID)|\(allSessionsInEvent)|\(library.photos.count)|\(library.currentRoster.count)"
     }
 
     private var filteredEntries: [EntryCarCoverage] {
@@ -200,6 +207,9 @@ struct MotorsportGridCoverageSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { dismiss() }
                 }
+            }
+            .task(id: coverageRefreshKey) {
+                cachedSummary = library.entryCoverage(allSessionsInEvent: allSessionsInEvent)
             }
         }
     }

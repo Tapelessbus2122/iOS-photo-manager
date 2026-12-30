@@ -727,6 +727,41 @@ enum PhotoAdjustmentRenderer {
             return
         }
 
+        if options.format == .jpeg || options.format == .heif {
+            var normalized = output
+            if normalized.extent.origin != .zero {
+                normalized = normalized.transformed(by: CGAffineTransform(translationX: -normalized.extent.minX, y: -normalized.extent.minY))
+            }
+            let outExtent = normalized.extent
+            metadata[kCGImagePropertyPixelWidth] = Int(outExtent.width.rounded())
+            metadata[kCGImagePropertyPixelHeight] = Int(outExtent.height.rounded())
+            var ciProperties: [AnyHashable: Any] = [:]
+            for (key, value) in metadata {
+                ciProperties[key as NSString] = value
+            }
+            let tagged = normalized.settingProperties(ciProperties)
+            let writeOptions: [CIImageRepresentationOption: Any] = [
+                CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): min(max(options.quality, 0.1), 1.0)
+            ]
+            if options.format == .jpeg {
+                try activeContext.writeJPEGRepresentation(
+                    of: tagged,
+                    to: destinationURL,
+                    colorSpace: srgbColorSpace,
+                    options: writeOptions
+                )
+            } else {
+                try activeContext.writeHEIFRepresentation(
+                    of: tagged,
+                    to: destinationURL,
+                    format: .RGBA8,
+                    colorSpace: srgbColorSpace,
+                    options: writeOptions
+                )
+            }
+            return
+        }
+
         guard let renderedCG = activeContext.createCGImage(output, from: extent, format: .RGBA8, colorSpace: srgbColorSpace) else {
             throw CocoaError(.fileWriteUnknown)
         }

@@ -3,18 +3,25 @@ import Foundation
 
 enum SonyGearDatabase {
     static func deterministicUUID(seed: String) -> UUID {
-        let digest = SHA256.hash(data: Data(seed.utf8))
-        var bytes = Array(digest.prefix(16))
-        // RFC 4122 version 4/variant bits so every UUID is valid and deterministic.
-        bytes[6] = (bytes[6] & 0x0F) | 0x40
-        bytes[8] = (bytes[8] & 0x3F) | 0x80
-        let uuidTuple: uuid_t = (
-            bytes[0], bytes[1], bytes[2], bytes[3],
-            bytes[4], bytes[5], bytes[6], bytes[7],
-            bytes[8], bytes[9], bytes[10], bytes[11],
-            bytes[12], bytes[13], bytes[14], bytes[15]
-        )
-        return UUID(uuid: uuidTuple)
+        var hasher = SHA256()
+        var mutableSeed = seed
+        mutableSeed.withUTF8 { utf8 in
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(utf8))
+        }
+        let digest = hasher.finalize()
+        return digest.withUnsafeBytes { raw in
+            let b = raw.bindMemory(to: UInt8.self)
+            // RFC 4122 version 4/variant bits so every UUID is valid and deterministic.
+            let b6 = (b[6] & 0x0F) | 0x40
+            let b8 = (b[8] & 0x3F) | 0x80
+            let uuidTuple: uuid_t = (
+                b[0], b[1], b[2], b[3],
+                b[4], b[5], b6, b[7],
+                b8, b[9], b[10], b[11],
+                b[12], b[13], b[14], b[15]
+            )
+            return UUID(uuid: uuidTuple)
+        }
     }
 
     static let allEntries: [GearCatalogEntry] = (

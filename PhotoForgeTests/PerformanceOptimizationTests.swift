@@ -2,6 +2,7 @@ import Accelerate
 import Combine
 import CoreGraphics
 import CoreImage
+import CoreLocation
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -962,5 +963,119 @@ final class PerformanceOptimizationTests: XCTestCase {
         let cgImage = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
         let depth = (props[kCGImagePropertyDepth] as? Int) ?? cgImage.bitsPerComponent
         return (width, height, depth)
+    }
+
+    // MARK: - Optimization Audit Verification Tests
+
+    func testPlanarImageSeparableWeightsMatchLegacy2D() throws {
+        let width = 12
+        let height = 10
+        let tile = 8
+        let overlap = 4
+        let step = tile - overlap
+        let cols = max(1, Int(ceil(Double(width) / Double(step))))
+        let rows = max(1, Int(ceil(Double(height) / Double(step))))
+        let window: [Float] = (0..<tile).map { idx in
+            let t = (Float(idx) + 0.5) / Float(tile)
+            return 0.5 - 0.5 * cos(2 * .pi * t)
+        }
+        var tileWeight = [Float](repeating: 0, count: tile * tile)
+        for r in 0..<tile {
+            for c in 0..<tile {
+                tileWeight[r * tile + c] = window[r] * window[c]
+            }
+        }
+        let tileData = [Float](repeating: 0.42, count: 3 * tile * tile)
+
+        let separable = try PlanarImage(width: width, height: height)
+        separable.setSeparableGridWeights(window: window, step: step, rows: rows, cols: cols)
+        let legacy = try PlanarImage(width: width, height: height)
+
+        for rIdx in 0..<rows {
+            let top = rIdx * step
+            for cIdx in 0..<cols {
+                let left = cIdx * step
+                let validW = min(tile, width - left)
+                let validH = min(tile, height - top)
+                tileData.withUnsafeBufferPointer { tp in
+                    tileWeight.withUnsafeBufferPointer { wp in
+                        separable.add(tile: tp.baseAddress!, weights: wp.baseAddress!, originX: left, originY: top, validWidth: validW, validHeight: validH, tileSize: tile)
+                        legacy.add(tile: tp.baseAddress!, weights: wp.baseAddress!, originX: left, originY: top, validWidth: validW, validHeight: validH, tileSize: tile)
+                    }
+                }
+            }
+        }
+
+        var sepRow = [UInt16](repeating: 0, count: width * 3)
+        var legRow = [UInt16](repeating: 0, count: width * 3)
+        for y in 0..<height {
+            separable.readRow(y, into: &sepRow)
+            legacy.readRow(y, into: &legRow)
+            XCTAssertEqual(sepRow, legRow, "Row \(y) mismatch between separable 1D weights and legacy 2D weights")
+        }
+    }
+
+    func testSolarLunarCalculatorPureTimeIntervalMatchesUTC() {
+        let equinoxNoon = Date(timeIntervalSince1970: 1_742_472_000) // 2025-03-20T12:00:00Z
+        let pos = SolarLunarCalculator.solarPosition(at: equinoxNoon, coordinate: CLLocationCoordinate2D(latitude: 0, longitude: 0))
+        XCTAssertTrue(pos.elevationDegrees.isFinite)
+        XCTAssertTrue(pos.azimuthDegrees.isFinite)
+        XCTAssertGreaterThan(pos.elevationDegrees, 80.0, "Equinox solar noon at equator should be near zenith")
+        XCTAssertLessThanOrEqual(pos.elevationDegrees, 90.0)
+    }
+
+    func testPhotoBridgeReceiptStoreJSONLJournalAndCount() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("PhotoForge-PBJournal-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let storeURL = dir.appendingPathComponent("receipts.json")
+        let serverID = UUID()
+        let item1 = RemoteItem(name: "IMG_0001.JPG", path: "/DCIM/IMG_0001.JPG", isDirectory: false, size: 1234, modified: Date(timeIntervalSince1970: 1_700_000_000))
+        let item2 = RemoteItem(name: "IMG_0002.JPG", path: "/DCIM/IMG_0002.JPG", isDirectory: false, size: 5678, modified: Date(timeIntervalSince1970: 1_700_000_010))
+
+        let store = try PhotoBridgeReceiptStore(storageURL: storeURL)
+        XCTAssertEqual(store.count(serverID: serverID, root: "/"), 0)
+        try store.recordSuccess(item1, serverID: serverID, root: "/")
+        try store.recordSuccess(item2, serverID: serverID, root: "/")
+        XCTAssertEqual(store.count(serverID: serverID, root: "/"), 2)
+
+        let reloaded = try PhotoBridgeReceiptStore(storageURL: storeURL)
+        XCTAssertEqual(reloaded.count(serverID: serverID, root: "/"), 2)
+        XCTAssertFalse(reloaded.needsImport(item1, serverID: serverID, root: "/"))
+        try reloaded.compact()
+
+        let afterCompact = try PhotoBridgeReceiptStore(storageURL: storeURL)
+        XCTAssertEqual(afterCompact.count(serverID: serverID, root: "/"), 2)
+        XCTAssertFalse(afterCompact.needsImport(item2, serverID: serverID, root: "/"))
+    }
+
+    func testOpenClawStripThinkingCombinedRegex() {
+        let input = "<think>internal notes</think>\n\n<ANALYSIS>more reasoning</ANALYSIS>\nFinal answer.<reasoning>unclosed tail"
+        XCTAssertEqual(OpenClawMessageFormatter.stripThinking(input), "Final answer.")
+        XCTAssertEqual(OpenClawMessageFormatter.stripThinking("Plain text reply"), "Plain text reply")
+    }
+
+    func testJobWidgetSnapshotStoreDeduplicatesUnchangedPayload() {
+        let s1 = JobWidgetSnapshot(
+            updatedAt: Date(timeIntervalSince1970: 100),
+            activeJobTitle: "Denoise",
+            activeJobSubtitle: "2/5",
+            activeJobProgress: 0.400,
+            runningCount: 1,
+            queuedCount: 2,
+            interruptedCount: 0,
+            lastBackupSummary: nil,
+            lastBackupAt: nil,
+            lastSyncAt: nil
+        )
+        var s2 = s1
+        s2.updatedAt = Date(timeIntervalSince1970: 999)
+        s2.activeJobProgress = 0.402
+        XCTAssertTrue(JobWidgetSnapshotStore.contentMatches(s1, s2))
+
+        var s3 = s1
+        s3.activeJobProgress = 0.45
+        XCTAssertFalse(JobWidgetSnapshotStore.contentMatches(s1, s3))
     }
 }

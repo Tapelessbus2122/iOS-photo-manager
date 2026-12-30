@@ -153,18 +153,34 @@ final class ShootHealthMonitor: ObservableObject {
                 await process(outcome, profile: profile, fallbackState: previousState)
             }
 
-            let hasPendingRecovery = profiles.contains { profile in
+            let nowDate = now()
+            var earliestNextAttempt: Date?
+            for profile in profiles {
                 let snap = snapshot(for: profile.id)
-                return !snap.isDismissedByUser
-                    && snap.state != .healthy
-                    && snap.state != .needsAttention
-                    && snap.automaticAttempts < preferences.preferences.maximumAutomaticAttempts
+                guard !snap.isDismissedByUser,
+                      snap.state != .healthy,
+                      snap.state != .needsAttention,
+                      snap.automaticAttempts < preferences.preferences.maximumAutomaticAttempts else {
+                    continue
+                }
+                if let next = snap.nextAttemptAt, next > nowDate {
+                    if let current = earliestNextAttempt {
+                        if next < current { earliestNextAttempt = next }
+                    } else {
+                        earliestNextAttempt = next
+                    }
+                }
             }
+            let baseInterval: TimeInterval = {
+                let thermal = ProcessInfo.processInfo.thermalState
+                if thermal == .serious || thermal == .critical { return 60 }
+                return ProcessInfo.processInfo.isLowPowerModeEnabled ? 30 : 15
+            }()
             let interval: TimeInterval
-            if hasPendingRecovery {
-                interval = 5
+            if let earliestNextAttempt {
+                interval = max(1, min(baseInterval, earliestNextAttempt.timeIntervalSince(nowDate)))
             } else {
-                interval = ProcessInfo.processInfo.isLowPowerModeEnabled ? 30 : 15
+                interval = baseInterval
             }
             do {
                 try await sleep(interval)
@@ -197,12 +213,14 @@ final class ShootHealthMonitor: ObservableObject {
             snapshot.lastError = nil
             snapshot.nextAttemptAt = nil
             let hadSuccessfulBaseline = snapshot.lastSuccessfulCheck != nil
-            snapshot.lastCatalogRevision = catalog.revision
-            let newIDs = Set(catalog.entries.map(\.photoID))
-            if !hadSuccessfulBaseline || !newIDs.isSubset(of: snapshot.knownOriginalIDs) {
-                snapshot.quietSince = now()
+            if !hadSuccessfulBaseline || catalog.revision != previous.lastCatalogRevision {
+                snapshot.lastCatalogRevision = catalog.revision
+                let newIDs = Set(catalog.entries.map(\.photoID))
+                if !hadSuccessfulBaseline || !newIDs.isSubset(of: snapshot.knownOriginalIDs) {
+                    snapshot.quietSince = now()
+                }
+                snapshot.knownOriginalIDs = newIDs
             }
-            snapshot.knownOriginalIDs = newIDs
             evaluateInactivity(snapshot: &snapshot, profile: profile)
 
             var comparePrevious = previous
@@ -287,7 +305,9 @@ final class ShootHealthMonitor: ObservableObject {
             title: "Android Ingest Interrupted",
             message: "\(profile.displayName): \(message). Automatic recovery is limited to previously requested work."
         )
-        if preferences.preferences.alertsEnabled { activeAlert = issue }
+        if preferences.preferences.alertsEnabled && activeAlert != issue {
+            activeAlert = issue
+        }
         notifier.notify(issue)
     }
 }

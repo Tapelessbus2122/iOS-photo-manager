@@ -436,10 +436,28 @@ struct GearSearchFilter: Equatable, Hashable, Sendable {
 
     // MARK: - Matching
 
+    static func tokenizeQuery(_ query: String) -> [String] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        return trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+    }
+
     func matches(
         catalogEntry entry: GearCatalogEntry,
         selectedCategory: GearCategory? = nil,
         query: String = ""
+    ) -> Bool {
+        matches(
+            catalogEntry: entry,
+            selectedCategory: selectedCategory,
+            queryTokens: Self.tokenizeQuery(query)
+        )
+    }
+
+    func matches(
+        catalogEntry entry: GearCatalogEntry,
+        selectedCategory: GearCategory? = nil,
+        queryTokens: [String]
     ) -> Bool {
         matches(
             name: entry.name,
@@ -450,7 +468,7 @@ struct GearSearchFilter: Equatable, Hashable, Sendable {
             specs: entry.specs,
             searchableText: entry.searchableText,
             selectedCategory: selectedCategory,
-            query: query
+            queryTokens: queryTokens
         )
     }
 
@@ -458,6 +476,18 @@ struct GearSearchFilter: Equatable, Hashable, Sendable {
         inventoryItem item: GearItem,
         selectedCategory: GearCategory? = nil,
         query: String = ""
+    ) -> Bool {
+        matches(
+            inventoryItem: item,
+            selectedCategory: selectedCategory,
+            queryTokens: Self.tokenizeQuery(query)
+        )
+    }
+
+    func matches(
+        inventoryItem item: GearItem,
+        selectedCategory: GearCategory? = nil,
+        queryTokens: [String]
     ) -> Bool {
         matches(
             name: item.name,
@@ -468,7 +498,7 @@ struct GearSearchFilter: Equatable, Hashable, Sendable {
             specs: item.specs,
             searchableText: item.searchableText,
             selectedCategory: selectedCategory,
-            query: query
+            queryTokens: queryTokens
         )
     }
 
@@ -481,7 +511,7 @@ struct GearSearchFilter: Equatable, Hashable, Sendable {
         specs: GearSpecs,
         searchableText: String,
         selectedCategory: GearCategory?,
-        query: String
+        queryTokens: [String]
     ) -> Bool {
         // 1. Category check
         if let selectedCategory, category != selectedCategory {
@@ -489,10 +519,8 @@ struct GearSearchFilter: Equatable, Hashable, Sendable {
         }
 
         // 2. Multi-token text query check
-        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedQuery.isEmpty {
-            let tokens = trimmedQuery.split(whereSeparator: \.isWhitespace).map(String.init)
-            if !tokens.allSatisfy({ searchableText.localizedCaseInsensitiveContains($0) }) {
+        if !queryTokens.isEmpty {
+            if !queryTokens.allSatisfy({ searchableText.localizedCaseInsensitiveContains($0) }) {
                 return false
             }
         }

@@ -1,5 +1,7 @@
 import CoreGraphics
+import CoreLocation
 import Foundation
+import ImageIO
 import UIKit
 
 struct OpenClawToolSpec: Identifiable, Sendable {
@@ -109,7 +111,7 @@ final class OpenClawToolRegistry {
         self.catalogSyncProvider = catalogSyncProvider
     }
 
-    // MARK: - Canonical 22-Tool Catalog (No File Deletion, No Keychain Secrets)
+    // MARK: - Canonical 29-Tool Catalog (No File Deletion, No Keychain Secrets)
 
     nonisolated static let allSpecs: [OpenClawToolSpec] = [
         // Motorsport & Culling (8)
@@ -224,6 +226,114 @@ final class OpenClawToolRegistry {
                 "timeZone": strProp("Optional IANA time zone identifier (for create_event).")
             ],
             required: ["action", "name"]
+        ),
+        OpenClawToolSpec(
+            name: "analyze_and_pick_bursts",
+            domain: .motorsport,
+            tier: .metadataWrite,
+            description: "Group session photos into bursts and pick the sharpest frame per burst. Non-destructive by default (stars winners without rejecting other frames unless autoReject=true).",
+            parametersSchema: [
+                "eventId": strProp("Optional event UUID."),
+                "sessionId": strProp("Optional session UUID."),
+                "groupingIntervalSeconds": numProp("Max gap in seconds between frames in the same burst (default 1.5, range 0.2..10)."),
+                "profile": strProp("Scoring profile: motorsportPanning (default), freezeAction, or portraitEyes."),
+                "winnerStarRating": intProp("Star rating to apply to each burst winner (1-5, default 4)."),
+                "winnerColorLabel": strProp("Optional color label to apply to each burst winner (e.g. green)."),
+                "autoReject": boolProp("If true, mark non-winner burst frames rejected (default false)."),
+                "apply": boolProp("If true, write ratings/flags to metadata (default true)."),
+                "limit": intProp("Max photos to analyze (default 120, max 300).")
+            ],
+            required: []
+        ),
+        OpenClawToolSpec(
+            name: "run_car_number_ocr",
+            domain: .motorsport,
+            tier: .metadataWrite,
+            description: "Run on-device OCR across session photos to detect car numbers. Auto-tags high-confidence matches (confidence >= threshold, default 0.7) and fills driver/class from the event entry list; returns uncertain reads for review.",
+            parametersSchema: [
+                "eventId": strProp("Optional event UUID."),
+                "sessionId": strProp("Optional session UUID."),
+                "confidenceThreshold": numProp("Minimum confidence (0.0-1.0) required to auto-apply tags (default 0.7)."),
+                "onlyUntagged": boolProp("If true, only scan photos without an existing carNumber (default true)."),
+                "apply": boolProp("If true, apply high-confidence matches to photo metadata (default true)."),
+                "limit": intProp("Max photos to scan (default 60, max 200).")
+            ],
+            required: []
+        ),
+        OpenClawToolSpec(
+            name: "manage_entry_list",
+            domain: .motorsport,
+            tier: .metadataWrite,
+            description: "List, add/update, remove, toggle withdrawn status, or import CSV/JSON entry-list cars and drivers for the active or specified motorsport event.",
+            parametersSchema: [
+                "action": strProp("One of: list, upsert, remove, set_withdrawn, import_text."),
+                "eventId": strProp("Optional event UUID (defaults to selected event)."),
+                "carNumber": strProp("Car number (for upsert, remove, set_withdrawn)."),
+                "driver": strProp("Driver name (for upsert)."),
+                "team": strProp("Team name (for upsert)."),
+                "carClass": strProp("Car class (for upsert)."),
+                "withdrawn": boolProp("Withdrawn flag (for upsert or set_withdrawn)."),
+                "importData": strProp("Raw CSV or JSON entry list text (for import_text)."),
+                "fileExtension": strProp("Format hint: csv or json (for import_text)."),
+                "replaceExisting": boolProp("If true, replace existing roster on import_text (default false).")
+            ],
+            required: ["action"]
+        ),
+        OpenClawToolSpec(
+            name: "get_session_analytics",
+            domain: .motorsport,
+            tier: .read,
+            description: "Summarize keeper rate, star distribution (0-5), rejected count, top cameras/lenses/focal lengths, shutter speeds, and shots per car number for the active or specified session.",
+            parametersSchema: [
+                "eventId": strProp("Optional event UUID."),
+                "sessionId": strProp("Optional session UUID.")
+            ],
+            required: []
+        ),
+        OpenClawToolSpec(
+            name: "search_race_circuits",
+            domain: .motorsport,
+            tier: .read,
+            description: "Search PhotoForge's built-in race circuit database by name, alias, country, or region and return coordinates and time zone.",
+            parametersSchema: [
+                "query": strProp("Circuit name, city, or alias (e.g. Laguna Seca, Spa, Suzuka)."),
+                "region": strProp("Optional region filter (e.g. northAmerica, europe, asiaPacific)."),
+                "limit": intProp("Max circuits to return (default 15, max 50).")
+            ],
+            required: []
+        ),
+        OpenClawToolSpec(
+            name: "get_sun_and_light_plan",
+            domain: .motorsport,
+            tier: .read,
+            description: "Calculate sunrise/sunset, golden/blue hours, solar noon, sun azimuth/elevation, and front-lit vs backlit assessment for a circuit or GPS coordinate and date/time.",
+            parametersSchema: [
+                "circuitQuery": strProp("Optional circuit name/alias from RaceCircuitDatabase."),
+                "latitude": numProp("Optional latitude (required if circuitQuery not provided)."),
+                "longitude": numProp("Optional longitude (required if circuitQuery not provided)."),
+                "date": strProp("Optional ISO-8601 date/time (defaults to now)."),
+                "timeZone": strProp("Optional IANA time zone identifier (defaults to circuit time zone)."),
+                "aimBearingDegrees": numProp("Optional camera aim bearing (0-360°) to assess front/side/back lighting.")
+            ],
+            required: []
+        ),
+        OpenClawToolSpec(
+            name: "calculate_optics_and_panning",
+            domain: .gear,
+            tier: .read,
+            description: "Calculate depth of field, hyperfocal distance, diffraction limit, field of view, and recommended panning shutter speeds from focal length, aperture, distance, and car speed.",
+            parametersSchema: [
+                "focalLengthMM": numProp("Lens focal length in mm (e.g. 200 or 400)."),
+                "aperture": numProp("Aperture f-number (e.g. 4.0 or 8.0, default 4.0)."),
+                "distanceMeters": numProp("Subject distance in meters (default 25)."),
+                "speedKPH": numProp("Subject speed in km/h for panning shutter recommendations (default 180)."),
+                "approachAngleDegrees": numProp("Approach angle in degrees (90 = pure side-on pan, default 90)."),
+                "sensorFormat": strProp("Sensor format (e.g. Full Frame, APS-C, Micro Four Thirds; default Full Frame)."),
+                "megapixels": numProp("Sensor megapixels (default 24)."),
+                "subjectWidthMeters": numProp("Subject width/length in meters for framing check (default 4.6)."),
+                "subjectHeightMeters": numProp("Subject height in meters for framing check (default 1.3).")
+            ],
+            required: ["focalLengthMM"]
         ),
 
         // Gear Planner & Power (7)
@@ -518,6 +628,13 @@ final class OpenClawToolRegistry {
         case "get_entry_list_coverage": return executeGetEntryListCoverage(arguments)
         case "update_photo_culling": return executeUpdatePhotoCulling(arguments)
         case "create_motorsport_event_or_session": return executeCreateEventOrSession(arguments)
+        case "analyze_and_pick_bursts": return await executeAnalyzeAndPickBursts(arguments)
+        case "run_car_number_ocr": return await executeRunCarNumberOCR(arguments)
+        case "manage_entry_list": return executeManageEntryList(arguments)
+        case "get_session_analytics": return executeGetSessionAnalytics(arguments)
+        case "search_race_circuits": return executeSearchRaceCircuits(arguments)
+        case "get_sun_and_light_plan": return executeGetSunAndLightPlan(arguments)
+        case "calculate_optics_and_panning": return executeCalculateOpticsAndPanning(arguments)
 
         case "list_gear_inventory": return executeListGearInventory(arguments)
         case "search_gear_database": return executeSearchGearDatabase(arguments)
@@ -708,7 +825,21 @@ final class OpenClawToolRegistry {
         guard let resolved = resolvePhotoURL(from: args) else {
             return .error("Photo not found. Provide a valid photoId or relativePath.")
         }
-        guard let uiImage = UIImage(contentsOfFile: resolved.url.path) else {
+        let photoURL = resolved.url
+        let uiImage = await Task.detached(priority: .utility) { () -> UIImage? in
+            let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            guard let source = CGImageSourceCreateWithURL(photoURL as CFURL, srcOpts as CFDictionary) else {
+                return nil
+            }
+            let thumbOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 512,
+                kCGImageSourceShouldCache: false
+            ]
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary).map(UIImage.init(cgImage:))
+        }.value
+        guard let uiImage else {
             return .error("Could not decode image \(resolved.url.lastPathComponent).")
         }
         let x = args["x"]?.doubleValue ?? 0.5
@@ -872,6 +1003,587 @@ final class OpenClawToolRegistry {
         } catch {
             return .error("Motorsport creation failed: \(error.localizedDescription)")
         }
+    }
+
+    // MARK: - Motorsport AI, Analytics & Track Planning Handlers
+
+    private func executeAnalyzeAndPickBursts(_ args: [String: OpenClawJSONValue]) async -> OpenClawMCPToolResult {
+        let lib = motorsportProvider()
+        if let eventIDStr = args["eventId"]?.stringValue, let eventID = UUID(uuidString: eventIDStr), lib.selectedEventID != eventID {
+            lib.selectEvent(eventID)
+        }
+        if let sessionIDStr = args["sessionId"]?.stringValue, let sessionID = UUID(uuidString: sessionIDStr), lib.selectedSessionID != sessionID {
+            lib.selectSession(sessionID)
+        }
+
+        let groupingInterval = max(0.2, min(10.0, args["groupingIntervalSeconds"]?.doubleValue ?? 1.5))
+        let profile = args["profile"]?.stringValue.flatMap(BurstScoringProfile.init(rawValue:)) ?? .motorsportPanning
+        let winnerStarRating = max(1, min(5, args["winnerStarRating"]?.intValue ?? 4))
+        let winnerColorRaw = args["winnerColorLabel"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let winnerColorLabel: MotorsportColorLabel? = winnerColorRaw.flatMap { MotorsportColorLabel(rawValue: $0) }
+        let autoReject = args["autoReject"]?.boolValue ?? false
+        let applyChanges = args["apply"]?.boolValue ?? true
+        let limit = max(1, min(300, args["limit"]?.intValue ?? 120))
+
+        let candidates = lib.photos.filter { !$0.isVideo }.prefix(limit)
+        let inputs = candidates.map {
+            MotorsportBurstInput(id: $0.id, url: $0.url, captureDate: $0.correctedCaptureDate)
+        }
+        guard !inputs.isEmpty else {
+            return .json([
+                "burstCount": .int(0),
+                "analyzedPhotos": .int(0),
+                "winners": .array([]),
+                "nonWinnerCount": .int(0),
+                "applied": .bool(false)
+            ])
+        }
+
+        let groups = await MotorsportBurstAnalyzer.analyze(
+            inputs,
+            groupingInterval: groupingInterval,
+            profile: profile
+        )
+        let plan = MotorsportBurstGroup.batchPickPlan(
+            groups: groups,
+            profile: profile,
+            winnerStarRating: winnerStarRating,
+            rejectNonWinners: autoReject
+        )
+
+        var applied = false
+        if applyChanges && !plan.winnerIDs.isEmpty {
+            do {
+                try lib.updateMetadata(for: Set(plan.winnerIDs)) { meta in
+                    if meta.rating < plan.winnerStarRating {
+                        meta.rating = plan.winnerStarRating
+                    }
+                    if let winnerColorLabel {
+                        meta.colorLabel = winnerColorLabel
+                    }
+                }
+                if plan.rejectNonWinners && !plan.nonWinnerIDs.isEmpty {
+                    try lib.updateMetadata(for: Set(plan.nonWinnerIDs)) { meta in
+                        meta.rejected = true
+                    }
+                }
+                applied = true
+            } catch {
+                return .error("Analyzed \(plan.burstCount) bursts but failed to save metadata: \(error.localizedDescription)")
+            }
+        }
+
+        let groupSummaries: [OpenClawJSONValue] = groups.prefix(50).map { group in
+            let winner = group.suggestedPhoto ?? group.photos.first
+            return .object([
+                "count": .int(Int64(group.photos.count)),
+                "winnerId": winner.map { .string($0.id) } ?? .null,
+                "winnerFileName": winner.map { .string($0.input.url.lastPathComponent) } ?? .null,
+                "winnerScore": winner?.recommendationScore.map(OpenClawJSONValue.double) ?? .null,
+                "sharpness": winner?.sharpness.map(OpenClawJSONValue.double) ?? .null
+            ])
+        }
+
+        let winnerIDsJSON: [OpenClawJSONValue] = plan.winnerIDs.map(OpenClawJSONValue.string)
+        let payload: [String: OpenClawJSONValue] = [
+            "profile": .string(profile.rawValue),
+            "groupingIntervalSeconds": .double(groupingInterval),
+            "analyzedPhotos": .int(Int64(inputs.count)),
+            "burstCount": .int(Int64(plan.burstCount)),
+            "winnerCount": .int(Int64(plan.winnerCount)),
+            "nonWinnerCount": .int(Int64(plan.nonWinnerCount)),
+            "winnerStarRating": .int(Int64(plan.winnerStarRating)),
+            "autoReject": .bool(plan.rejectNonWinners),
+            "applied": .bool(applied),
+            "winnerIds": .array(winnerIDsJSON),
+            "groups": .array(groupSummaries)
+        ]
+        return .json(payload)
+    }
+
+    private func executeRunCarNumberOCR(_ args: [String: OpenClawJSONValue]) async -> OpenClawMCPToolResult {
+        let lib = motorsportProvider()
+        if let eventIDStr = args["eventId"]?.stringValue, let eventID = UUID(uuidString: eventIDStr), lib.selectedEventID != eventID {
+            lib.selectEvent(eventID)
+        }
+        if let sessionIDStr = args["sessionId"]?.stringValue, let sessionID = UUID(uuidString: sessionIDStr), lib.selectedSessionID != sessionID {
+            lib.selectSession(sessionID)
+        }
+
+        let threshold = max(0.0, min(1.0, args["confidenceThreshold"]?.doubleValue ?? 0.7))
+        let onlyUntagged = args["onlyUntagged"]?.boolValue ?? true
+        let applyChanges = args["apply"]?.boolValue ?? true
+        let limit = max(1, min(200, args["limit"]?.intValue ?? 60))
+
+        let targetPhotos = lib.photos.filter { photo in
+            guard !photo.isVideo else { return false }
+            if onlyUntagged && !photo.metadata.carNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return false
+            }
+            return true
+        }.prefix(limit)
+
+        let inputs = targetPhotos.map { MotorsportCarNumberInput(photoID: $0.id, url: $0.url) }
+        guard !inputs.isEmpty else {
+            return .json([
+                "scanned": .int(0),
+                "taggedCount": .int(0),
+                "needsReviewCount": .int(0),
+                "tagged": .array([]),
+                "needsReview": .array([])
+            ])
+        }
+
+        let roster = lib.events.first(where: { $0.id == lib.selectedEventID })?.roster ?? []
+        let suggestions = await MotorsportCarNumberRecognizer.suggest(for: inputs)
+
+        var taggedJSON: [OpenClawJSONValue] = []
+        var reviewJSON: [OpenClawJSONValue] = []
+        var taggedCount = 0
+
+        for suggestion in suggestions {
+            guard let top = suggestion.candidates.first else {
+                if let err = suggestion.errorMessage {
+                    reviewJSON.append(.object([
+                        "photoId": .string(suggestion.photoID),
+                        "error": .string(err),
+                        "candidates": .array([])
+                    ]))
+                }
+                continue
+            }
+
+            let matchedRoster = MotorsportEntryListParser.lookup(carNumber: top, in: roster)
+            let confidence: Double
+            if matchedRoster != nil {
+                confidence = suggestion.candidates.count == 1 ? 0.92 : 0.85
+            } else if suggestion.candidates.count == 1 {
+                confidence = 0.75
+            } else {
+                confidence = 0.55
+            }
+
+            if confidence >= threshold {
+                if applyChanges {
+                    do {
+                        try lib.updateMetadata(for: [suggestion.photoID]) { meta in
+                            meta.carNumber = matchedRoster?.carNumber ?? top
+                            if let matchedRoster {
+                                if meta.driver.isEmpty { meta.driver = matchedRoster.driver }
+                                if meta.carClass.isEmpty { meta.carClass = matchedRoster.carClass }
+                            }
+                        }
+                        taggedCount += 1
+                    } catch {
+                        reviewJSON.append(.object([
+                            "photoId": .string(suggestion.photoID),
+                            "candidates": .array(suggestion.candidates.map(OpenClawJSONValue.string)),
+                            "confidence": .double(confidence),
+                            "error": .string(error.localizedDescription)
+                        ]))
+                        continue
+                    }
+                }
+                taggedJSON.append(.object([
+                    "photoId": .string(suggestion.photoID),
+                    "carNumber": .string(matchedRoster?.carNumber ?? top),
+                    "driver": matchedRoster.map { .string($0.driver) } ?? .null,
+                    "carClass": matchedRoster.map { .string($0.carClass) } ?? .null,
+                    "confidence": .double(confidence),
+                    "matchedRoster": .bool(matchedRoster != nil)
+                ]))
+            } else {
+                reviewJSON.append(.object([
+                    "photoId": .string(suggestion.photoID),
+                    "topCandidate": .string(top),
+                    "candidates": .array(suggestion.candidates.map(OpenClawJSONValue.string)),
+                    "confidence": .double(confidence)
+                ]))
+            }
+        }
+
+        return .json([
+            "scanned": .int(Int64(inputs.count)),
+            "confidenceThreshold": .double(threshold),
+            "applied": .bool(applyChanges),
+            "taggedCount": .int(Int64(applyChanges ? taggedCount : taggedJSON.count)),
+            "needsReviewCount": .int(Int64(reviewJSON.count)),
+            "tagged": .array(taggedJSON),
+            "needsReview": .array(reviewJSON)
+        ])
+    }
+
+    private func executeManageEntryList(_ args: [String: OpenClawJSONValue]) -> OpenClawMCPToolResult {
+        let lib = motorsportProvider()
+        if let eventIDStr = args["eventId"]?.stringValue, let eventID = UUID(uuidString: eventIDStr), lib.selectedEventID != eventID {
+            lib.selectEvent(eventID)
+        }
+        guard let eventID = lib.selectedEventID,
+              let event = lib.events.first(where: { $0.id == eventID }) else {
+            return .error("No active motorsport event selected.")
+        }
+
+        let action = (args["action"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        func encodeRoster(_ roster: [MotorsportRosterEntry]) -> [OpenClawJSONValue] {
+            roster.map { entry in
+                .object([
+                    "id": .string(entry.id.uuidString),
+                    "carNumber": .string(entry.carNumber),
+                    "driver": .string(entry.driver),
+                    "team": .string(entry.team),
+                    "carClass": .string(entry.carClass),
+                    "isWithdrawn": .bool(entry.isWithdrawn)
+                ])
+            }
+        }
+
+        do {
+            switch action {
+            case "list":
+                return .json([
+                    "eventId": .string(event.id.uuidString),
+                    "eventName": .string(event.name),
+                    "count": .int(Int64(event.roster.count)),
+                    "entries": .array(encodeRoster(event.roster))
+                ])
+
+            case "upsert":
+                let rawCar = (args["carNumber"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !rawCar.isEmpty else { return .error("carNumber is required for upsert.") }
+                let existing = lib.rosterEntry(forCarNumber: rawCar)
+                let entry = MotorsportRosterEntry(
+                    id: existing?.id ?? UUID(),
+                    carNumber: MotorsportRosterEntry.cleanDisplayCarNumber(rawCar),
+                    driver: args["driver"]?.stringValue ?? existing?.driver ?? "",
+                    team: args["team"]?.stringValue ?? existing?.team ?? "",
+                    carClass: args["carClass"]?.stringValue ?? existing?.carClass ?? "",
+                    isWithdrawn: args["withdrawn"]?.boolValue ?? existing?.isWithdrawn ?? false
+                )
+                try lib.upsertRosterEntry(entry)
+                return .json([
+                    "status": .string(existing == nil ? "added" : "updated"),
+                    "carNumber": .string(entry.carNumber),
+                    "driver": .string(entry.driver),
+                    "team": .string(entry.team),
+                    "carClass": .string(entry.carClass),
+                    "isWithdrawn": .bool(entry.isWithdrawn)
+                ])
+
+            case "remove":
+                let rawCar = (args["carNumber"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !rawCar.isEmpty else { return .error("carNumber is required for remove.") }
+                guard let existing = lib.rosterEntry(forCarNumber: rawCar) else {
+                    return .error("Car #\(rawCar) not found in entry list.")
+                }
+                try lib.deleteRosterEntry(id: existing.id)
+                return .json([
+                    "status": .string("removed"),
+                    "carNumber": .string(existing.carNumber)
+                ])
+
+            case "set_withdrawn":
+                let rawCar = (args["carNumber"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !rawCar.isEmpty else { return .error("carNumber is required for set_withdrawn.") }
+                guard let existing = lib.rosterEntry(forCarNumber: rawCar) else {
+                    return .error("Car #\(rawCar) not found in entry list.")
+                }
+                let withdrawn = args["withdrawn"]?.boolValue ?? true
+                try lib.setRosterEntryWithdrawn(withdrawn, id: existing.id)
+                return .json([
+                    "status": .string("updated"),
+                    "carNumber": .string(existing.carNumber),
+                    "isWithdrawn": .bool(withdrawn)
+                ])
+
+            case "import_text":
+                guard let importData = args["importData"]?.stringValue, !importData.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return .error("importData is required for import_text.")
+                }
+                let ext = (args["fileExtension"]?.stringValue ?? "csv").lowercased()
+                let replaceExisting = args["replaceExisting"]?.boolValue ?? false
+                let parsed = try MotorsportEntryListParser.parse(data: Data(importData.utf8), fileExtension: ext)
+                let merged = MotorsportEntryListParser.merge(
+                    existing: event.roster,
+                    incoming: parsed.entries,
+                    replaceExisting: replaceExisting
+                )
+                if replaceExisting {
+                    try lib.clearRoster()
+                }
+                for entry in merged {
+                    try lib.upsertRosterEntry(entry)
+                }
+                return .json([
+                    "status": .string("imported"),
+                    "format": .string(parsed.formatLabel),
+                    "parsedCount": .int(Int64(parsed.entries.count)),
+                    "skippedRows": .int(Int64(parsed.skippedRows)),
+                    "totalRosterCount": .int(Int64(merged.count))
+                ])
+
+            default:
+                return .error("Unsupported action '\(action)'. Use list, upsert, remove, set_withdrawn, or import_text.")
+            }
+        } catch {
+            return .error("Entry list update failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func executeGetSessionAnalytics(_ args: [String: OpenClawJSONValue]) -> OpenClawMCPToolResult {
+        let lib = motorsportProvider()
+        let gearStore = gearStoreProvider()
+        if let eventIDStr = args["eventId"]?.stringValue, let eventID = UUID(uuidString: eventIDStr), lib.selectedEventID != eventID {
+            lib.selectEvent(eventID)
+        }
+        if let sessionIDStr = args["sessionId"]?.stringValue, let sessionID = UUID(uuidString: sessionIDStr), lib.selectedSessionID != sessionID {
+            lib.selectSession(sessionID)
+        }
+
+        let photos = lib.photos
+        let total = photos.count
+        var starCounts = [Int](repeating: 0, count: 6)
+        var rejectedCount = 0
+        var keeperCount = 0
+        var shutterCounts: [String: Int] = [:]
+        var carCounts: [String: Int] = [:]
+        var samples: [GearAnalyticsPhotoSample] = []
+
+        for photo in photos {
+            let rating = max(0, min(5, photo.metadata.rating))
+            starCounts[rating] += 1
+            if photo.metadata.rejected {
+                rejectedCount += 1
+            } else if rating >= 4 {
+                keeperCount += 1
+            }
+            if let shutter = photo.captureSettings.shutterSpeed, shutter > 0 {
+                let label = FieldOpticsCalculator.formatShutterSpeed(shutter)
+                shutterCounts[label, default: 0] += 1
+            }
+            let car = photo.metadata.carNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !car.isEmpty {
+                carCounts[car, default: 0] += 1
+            }
+            samples.append(GearAnalyticsPhotoSample(
+                cameraName: photo.camera.displayName,
+                lensName: photo.captureSettings.lens ?? "",
+                focalLengthMM: photo.captureSettings.focalLength,
+                rating: rating,
+                rejected: photo.metadata.rejected
+            ))
+        }
+
+        let gearAnalytics = MotorsportAnalyticsEngine.computeGearAnalytics(
+            samples: samples,
+            lockerItems: gearStore.inventory
+        )
+        let keeperRate = total > 0 ? (Double(keeperCount) / Double(total)) : 0.0
+
+        func encodeBuckets(_ buckets: [GearUsageBucket]) -> [OpenClawJSONValue] {
+            buckets.prefix(10).map { b in
+                .object([
+                    "label": .string(b.label),
+                    "totalShots": .int(Int64(b.totalShots)),
+                    "keeperShots": .int(Int64(b.keeperShots)),
+                    "keeperRate": .double(b.keeperRate)
+                ])
+            }
+        }
+
+        let topShutters: [OpenClawJSONValue] = shutterCounts
+            .sorted { $0.value > $1.value }
+            .prefix(10)
+            .map { .object(["shutter": .string($0.key), "count": .int(Int64($0.value))]) }
+
+        let topCars: [OpenClawJSONValue] = carCounts
+            .sorted { $0.value > $1.value }
+            .prefix(20)
+            .map { .object(["carNumber": .string($0.key), "count": .int(Int64($0.value))]) }
+
+        return .json([
+            "totalPhotos": .int(Int64(total)),
+            "keeperCount4Plus": .int(Int64(keeperCount)),
+            "keeperRate": .double(keeperRate),
+            "rejectedCount": .int(Int64(rejectedCount)),
+            "starDistribution": .object([
+                "0": .int(Int64(starCounts[0])),
+                "1": .int(Int64(starCounts[1])),
+                "2": .int(Int64(starCounts[2])),
+                "3": .int(Int64(starCounts[3])),
+                "4": .int(Int64(starCounts[4])),
+                "5": .int(Int64(starCounts[5]))
+            ]),
+            "cameras": .array(encodeBuckets(gearAnalytics.cameras)),
+            "lenses": .array(encodeBuckets(gearAnalytics.lenses)),
+            "focalLengthRanges": .array(encodeBuckets(gearAnalytics.focalLengthRanges)),
+            "topShutterSpeeds": .array(topShutters),
+            "shotsPerCar": .array(topCars)
+        ])
+    }
+
+    private func executeSearchRaceCircuits(_ args: [String: OpenClawJSONValue]) -> OpenClawMCPToolResult {
+        let query = (args["query"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let regionFilter = args["region"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let limit = max(1, min(50, args["limit"]?.intValue ?? 15))
+
+        let matches = RaceCircuitDatabase.allCircuits.filter { circuit in
+            if let regionFilter, !regionFilter.isEmpty {
+                if circuit.region.rawValue.lowercased() != regionFilter {
+                    return false
+                }
+            }
+            if query.isEmpty { return true }
+            if circuit.name.lowercased().contains(query) || circuit.shortName.lowercased().contains(query) || circuit.country.lowercased().contains(query) {
+                return true
+            }
+            return circuit.searchAliases.contains { $0.lowercased().contains(query) }
+        }
+
+        let jsonCircuits: [OpenClawJSONValue] = matches.prefix(limit).map { c in
+            .object([
+                "id": .string(c.id),
+                "name": .string(c.name),
+                "shortName": .string(c.shortName),
+                "country": .string(c.country),
+                "region": .string(c.region.rawValue),
+                "latitude": .double(c.latitude),
+                "longitude": .double(c.longitude),
+                "timeZone": .string(c.timeZoneIdentifier),
+                "aliases": .array(c.searchAliases.map(OpenClawJSONValue.string))
+            ])
+        }
+
+        return .json([
+            "totalMatched": .int(Int64(matches.count)),
+            "returned": .int(Int64(jsonCircuits.count)),
+            "circuits": .array(jsonCircuits)
+        ])
+    }
+
+    private func executeGetSunAndLightPlan(_ args: [String: OpenClawJSONValue]) -> OpenClawMCPToolResult {
+        let matchedCircuit = args["circuitQuery"]?.stringValue.flatMap { RaceCircuitDatabase.match(trackName: $0) }
+        let lat = args["latitude"]?.doubleValue ?? matchedCircuit?.latitude
+        let lon = args["longitude"]?.doubleValue ?? matchedCircuit?.longitude
+        guard let lat, let lon else {
+            return .error("Provide either a valid circuitQuery or both latitude and longitude.")
+        }
+
+        let coordinate = CLLocationCoordinate2D(latitude: lat, longitude: lon)
+        let tz = SolarLunarCalculator.resolvedTimeZone(
+            identifier: args["timeZone"]?.stringValue ?? matchedCircuit?.timeZoneIdentifier,
+            longitude: lon
+        )
+        let date = args["date"]?.stringValue.flatMap(parseISODate) ?? Date()
+        let aimBearing = args["aimBearingDegrees"]?.doubleValue
+
+        let schedule = SolarLunarCalculator.dailySolarSchedule(for: date, coordinate: coordinate, timeZone: tz)
+        let position = SolarLunarCalculator.solarPosition(at: date, coordinate: coordinate)
+        let lighting = SolarLunarCalculator.assessLighting(sun: position, aimBearingDegrees: aimBearing)
+
+        let isoFormatter = ISO8601DateFormatter()
+        isoFormatter.timeZone = tz
+        isoFormatter.formatOptions = [.withInternetDateTime]
+
+        func fmt(_ d: Date?) -> OpenClawJSONValue {
+            d.map { .string(isoFormatter.string(from: $0)) } ?? .null
+        }
+
+        return .json([
+            "circuit": matchedCircuit.map { .string($0.name) } ?? .null,
+            "latitude": .double(lat),
+            "longitude": .double(lon),
+            "timeZone": .string(tz.identifier),
+            "date": .string(isoFormatter.string(from: date)),
+            "sunrise": fmt(schedule.sunrise),
+            "sunriseAzimuthDegrees": schedule.sunriseAzimuthDegrees.map(OpenClawJSONValue.double) ?? .null,
+            "morningGoldenHourEnd": fmt(schedule.morningGoldenHourEnd),
+            "solarNoon": fmt(schedule.solarNoon),
+            "solarNoonElevationDegrees": .double(schedule.solarNoonElevationDegrees),
+            "afternoonGoldenHourStart": fmt(schedule.afternoonGoldenHourStart),
+            "sunset": fmt(schedule.sunset),
+            "sunsetAzimuthDegrees": schedule.sunsetAzimuthDegrees.map(OpenClawJSONValue.double) ?? .null,
+            "currentSun": .object([
+                "azimuthDegrees": .double(position.azimuthDegrees),
+                "cardinal": .string(position.cardinalAzimuth),
+                "elevationDegrees": .double(position.elevationDegrees),
+                "phase": .string(position.phase.title),
+                "isAboveHorizon": .bool(position.isSunAboveHorizon)
+            ]),
+            "lightingAssessment": .object([
+                "headline": .string(lighting.headline),
+                "detail": .string(lighting.detail),
+                "angleDeltaDegrees": lighting.angleDeltaDegrees.map(OpenClawJSONValue.double) ?? .null
+            ])
+        ])
+    }
+
+    private func executeCalculateOpticsAndPanning(_ args: [String: OpenClawJSONValue]) -> OpenClawMCPToolResult {
+        guard let focalLengthMM = args["focalLengthMM"]?.doubleValue, focalLengthMM > 0 else {
+            return .error("focalLengthMM must be a positive number.")
+        }
+        let aperture = max(0.7, args["aperture"]?.doubleValue ?? 4.0)
+        let distanceMeters = max(0.3, args["distanceMeters"]?.doubleValue ?? 25.0)
+        let speedKPH = max(1.0, args["speedKPH"]?.doubleValue ?? 180.0)
+        let approachAngle = max(1.0, min(180.0, args["approachAngleDegrees"]?.doubleValue ?? 90.0))
+        let sensorRaw = args["sensorFormat"]?.stringValue ?? "Full Frame"
+        let megapixels = max(4.0, args["megapixels"]?.doubleValue ?? 24.0)
+        let subjectW = max(0.1, args["subjectWidthMeters"]?.doubleValue ?? 4.6)
+        let subjectH = max(0.1, args["subjectHeightMeters"]?.doubleValue ?? 1.3)
+
+        let sensor = SensorFormatProfile.resolve(from: sensorRaw)
+        let dof = FieldOpticsCalculator.calculateDepthOfField(
+            focalLengthMM: focalLengthMM,
+            aperture: aperture,
+            focusDistanceMeters: distanceMeters,
+            sensor: sensor,
+            megapixels: megapixels
+        )
+        let pan = FieldOpticsCalculator.calculatePanning(
+            speedKPH: speedKPH,
+            distanceMeters: distanceMeters,
+            approachAngleDegrees: approachAngle,
+            focalLengthMM: focalLengthMM,
+            sensor: sensor
+        )
+        let framing = FieldOpticsCalculator.calculateFraming(
+            focalLengthMM: focalLengthMM,
+            distanceMeters: distanceMeters,
+            sensor: sensor,
+            subjectWidthMeters: subjectW,
+            subjectHeightMeters: subjectH,
+            frameOrientation: .landscape
+        )
+
+        return .json([
+            "sensor": .string(sensor.name),
+            "equivalentFocalLengthMM": .double(focalLengthMM * sensor.cropFactor),
+            "depthOfField": .object([
+                "hyperfocalMeters": .double(dof.hyperfocalMeters),
+                "nearLimitMeters": .double(dof.nearLimitMeters),
+                "farLimitMeters": dof.farLimitMeters.map(OpenClawJSONValue.double) ?? .null,
+                "totalDepthMeters": dof.totalDepthMeters.map(OpenClawJSONValue.double) ?? .null,
+                "diffractionStartFStop": .double(dof.diffractionStartFStop),
+                "isDiffractionLimited": .bool(dof.isDiffractionLimited)
+            ]),
+            "panning": .object([
+                "difficulty": .string(pan.difficulty.rawValue),
+                "angularVelocityDegPerSec": .double(pan.angularVelocityDegPerSec),
+                "artisticPanShutter": .string(FieldOpticsCalculator.formatShutterSpeed(pan.artisticPanSeconds)),
+                "sweetSpotPanShutter": .string(FieldOpticsCalculator.formatShutterSpeed(pan.sweetSpotPanSeconds)),
+                "safePanShutter": .string(FieldOpticsCalculator.formatShutterSpeed(pan.safePanSeconds)),
+                "motionFreezeShutter": .string(FieldOpticsCalculator.formatShutterSpeed(pan.motionFreezeSeconds)),
+                "carTravelDuringSweetSpotMeters": .double(pan.carTravelDuringSweetSpotMeters)
+            ]),
+            "framing": .object([
+                "horizontalFoVDeg": .double(framing.horizontalFoVDeg),
+                "verticalFoVDeg": .double(framing.verticalFoVDeg),
+                "widthFillPercent": .double(framing.widthFillPercent),
+                "heightFillPercent": .double(framing.heightFillPercent),
+                "recommendedFocalMMFor70Percent": .double(framing.recommendedFocalMMFor70Percent),
+                "verdict": .string(framing.verdict.rawValue)
+            ])
+        ])
     }
 
     // MARK: - Live Context Snapshot (for Chat Messages)

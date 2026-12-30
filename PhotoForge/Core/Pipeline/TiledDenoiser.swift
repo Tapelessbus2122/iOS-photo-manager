@@ -148,6 +148,7 @@ final class TiledDenoiser {
 
         let output = try PlanarImage(width: width, height: height)
         let window = Self.raisedCosine(size: tile)
+        output.setSeparableGridWeights(window: window, step: step, rows: rows, cols: cols)
         let clampImage = image.clampedToExtent()
 
         let effectiveISO = configuration.settings.effectiveISO(exifISO: iso)
@@ -165,12 +166,15 @@ final class TiledDenoiser {
 
         var rgba = [UInt16](repeating: 0, count: tilePixels * 4)
         var tilePlane = [Float](repeating: 0, count: planeFloatCount)
-        var inputFloatScratch = [Float](repeating: 0, count: planeFloatCount)
-        var blendScratch = [Float](repeating: 0, count: planeFloatCount)
+        let needsBlendScratch = strength < 0.999
+        var inputFloatScratch = needsBlendScratch ? [Float](repeating: 0, count: planeFloatCount) : []
+        var blendScratch = needsBlendScratch ? [Float](repeating: 0, count: planeFloatCount) : []
         var tileWeight = [Float](repeating: 0, count: tilePixels)
         for row in 0..<tile {
+            let wy = window[row]
+            let rowBase = row * tile
             for column in 0..<tile {
-                tileWeight[row * tile + column] = window[row] * window[column]
+                tileWeight[rowBase + column] = wy * window[column]
             }
         }
 
@@ -180,11 +184,9 @@ final class TiledDenoiser {
             let top = rowIndex * step
             let ciY = height - top - tile
             for columnIndex in 0..<cols {
-                while pauseGate?() == true {
-                    if isCancelled() { throw DenoiseError.cancelled }
-                    Thread.sleep(forTimeInterval: 0.25)
+                if !AppRuntimeState.shared.waitWhilePaused(pauseGate: pauseGate, isCancelled: isCancelled) {
+                    throw DenoiseError.cancelled
                 }
-                if isCancelled() { throw DenoiseError.cancelled }
 
                 autoreleasepool {
                     let left = columnIndex * step
@@ -529,10 +531,9 @@ final class TiledDenoiser {
 
         // Honour the output strides: accelerators may pad rows or planes.
         let rank = array.shape.count
-        let strides = array.strides.map { $0.intValue }
-        let channelStride = strides[rank - 3]
-        let rowStride = strides[rank - 2]
-        let columnStride = strides[rank - 1]
+        let channelStride = array.strides[rank - 3].intValue
+        let rowStride = array.strides[rank - 2].intValue
+        let columnStride = array.strides[rank - 1].intValue
         let tilePixels = tile * tile
         let totalCount = 3 * tilePixels
         let dataType = array.dataType
@@ -546,37 +547,19 @@ final class TiledDenoiser {
                     for channel in 0..<3 {
                         let channelSrc = f16Ptr + channel * channelStride
                         let channelDst = dstBase + channel * tilePixels
-                        if rowStride == tile {
-                            var srcV = vImage_Buffer(
-                                data: UnsafeMutableRawPointer(mutating: channelSrc),
-                                height: 1,
-                                width: vImagePixelCount(tilePixels),
-                                rowBytes: tilePixels * MemoryLayout<Float16>.stride
-                            )
-                            var dstV = vImage_Buffer(
-                                data: UnsafeMutableRawPointer(channelDst),
-                                height: 1,
-                                width: vImagePixelCount(tilePixels),
-                                rowBytes: tilePixels * MemoryLayout<Float>.stride
-                            )
-                            vImageConvert_Planar16FtoPlanarF(&srcV, &dstV, 0)
-                        } else {
-                            for row in 0..<tile {
-                                var srcV = vImage_Buffer(
-                                    data: UnsafeMutableRawPointer(mutating: channelSrc + row * rowStride),
-                                    height: 1,
-                                    width: vImagePixelCount(tile),
-                                    rowBytes: tile * MemoryLayout<Float16>.stride
-                                )
-                                var dstV = vImage_Buffer(
-                                    data: UnsafeMutableRawPointer(channelDst + row * tile),
-                                    height: 1,
-                                    width: vImagePixelCount(tile),
-                                    rowBytes: tile * MemoryLayout<Float>.stride
-                                )
-                                vImageConvert_Planar16FtoPlanarF(&srcV, &dstV, 0)
-                            }
-                        }
+                        var srcV = vImage_Buffer(
+                            data: UnsafeMutableRawPointer(mutating: channelSrc),
+                            height: vImagePixelCount(tile),
+                            width: vImagePixelCount(tile),
+                            rowBytes: rowStride * MemoryLayout<Float16>.stride
+                        )
+                        var dstV = vImage_Buffer(
+                            data: UnsafeMutableRawPointer(channelDst),
+                            height: vImagePixelCount(tile),
+                            width: vImagePixelCount(tile),
+                            rowBytes: tile * MemoryLayout<Float>.stride
+                        )
+                        vImageConvert_Planar16FtoPlanarF(&srcV, &dstV, 0)
                     }
                 } else {
                     let f32Ptr = array.dataPointer.bindMemory(to: Float.self, capacity: maxCapacity)
@@ -627,8 +610,8 @@ final class TiledDenoiser {
                     }
                 }
             }
-            // Denoising changes pixels slightly; a large mean change means garbage.
-            return samples == 0 || totalDifference / Double(samples) < 0.08
+            // Denoising changes pixels slightly; high-ISO deltas can exceed 0.08, while corrupted outputs are far larger.
+            return samples == 0 || totalDifference / Double(samples) < 0.18
         }
 
         let maxCapacity = max(1, 2 * channelStride + (tile - 1) * rowStride + (tile - 1) * columnStride + 1)
