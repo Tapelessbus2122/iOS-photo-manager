@@ -264,9 +264,9 @@ enum VideoToolkit {
         return result
     }
 
-    static func generateThumbnailSync(url: URL, maxPixel: CGFloat = 360) -> UIImage? {
+    static func generateThumbnailSync(url: URL, maxPixel: CGFloat = 360, cacheInMemory: Bool = true) -> UIImage? {
         let cacheKey = "\(url.standardizedFileURL.path)#\(Int(maxPixel))" as NSString
-        if let cached = thumbnailCache.object(forKey: cacheKey) {
+        if cacheInMemory, let cached = thumbnailCache.object(forKey: cacheKey) {
             return cached
         }
         let asset = AVURLAsset(url: url)
@@ -286,8 +286,10 @@ enum VideoToolkit {
         }
         guard let cgImage = imageRef else { return nil }
         let uiImage = UIImage(cgImage: cgImage)
-        let cost = max(1, cgImage.bytesPerRow * cgImage.height)
-        thumbnailCache.setObject(uiImage, forKey: cacheKey, cost: cost)
+        if cacheInMemory {
+            let cost = max(1, cgImage.bytesPerRow * cgImage.height)
+            thumbnailCache.setObject(uiImage, forKey: cacheKey, cost: cost)
+        }
         return uiImage
     }
 
@@ -305,16 +307,20 @@ enum VideoToolkit {
         generator.requestedTimeToleranceAfter = .zero
 
         let time = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
-        let cgImage: CGImage = try await withCheckedThrowingContinuation { continuation in
-            generator.generateCGImageAsynchronously(for: time) { image, _, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else if let image {
-                    continuation.resume(returning: image)
-                } else {
-                    continuation.resume(throwing: RemoteError.protocolError("Could not extract frame at \(seconds)s."))
+        let cgImage: CGImage = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                generator.generateCGImageAsynchronously(for: time) { image, _, error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else if let image {
+                        continuation.resume(returning: image)
+                    } else {
+                        continuation.resume(throwing: RemoteError.protocolError("Could not extract frame at \(seconds)s."))
+                    }
                 }
             }
+        } onCancel: {
+            generator.cancelAllCGImageGeneration()
         }
 
         try FileManager.default.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)

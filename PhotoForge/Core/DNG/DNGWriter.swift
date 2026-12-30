@@ -157,10 +157,14 @@ enum DNGWriter {
         let ifd0Block = serializeIFD(entries: entries, baseOffset: ifd0Offset)
         assert(ifd0Offset + ifd0Block.count + exifBlock.count + gpsBlock.count == dataStart)
 
-        var header = Data()
-        header.append(contentsOf: [0x49, 0x49])                       // little endian
-        header.append(contentsOf: littleEndian16([42]))
-        header.append(contentsOf: littleEndian32([UInt32(ifd0Offset)]))
+        var preamble = Data()
+        preamble.reserveCapacity(8 + ifd0Block.count + exifBlock.count + gpsBlock.count)
+        preamble.append(contentsOf: [0x49, 0x49])                       // little endian
+        preamble.append(contentsOf: littleEndian16([42]))
+        preamble.append(contentsOf: littleEndian32([UInt32(ifd0Offset)]))
+        preamble.append(ifd0Block)
+        if !exifBlock.isEmpty { preamble.append(exifBlock) }
+        if !gpsBlock.isEmpty { preamble.append(gpsBlock) }
 
         FileManager.default.createFile(atPath: url.path, contents: nil)
         let handle = try FileHandle(forWritingTo: url)
@@ -168,10 +172,10 @@ enum DNGWriter {
         let fd = handle.fileDescriptor
         _ = Darwin.fcntl(fd, F_NOCACHE, 1)
 
-        try handle.write(contentsOf: header)
-        try handle.write(contentsOf: ifd0Block)
-        if !exifBlock.isEmpty { try handle.write(contentsOf: exifBlock) }
-        if !gpsBlock.isEmpty { try handle.write(contentsOf: gpsBlock) }
+        try preamble.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            try writeAll(fd: fd, pointer: base, byteCount: raw.count)
+        }
 
         let batchRows = min(64, max(1, height))
         let samplesPerRow = width * 3
@@ -181,6 +185,9 @@ enum DNGWriter {
 
         var y = 0
         while y < height {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
             let rowsInChunk = min(batchRows, height - y)
             try autoreleasepool {
                 chunkBuffer.withUnsafeMutableBufferPointer { buffer in

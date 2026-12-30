@@ -1,6 +1,7 @@
 import CoreImage
 import Foundation
 import ImageIO
+import UIKit
 import UniformTypeIdentifiers
 
 /// Decodes a RAW file with Apple's RAW pipeline and exposes it in linear
@@ -157,15 +158,42 @@ enum RawDecoder {
 
     static let srgbSpace: CGColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
-    static let sharedGPUContext: CIContext = makeContext(softwareRenderer: false)
+    static let sharedGPUContext: CIContext = {
+        registerMemoryWarningObserverIfNeeded()
+        return makeContext(softwareRenderer: false)
+    }()
 
-    static let sharedCPUContext: CIContext = makeContext(softwareRenderer: true)
+    static let sharedCPUContext: CIContext = {
+        registerMemoryWarningObserverIfNeeded()
+        return makeContext(softwareRenderer: true)
+    }()
 
-    static let linearToSRGBDisplayContext: CIContext = CIContext(options: [
-        .workingColorSpace: linearSpace,
-        .outputColorSpace: srgbSpace,
-        .cacheIntermediates: false,
-    ])
+    static let linearToSRGBDisplayContext: CIContext = {
+        registerMemoryWarningObserverIfNeeded()
+        return CIContext(options: [
+            .workingColorSpace: linearSpace,
+            .outputColorSpace: srgbSpace,
+            .cacheIntermediates: false,
+        ])
+    }()
+
+    private static let memoryObserverLock = NSLock()
+    private static var memoryObserver: NSObjectProtocol?
+
+    private static func registerMemoryWarningObserverIfNeeded() {
+        memoryObserverLock.lock()
+        defer { memoryObserverLock.unlock() }
+        guard memoryObserver == nil else { return }
+        memoryObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            sharedGPUContext.clearCaches()
+            sharedCPUContext.clearCaches()
+            linearToSRGBDisplayContext.clearCaches()
+        }
+    }
 
     /// Linear Rec.2020 working space, half float, no intermediate caching so
     /// large tiles do not pile up in memory.

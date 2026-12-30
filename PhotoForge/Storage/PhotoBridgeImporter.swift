@@ -90,35 +90,54 @@ private struct PhotoBridgeReceiptArchive: Codable {
     var recordsByScope: [String: [String: PhotoBridgeReceiptRecord]] = [:]
 }
 
+private struct PhotoBridgeJournalEntry: Codable {
+    var scope: String
+    var record: PhotoBridgeReceiptRecord
+}
+
 /// Synchronous, locked persistence makes each completed download durable before
-/// the next transfer starts. The receipt UUID lives beside the records so it is
-/// stable for this app install without depending on a server profile.
+/// the next transfer starts. Updates append to a JSONL journal (O(1) per photo)
+/// and periodically compact back into the main JSON snapshot.
 final class PhotoBridgeReceiptStore: @unchecked Sendable {
     private static let defaultURL: URL = {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return support.appendingPathComponent("PhotoForge", isDirectory: true)
             .appendingPathComponent("PhotoBridgeReceipts.json")
     }()
+    private static let compactThreshold = 512
 
     private let storageURL: URL
+    private let journalURL: URL
     private let lock = NSLock()
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
     private var archive: PhotoBridgeReceiptArchive
+    private var journalEntryCount = 0
 
     init(storageURL: URL? = nil) throws {
-        self.storageURL = storageURL ?? Self.defaultURL
-        if FileManager.default.fileExists(atPath: self.storageURL.path) {
-            let data = try Data(contentsOf: self.storageURL)
+        let resolvedURL = storageURL ?? Self.defaultURL
+        self.storageURL = resolvedURL
+        self.journalURL = resolvedURL.appendingPathExtension("journal.jsonl")
+        if FileManager.default.fileExists(atPath: resolvedURL.path) {
+            let data = try Data(contentsOf: resolvedURL)
             archive = try JSONDecoder().decode(PhotoBridgeReceiptArchive.self, from: data)
         } else {
             archive = PhotoBridgeReceiptArchive(receiptUUID: UUID())
-            try persist()
+            try persistLocked()
         }
+        replayJournalLocked()
     }
 
     var receiptUUID: UUID {
         lock.lock()
         defer { lock.unlock() }
         return archive.receiptUUID
+    }
+
+    func count(serverID: UUID, root: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return archive.recordsByScope[Self.scopeKey(serverID: serverID, root: root)]?.count ?? 0
     }
 
     func records(serverID: UUID, root: String) -> [PhotoBridgeReceiptRecord] {
@@ -150,13 +169,83 @@ final class PhotoBridgeReceiptStore: @unchecked Sendable {
         var scopedRecords = archive.recordsByScope[scope] ?? [:]
         scopedRecords[relativePath] = record
         archive.recordsByScope[scope] = scopedRecords
-        try persist()
+
+        if journalEntryCount + 1 >= Self.compactThreshold {
+            try persistLocked()
+            clearJournalLocked()
+        } else {
+            try appendJournalLocked(PhotoBridgeJournalEntry(scope: scope, record: record))
+        }
     }
 
-    private func persist() throws {
+    func compact() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard journalEntryCount > 0 else { return }
+        try persistLocked()
+        clearJournalLocked()
+    }
+
+    private func replayJournalLocked() {
+        guard FileManager.default.fileExists(atPath: journalURL.path),
+              let data = try? Data(contentsOf: journalURL),
+              !data.isEmpty else {
+            return
+        }
+        var replayed = 0
+        var start = data.startIndex
+        while start < data.endIndex {
+            let nl = data[start...].firstIndex(of: 0x0A) ?? data.endIndex
+            if nl > start {
+                let slice = data[start..<nl]
+                if let entry = try? decoder.decode(PhotoBridgeJournalEntry.self, from: slice) {
+                    var scoped = archive.recordsByScope[entry.scope] ?? [:]
+                    scoped[entry.record.relativePath] = entry.record
+                    archive.recordsByScope[entry.scope] = scoped
+                    replayed += 1
+                }
+            }
+            start = nl < data.endIndex ? data.index(after: nl) : data.endIndex
+        }
+        journalEntryCount = replayed
+        if replayed >= Self.compactThreshold {
+            try? persistLocked()
+            clearJournalLocked()
+        }
+    }
+
+    private func appendJournalLocked(_ entry: PhotoBridgeJournalEntry) throws {
+        var line = try encoder.encode(entry)
+        line.append(0x0A)
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: journalURL.path) {
+            let directory = journalURL.deletingLastPathComponent()
+            if !fm.fileExists(atPath: directory.path) {
+                try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            }
+            try line.write(to: journalURL, options: .atomic)
+        } else {
+            let handle = try FileHandle(forWritingTo: journalURL)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            try handle.write(contentsOf: line)
+        }
+        journalEntryCount += 1
+    }
+
+    private func clearJournalLocked() {
+        journalEntryCount = 0
+        if FileManager.default.fileExists(atPath: journalURL.path) {
+            try? FileManager.default.removeItem(at: journalURL)
+        }
+    }
+
+    private func persistLocked() throws {
         let directory = storageURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let data = try JSONEncoder().encode(archive)
+        if !FileManager.default.fileExists(atPath: directory.path) {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        let data = try encoder.encode(archive)
         try data.write(to: storageURL, options: .atomic)
     }
 

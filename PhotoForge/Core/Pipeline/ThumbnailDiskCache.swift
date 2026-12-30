@@ -100,6 +100,7 @@ final class ThumbnailDiskCache: @unchecked Sendable {
     private var lastTouchedByPath: [String: CFAbsoluteTime] = [:]
     private var inFlightDecodes: [String: InFlightDecode] = [:]
     private var writesSinceLastEviction = 0
+    private var knownTotalBytes: Int64?
     private var memoryWarningObserver: NSObjectProtocol?
 
     init(
@@ -264,9 +265,18 @@ final class ThumbnailDiskCache: @unchecked Sendable {
         stateLock.lock()
         keyCache.removeAll()
         lastTouchedByPath.removeAll()
+        knownTotalBytes = 0
         stateLock.unlock()
-        try? FileManager.default.removeItem(at: directoryURL)
-        try? FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        let oldDir = directoryURL
+        let tempURL = oldDir.deletingLastPathComponent().appendingPathComponent(".Thumbnails-trash-\(UUID().uuidString)")
+        let fm = FileManager.default
+        if fm.fileExists(atPath: oldDir.path) {
+            try? fm.moveItem(at: oldDir, to: tempURL)
+        }
+        try? fm.createDirectory(at: oldDir, withIntermediateDirectories: true)
+        ioQueue.async {
+            try? FileManager.default.removeItem(at: tempURL)
+        }
     }
 
     func flushPendingWrites() {
@@ -288,6 +298,9 @@ final class ThumbnailDiskCache: @unchecked Sendable {
                 total += Int64(size)
             }
         }
+        stateLock.lock()
+        knownTotalBytes = total
+        stateLock.unlock()
         return total
     }
 
@@ -310,6 +323,7 @@ final class ThumbnailDiskCache: @unchecked Sendable {
         }
 
         var items: [(url: URL, size: Int64, mtime: Date)] = []
+        items.reserveCapacity(urls.count)
         var total: Int64 = 0
         for url in urls where !url.hasDirectoryPath {
             let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
@@ -319,7 +333,12 @@ final class ThumbnailDiskCache: @unchecked Sendable {
             total += size
         }
 
-        guard total > cap else { return 0 }
+        guard total > cap else {
+            stateLock.lock()
+            knownTotalBytes = total
+            stateLock.unlock()
+            return 0
+        }
         // Evict oldest-accessed entries first until under 85% of cap
         let target = Int64(Double(cap) * 0.85)
         items.sort { $0.mtime < $1.mtime }
@@ -331,6 +350,9 @@ final class ThumbnailDiskCache: @unchecked Sendable {
                 removed += 1
             }
         }
+        stateLock.lock()
+        knownTotalBytes = total
+        stateLock.unlock()
         return removed
     }
 
@@ -381,17 +403,18 @@ final class ThumbnailDiskCache: @unchecked Sendable {
 
     private func decodeThumbnail(url: URL, maxPixel: CGFloat) -> UIImage? {
         if PhotoFileFormat.isVideo(url.lastPathComponent) {
-            return VideoToolkit.generateThumbnailSync(url: url, maxPixel: maxPixel)
+            return VideoToolkit.generateThumbnailSync(url: url, maxPixel: maxPixel, cacheInMemory: false)
         }
         let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
         guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOpts as CFDictionary) else { return nil }
 
+        // Avoid eagerly decompressing small embedded thumbnails that would be discarded for >=800px previews.
         let fastOptions: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixel,
             kCGImageSourceShouldCache: false,
-            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceShouldCacheImmediately: maxPixel < 800,
         ]
         if let fastCG = CGImageSourceCreateThumbnailAtIndex(source, 0, fastOptions as CFDictionary) {
             if maxPixel < 800 || max(fastCG.width, fastCG.height) >= Int(maxPixel * 0.5) {
@@ -415,16 +438,36 @@ final class ThumbnailDiskCache: @unchecked Sendable {
     private func writeToDisk(_ image: UIImage, diskURL: URL) {
         ioQueue.async { [weak self] in
             guard let self else { return }
-            guard let data = image.jpegData(compressionQuality: 0.82) else { return }
-            try? FileManager.default.createDirectory(at: self.directoryURL, withIntermediateDirectories: true)
-            try? data.write(to: diskURL, options: .atomic)
+            let writtenBytes: Int64 = autoreleasepool {
+                guard let data = image.jpegData(compressionQuality: 0.82) else { return 0 }
+                do {
+                    try data.write(to: diskURL, options: [])
+                    return Int64(data.count)
+                } catch {
+                    try? FileManager.default.createDirectory(at: self.directoryURL, withIntermediateDirectories: true)
+                    if (try? data.write(to: diskURL, options: [])) != nil {
+                        return Int64(data.count)
+                    }
+                    return 0
+                }
+            }
+            guard writtenBytes > 0 else { return }
 
+            let cap = max(1_048_576, self.maxBytesProvider())
             var shouldEvict = false
             self.stateLock.lock()
-            self.writesSinceLastEviction += 1
-            if self.writesSinceLastEviction >= 25 {
-                self.writesSinceLastEviction = 0
-                shouldEvict = true
+            if let existing = self.knownTotalBytes {
+                let updated = existing + writtenBytes
+                self.knownTotalBytes = updated
+                if updated > cap {
+                    shouldEvict = true
+                }
+            } else {
+                self.writesSinceLastEviction += 1
+                if self.writesSinceLastEviction >= 25 {
+                    self.writesSinceLastEviction = 0
+                    shouldEvict = true
+                }
             }
             self.stateLock.unlock()
 

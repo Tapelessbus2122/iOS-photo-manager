@@ -585,11 +585,14 @@ enum WorkflowGraphValidator {
         }
 
         var queue: [WorkflowNode] = orderedCandidates.filter { inDegree[$0.id] == 0 }
+        var queueHead = 0
         var result: [WorkflowNode] = []
+        result.reserveCapacity(nodes.count)
         let nodeMap = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, $0) })
 
-        while !queue.isEmpty {
-            let current = queue.removeFirst()
+        while queueHead < queue.count {
+            let current = queue[queueHead]
+            queueHead += 1
             result.append(current)
             for nextID in outgoing[current.id] ?? [] {
                 inDegree[nextID, default: 0] -= 1
@@ -698,15 +701,18 @@ enum WorkflowGraphValidator {
                 .max() ?? -1
             depthByID[node.id] = maxParent + 1
         }
-        var rowsByDepth: [Int: [UUID]] = [:]
+        var rowCountByDepth: [Int: Int] = [:]
+        var rowByID: [UUID: Int] = [:]
         for node in topo {
             let depth = depthByID[node.id] ?? 0
-            rowsByDepth[depth, default: []].append(node.id)
+            let row = rowCountByDepth[depth, default: 0]
+            rowByID[node.id] = row
+            rowCountByDepth[depth] = row + 1
         }
 
         return nodes.map { node in
             let depth = depthByID[node.id] ?? 0
-            let row = rowsByDepth[depth]?.firstIndex(of: node.id) ?? 0
+            let row = rowByID[node.id] ?? 0
             var copy = node
             copy.positionX = 120 + Double(depth) * 250
             copy.positionY = 120 + Double(row) * 160
@@ -714,9 +720,18 @@ enum WorkflowGraphValidator {
         }
     }
 
-    static func resolveRenameTemplate(_ pattern: String, tokens: WorkflowRenameTokens) -> String {
+    private static let renameDateLock = NSLock()
+    private static let renameDateFormatter: DateFormatter = {
         let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
         df.dateFormat = "yyyyMMdd"
+        return df
+    }()
+
+    static func resolveRenameTemplate(_ pattern: String, tokens: WorkflowRenameTokens) -> String {
+        renameDateLock.lock()
+        let dateString = renameDateFormatter.string(from: tokens.date)
+        renameDateLock.unlock()
         let seqFormat = "%0\(min(max(tokens.sequenceDigits, 1), 8))d"
         let seqString = String(format: seqFormat, max(0, tokens.sequence))
 
@@ -729,7 +744,7 @@ enum WorkflowGraphValidator {
             ("{class}", tokens.carClass),
             ("{position}", tokens.position),
             ("{camera}", tokens.camera),
-            ("{date}", df.string(from: tokens.date)),
+            ("{date}", dateString),
             ("{seq}", seqString),
             ("{orig}", tokens.originalStem),
             ("{variant}", tokens.variantLabel),

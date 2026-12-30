@@ -1,6 +1,7 @@
 import CoreImage
 import CoreML
 import CryptoKit
+import Darwin
 import Foundation
 import ImageIO
 import UIKit
@@ -627,7 +628,9 @@ final class WorkflowEngine: ObservableObject {
 
                 checkpoint.completedInputPaths.append(sourceURL.path)
                 checkpoint.processedCount += 1
-                let encodedCheckpoint = try? JSONEncoder().encode(checkpoint)
+                let isLastInput = (overallIndex + 1) >= totalInputs
+                let shouldSaveCheckpoint = isLastInput || (checkpoint.processedCount % 5 == 0)
+                let encodedCheckpoint: Data? = shouldSaveCheckpoint ? (try? JSONEncoder().encode(checkpoint)) : nil
                 await jobContext?.updateProgress(
                     Double(overallIndex + 1) / Double(totalInputs),
                     overallIndex + 1,
@@ -1737,7 +1740,20 @@ final class WorkflowEngine: ObservableObject {
                     if packet.workingURL.standardizedFileURL == sampleURL.standardizedFileURL {
                         workingPreview = basePreview
                     } else {
-                        workingPreview = await ThumbnailDiskCache.shared.loadAsync(url: packet.workingURL, maxPixel: 1200) ?? basePreview
+                        let previewURL = packet.workingURL
+                        workingPreview = await Task.detached(priority: .utility) { () -> UIImage? in
+                            let opts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+                            guard let src = CGImageSourceCreateWithURL(previewURL as CFURL, opts as CFDictionary) else {
+                                return nil
+                            }
+                            let thumbOpts: [CFString: Any] = [
+                                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                kCGImageSourceCreateThumbnailWithTransform: true,
+                                kCGImageSourceThumbnailMaxPixelSize: 1200,
+                                kCGImageSourceShouldCache: false
+                            ]
+                            return CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary).map(UIImage.init(cgImage:))
+                        }.value ?? basePreview
                     }
                     let lutCube = packet.adjustments.lutID.flatMap { CubeLUTRuntimeResolver.shared.preparedCube(for: $0) }
                     var generated: [WorkflowExportedArtifact] = []

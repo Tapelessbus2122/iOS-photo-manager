@@ -645,7 +645,7 @@ final class DenoiseQueue: ObservableObject {
         }
 
         do {
-            let output = try await Task.detached(priority: .userInitiated) { () throws -> URL in
+            let output = try await Task.detached(priority: .utility) { () throws -> URL in
                 try DenoisePipeline.process(url: source,
                                             model: model,
                                             destination: localWriteURL,
@@ -724,7 +724,7 @@ final class DenoiseQueue: ObservableObject {
                 defer { try? FileManager.default.removeItem(at: tempGradedURL) }
 
                 do {
-                    try await Task.detached(priority: .userInitiated) {
+                    try await Task.detached(priority: .utility) {
                         try PhotoAdjustmentRenderer.exportAdjustedImage(
                             from: output,
                             adjustments: gradedAdjustments,
@@ -826,7 +826,7 @@ final class DenoiseQueue: ObservableObject {
             return try LocalStore.localURL(path: folderPath, in: .external(drive))
         }
         do {
-            let deliveredName = try await Task.detached(priority: .userInitiated) { () throws -> String in
+            let deliveredName = try await Task.detached(priority: .utility) { () throws -> String in
                 let fileManager = FileManager.default
                 try fileManager.createDirectory(at: folderURL, withIntermediateDirectories: true)
                 let finalURL = Self.uniqueOutputURL(baseName: baseName, in: folderURL)

@@ -187,7 +187,7 @@ enum CubeLUTParser {
                 guard tokens.count == 2, let parsedSize = Int(tokens[1]) else {
                     throw CubeLUTError.invalidHeader("Expected integer size after LUT_3D_SIZE.")
                 }
-                guard (2...256).contains(parsedSize) else {
+                guard (2...129).contains(parsedSize) else {
                     throw CubeLUTError.unsupportedSize(parsedSize)
                 }
                 detectedKind = .lut3D

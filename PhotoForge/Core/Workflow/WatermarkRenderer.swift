@@ -245,6 +245,7 @@ enum WatermarkRenderer {
         let rendererFormat = UIGraphicsImageRendererFormat()
         rendererFormat.scale = 1
         rendererFormat.opaque = false
+        rendererFormat.preferredRange = .standard
         let renderer = UIGraphicsImageRenderer(
             size: CGSize(width: canvasWidth, height: canvasHeight),
             format: rendererFormat
