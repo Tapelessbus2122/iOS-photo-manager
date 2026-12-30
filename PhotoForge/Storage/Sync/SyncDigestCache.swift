@@ -93,11 +93,18 @@ final class SyncDigestCache: @unchecked Sendable {
         return entries.count
     }
 
-    func sha256(for url: URL) throws -> String {
+    func sha256(for url: URL, knownSize: Int64? = nil, knownModified: Date? = nil) throws -> String {
         let stdPath = url.standardizedFileURL.path
-        let attrs = try FileManager.default.attributesOfItem(atPath: stdPath)
-        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-        let modDate = attrs[.modificationDate] as? Date
+        let size: Int64
+        let modDate: Date?
+        if let knownSize {
+            size = knownSize
+            modDate = knownModified
+        } else {
+            let attrs = try FileManager.default.attributesOfItem(atPath: stdPath)
+            size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            modDate = attrs[.modificationDate] as? Date
+        }
         let modMillis = Int64(((modDate?.timeIntervalSince1970 ?? 0) * 1000).rounded())
 
         lock.lock()
@@ -153,13 +160,17 @@ final class SyncDigestCache: @unchecked Sendable {
         lock.unlock()
 
         do {
-            try FileManager.default.createDirectory(
-                at: storageURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
+            let fm = FileManager.default
+            let dir = storageURL.deletingLastPathComponent()
+            if !fm.fileExists(atPath: dir.path) {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
             let data = try JSONEncoder().encode(snapshot)
             try data.write(to: storageURL, options: .atomic)
         } catch {
+            lock.lock()
+            isDirty = true
+            lock.unlock()
             AppDiagnostics.recordError("sync.digest_cache_save_failed", error: error)
         }
     }

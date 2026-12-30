@@ -211,6 +211,7 @@ struct MotorsportBurstGroup: Identifiable {
 }
 
 enum MotorsportBurstAnalyzer {
+    private static let deviceRGBSpace = CGColorSpaceCreateDeviceRGB()
     private struct Metrics: Sendable {
         let input: MotorsportBurstInput
         let globalSharpness: Double?
@@ -457,7 +458,7 @@ enum MotorsportBurstAnalyzer {
                     height: height,
                     bitsPerComponent: 8,
                     bytesPerRow: width * bytesPerPixel,
-                    space: CGColorSpaceCreateDeviceRGB(),
+                    space: Self.deviceRGBSpace,
                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
                         | CGBitmapInfo.byteOrder32Big.rawValue
                 ) else {

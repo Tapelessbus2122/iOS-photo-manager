@@ -91,9 +91,20 @@ actor RemoteThumbnailCache {
             return nil
         }
 
-        let inFlightKey = "\(diskKey)#\(reqBucket)"
-        if let existing = inFlight[inFlightKey] {
-            return await existing.value
+        if let existing = inFlight[diskKey] {
+            if let canonicalImage = await existing.value {
+                if reqBucket < canonicalBucket {
+                    let downscaled = Self.downscaleInMemory(canonicalImage, maxPixel: CGFloat(reqBucket))
+                    if let downscaled {
+                        let cost = downscaled.cgImage.map { max(1, $0.bytesPerRow * $0.height) } ?? 1
+                        memoryCache.setObject(downscaled, forKey: memKey as NSString, cost: cost)
+                        return downscaled
+                    }
+                }
+                memoryCache.setObject(canonicalImage, forKey: memKey as NSString, cost: canonicalImage.cgImage.map { max(1, $0.bytesPerRow * $0.height) } ?? 1)
+                return canonicalImage
+            }
+            return nil
         }
 
         let task = Task<UIImage?, Never> { [weak self] in
@@ -107,10 +118,31 @@ actor RemoteThumbnailCache {
                 diskKey: diskKey
             )
         }
-        inFlight[inFlightKey] = task
+        inFlight[diskKey] = task
         let result = await task.value
-        inFlight.removeValue(forKey: inFlightKey)
+        inFlight.removeValue(forKey: diskKey)
+        if reqBucket < canonicalBucket, let result {
+            let downscaled = Self.downscaleInMemory(result, maxPixel: CGFloat(reqBucket)) ?? result
+            let cost = downscaled.cgImage.map { max(1, $0.bytesPerRow * $0.height) } ?? 1
+            memoryCache.setObject(downscaled, forKey: memKey as NSString, cost: cost)
+            return downscaled
+        }
         return result
+    }
+
+    private static func downscaleInMemory(_ image: UIImage, maxPixel: CGFloat) -> UIImage? {
+        guard let cg = image.cgImage else { return image }
+        let maxEdge = CGFloat(max(cg.width, cg.height))
+        guard maxEdge > maxPixel, maxEdge > 0 else { return image }
+        let scale = maxPixel / maxEdge
+        let targetW = max(1, Int((CGFloat(cg.width) * scale).rounded()))
+        let targetH = max(1, Int((CGFloat(cg.height) * scale).rounded()))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.preferredRange = .standard
+        return UIGraphicsImageRenderer(size: CGSize(width: targetW, height: targetH), format: format).image { _ in
+            image.draw(in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+        }
     }
 
     func clearCache() {
@@ -174,29 +206,18 @@ actor RemoteThumbnailCache {
                 let canonicalImage = UIImage(cgImage: canonicalCG)
                 var wroteDisk = false
                 if let jpeg = canonicalImage.jpegData(compressionQuality: 0.78) {
-                    try? FileManager.default.createDirectory(at: diskDir, withIntermediateDirectories: true)
-                    try? jpeg.write(to: diskFileURL, options: .atomic)
-                    wroteDisk = true
-                }
-
-                if requestedPixel < canonicalPixel,
-                   let diskSrc = CGImageSourceCreateWithURL(diskFileURL as CFURL, sourceOpts as CFDictionary) {
-                    let subOpts: [CFString: Any] = [
-                        kCGImageSourceCreateThumbnailFromImageAlways: true,
-                        kCGImageSourceCreateThumbnailWithTransform: true,
-                        kCGImageSourceThumbnailMaxPixelSize: requestedPixel,
-                        kCGImageSourceShouldCache: false,
-                        kCGImageSourceShouldCacheImmediately: true,
-                    ]
-                    if let smallerCG = CGImageSourceCreateThumbnailAtIndex(diskSrc, 0, subOpts as CFDictionary) {
-                        return (UIImage(cgImage: smallerCG), max(1, smallerCG.bytesPerRow * smallerCG.height), wroteDisk)
+                    let fm = FileManager.default
+                    if !fm.fileExists(atPath: diskDir.path) {
+                        try? fm.createDirectory(at: diskDir, withIntermediateDirectories: true)
                     }
+                    try? jpeg.write(to: diskFileURL, options: [])
+                    wroteDisk = true
                 }
                 return (canonicalImage, max(1, canonicalCG.bytesPerRow * canonicalCG.height), wroteDisk)
             }.value
 
             guard let (image, cost, wroteDisk) = rendered else { return nil }
-            memoryCache.setObject(image, forKey: memKey as NSString, cost: cost)
+            memoryCache.setObject(image, forKey: diskKey as NSString, cost: cost)
             if wroteDisk {
                 recordDiskWriteAndEvictIfNeeded()
             }

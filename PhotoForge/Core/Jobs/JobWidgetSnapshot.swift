@@ -117,10 +117,10 @@ enum JobWidgetSnapshotStore {
         }
     }
 
-    private static func contentMatches(_ lhs: JobWidgetSnapshot, _ rhs: JobWidgetSnapshot) -> Bool {
+    static func contentMatches(_ lhs: JobWidgetSnapshot, _ rhs: JobWidgetSnapshot) -> Bool {
         lhs.activeJobTitle == rhs.activeJobTitle
             && lhs.activeJobSubtitle == rhs.activeJobSubtitle
-            && abs((lhs.activeJobProgress ?? -1) - (rhs.activeJobProgress ?? -1)) < 0.005
+            && abs(lhs.activeJobProgress - rhs.activeJobProgress) < 0.005
             && lhs.runningCount == rhs.runningCount
             && lhs.queuedCount == rhs.queuedCount
             && lhs.interruptedCount == rhs.interruptedCount
