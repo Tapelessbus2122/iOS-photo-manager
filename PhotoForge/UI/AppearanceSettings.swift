@@ -150,9 +150,22 @@ final class AppearanceSettings: ObservableObject {
                     guard let self, self.backgroundImageURL == imageURL else { return }
                     self.backgroundImage = image
                     self.renderedBackgroundImage = blurred
+                    if self.backgroundBlur != initialBlur {
+                        self.scheduleBlurredBackgroundRender(blur: self.backgroundBlur)
+                    }
                 }
             }
         }
+    }
+
+    init(ephemeralBackgroundImage: UIImage?, blur: Double = 0) {
+        themePreset = .carbon
+        customAccentHex = nil
+        backgroundOpacity = 0.85
+        backgroundBlur = min(max(blur, 0), 16)
+        backgroundImageURL = nil
+        backgroundImage = ephemeralBackgroundImage
+        renderedBackgroundImage = ephemeralBackgroundImage
     }
 
     var hasCustomAccent: Bool { customAccentHex != nil }
@@ -211,7 +224,7 @@ final class AppearanceSettings: ObservableObject {
         backgroundImageURL = url
         backgroundImage = image
         let currentBlur = backgroundBlur
-        renderedBackgroundImage = currentBlur <= 0.1 ? image : renderedBackgroundImage
+        renderedBackgroundImage = image
         scheduleBlurredBackgroundRender(blur: currentBlur)
     }
 
@@ -270,7 +283,7 @@ final class AppearanceSettings: ObservableObject {
         guard let outputCG = blurCIContext.createCGImage(blurred, from: extent) else {
             return image
         }
-        return UIImage(cgImage: outputCG)
+        return UIImage(cgImage: outputCG, scale: 1, orientation: image.imageOrientation)
     }
 
     private static var backgroundURL: URL {
@@ -318,17 +331,22 @@ struct AppAppearanceBackground: View {
     @ObservedObject var appearance: AppearanceSettings
 
     var body: some View {
-        ZStack {
-            appearance.themePreset.background
-            if let image = appearance.renderedBackgroundImage ?? appearance.backgroundImage {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .opacity(appearance.backgroundOpacity)
-                    .clipped()
-                appearance.themePreset.background.opacity(0.48)
+        GeometryReader { geometry in
+            ZStack {
+                appearance.themePreset.background
+                if let image = appearance.renderedBackgroundImage ?? appearance.backgroundImage {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geometry.size.width, height: geometry.size.height)
+                        .clipped()
+                        .opacity(appearance.backgroundOpacity)
+                    appearance.themePreset.background.opacity(0.48)
+                }
             }
+            .frame(width: geometry.size.width, height: geometry.size.height)
         }
+        .allowsHitTesting(false)
         .ignoresSafeArea()
     }
 }

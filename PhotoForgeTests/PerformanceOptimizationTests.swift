@@ -5,6 +5,7 @@ import CoreImage
 import CoreLocation
 import Foundation
 import ImageIO
+import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
 import XCTest
@@ -1077,5 +1078,37 @@ final class PerformanceOptimizationTests: XCTestCase {
         var s3 = s1
         s3.activeJobProgress = 0.45
         XCTAssertFalse(JobWidgetSnapshotStore.contentMatches(s1, s3))
+    }
+
+    @MainActor
+    func testAppAppearanceBackgroundDoesNotExpandContainerWithWidePhoto() {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let wideImage = UIGraphicsImageRenderer(size: CGSize(width: 1200, height: 600), format: format).image { ctx in
+            UIColor.systemBlue.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 1200, height: 600))
+        }
+        let tallImage = UIGraphicsImageRenderer(size: CGSize(width: 600, height: 1200), format: format).image { ctx in
+            UIColor.systemGreen.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 600, height: 1200))
+        }
+
+        let wideSettings = AppearanceSettings(ephemeralBackgroundImage: wideImage, blur: 0)
+        let portraitHost = UIHostingController(rootView: ZStack {
+            AppAppearanceBackground(appearance: wideSettings)
+            Color.clear
+        })
+        let portraitSize = portraitHost.sizeThatFits(in: CGSize(width: 393, height: 852))
+        XCTAssertLessThanOrEqual(portraitSize.width, 393.5, "Wide background photo must not expand container width")
+        XCTAssertLessThanOrEqual(portraitSize.height, 852.5, "Wide background photo must not expand container height")
+
+        let tallSettings = AppearanceSettings(ephemeralBackgroundImage: tallImage, blur: 0)
+        let landscapeHost = UIHostingController(rootView: ZStack {
+            AppAppearanceBackground(appearance: tallSettings)
+            Color.clear
+        })
+        let landscapeSize = landscapeHost.sizeThatFits(in: CGSize(width: 852, height: 393))
+        XCTAssertLessThanOrEqual(landscapeSize.width, 852.5, "Tall background photo must not expand container width")
+        XCTAssertLessThanOrEqual(landscapeSize.height, 393.5, "Tall background photo must not expand container height")
     }
 }
