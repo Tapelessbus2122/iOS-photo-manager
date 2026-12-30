@@ -19,7 +19,7 @@ permissions:
   actions: read
 
 env:
-  VERSION: "2.1.1"
+  VERSION: "2.3.0"
 
 jobs:
   check:
@@ -346,6 +346,14 @@ jobs:
             Unsigned iOS build of PhotoForge — RAW denoising with RawForge's TreeNet models, 16-bit linear DNG export, a motorsport event and session workflow, incremental backup, and external SSD / SMB / FTP / SFTP / WebDAV file management.
 
             **Install:** the IPA is not code signed. Sideload it with AltStore, Sideloadly or Xcode using your own Apple ID, or sign it with your team before installing. In LiveContainer, turn on "Fix File Picker" (and leave "(Legacy) Fix File Picker" off) in PhotoForge's settings so external drives can be added.
+
+            **What's new in v2.3.0**
+            - **5-Phase Performance & Battery Optimization (61 Swift files):**
+              - *Battery, Thermal & Radio:* Event-driven `NSCondition` denoise pause gate (no 0.25s `Thread.sleep`), `.never` idle widget refresh policy with deduplicated/debounced snapshots, `WorkBox` retention fix & throttled Live Activity subtitles, pre-blurred downscaled custom backgrounds (removing live full-screen SwiftUI blur), off-main `AVCaptureSession` setup with guarded torch & background pause/resume, KVO FTP connect start, `0x0A` newline scan & 512 KB coalesced FTP Live Ingest writes, cancelled peer-sync connect timeouts, shared `URLSession` + cancelled RPC timeouts in OpenClaw, and FTP gating/error backoff in Android Preview auto-refresh.
+              - *Pipeline, Memory & Disk I/O:* Unlink-after-`mmap` with `F_NOCACHE` and separable 1D grid weights (~192 MB lower peak on 48 MP), direct `writeJPEGRepresentation`/`writeHEIFRepresentation` streaming exports, memory-warning `CIContext` cache clearing, 3D LUT size cap at `129`, running byte counter + async clear in thumbnail cache (no double video caching), coalesced DNG preamble + cancel checks, throttled workflow checkpoints & dry-run cache bypass, `.standard` watermark range, `.utility` denoise batch priority, `FileDigest` reuse with `F_NOCACHE`, and O(1) append-only JSONL Photo Bridge receipt journal.
+              - *Startup, Main-Thread & SwiftUI:* Deferred `SigningIdentity` & singleton warmups, buffered `FileHandle` + `os.Logger` diagnostics, combined 2-regex `stripThinking`, backgrounded `OpenClawManager`/`GearPlannerStore` persistence, single-pass HTTP header parsing (including chunked), 512px off-main `run_pan_check`, cached date/byte/number formatters, pre-tokenized gear search, zero-copy UTF-8 gear UUID hashing, folder-batched `deletePhotos` cleanup, pure `timeIntervalSince1970` solar math, memoized coverage/solar/attachment views, 2 Hz video time observer with relaxed scrub seeking, and 1 Hz Bulb timer.
+              - *Sync & Throughput:* Sliding-window `TaskGroup` SFTP downloads with 512 KB coalesced writes, stack-allocated crypto nonces with `reserveCapacity` and 512 KB receive cap, `diskKey`-deduplicated remote thumbnail downloads with in-memory downscaling, zero-copy `Substring` TSV parsing, and hoisted `CGColorSpace` constants.
+            - **OpenClaw Expansion (22 → 29 Tools), Hands-Off Preset & Proactive Event Pings:** Added `analyze_and_pick_bursts`, `run_car_number_ocr`, `manage_entry_list`, `get_session_analytics`, `search_race_circuits`, `get_sun_and_light_plan`, and `calculate_optics_and_panning`, a one-tap **Hands-Off** permission preset, and configurable proactive event pings (205 passing unit tests).
 
             **What's new in v2.1.1**
             - **Tailscale Funnel / `wss://` Fix:** Resolves `*.ts.net` hosts and explicit `wss://` / `https://` URLs with default port `18789` to standard port **443** (omitting `:18789` and `:443` from the WebSocket URL), preserves URL paths (e.g. `/openclaw`), auto-switches `18789 → 443` when enabling TLS on a `*.ts.net` host, and displays a live **Resolved URL** preview row in the OpenClaw Connection tab.
