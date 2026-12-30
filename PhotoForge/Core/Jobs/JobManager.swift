@@ -268,19 +268,23 @@ final class JobManager: ObservableObject {
             updated.checkpointData = checkpointData
         }
 
+        let isTerminalOrEndpoint = clamped <= 0.001 || clamped >= 0.999
         let discreteChanged = updated.completedItems != existing.completedItems
             || updated.totalItems != existing.totalItems
             || updated.subtitle != existing.subtitle
             || updated.isBackgroundComputeFallbackActive != existing.isBackgroundComputeFallbackActive
-            || checkpointData != nil
-            || clamped <= 0.001
-            || clamped >= 0.999
 
         let now = CFAbsoluteTimeGetCurrent()
         let lastPublished = lastProgressPublishAt[jobID] ?? 0
+        let elapsed = now - lastPublished
         let progressDelta = abs(clamped - existing.progress)
 
-        guard discreteChanged || (now - lastPublished) >= 0.20 || progressDelta >= 0.02 else {
+        let shouldPublish = isTerminalOrEndpoint
+            || checkpointData != nil
+            || (elapsed >= 0.15 && (discreteChanged || progressDelta >= 0.02))
+            || elapsed >= 0.25
+
+        guard shouldPublish else {
             return
         }
 
@@ -291,13 +295,13 @@ final class JobManager: ObservableObject {
         lastProgressPublishAt[jobID] = now
         records[index] = updated
         if checkpointData != nil {
-            store.save(records)
+            store.saveAsync(records)
         }
         handles[jobID]?.reportProgress(
             fraction: updated.progress,
             subtitle: updated.subtitle
         )
-        if checkpointData != nil || clamped >= 0.999 || (now - lastLiveActivitySyncAt) >= 1.5 {
+        if clamped >= 0.999 || (now - lastLiveActivitySyncAt) >= 1.5 {
             refreshLiveActivity(reloadWidgetTimelines: false)
         }
     }
@@ -340,7 +344,7 @@ final class JobManager: ObservableObject {
                     persistAndRefresh()
                 }
             }
-            await waitForPauseConditionOrTimeout(timeoutSeconds: 15.0)
+            await waitForPauseConditionOrTimeout(timeoutSeconds: 60.0)
         }
     }
 
@@ -398,7 +402,7 @@ final class JobManager: ObservableObject {
     // MARK: - Controls
 
     func cancel(jobID: UUID) {
-        handles[jobID]?.markCancelled()
+        handles.removeValue(forKey: jobID)?.markCancelled()
         runningTasks[jobID]?.cancel()
         runningTasks.removeValue(forKey: jobID)
         executors.removeValue(forKey: jobID)
@@ -610,6 +614,7 @@ final class JobManager: ObservableObject {
             case .finished(let subtitle):
                 updated.state = .finished
                 updated.progress = 1.0
+                updated.checkpointData = nil
                 if let subtitle {
                     updated.subtitle = subtitle
                 }
@@ -624,6 +629,7 @@ final class JobManager: ObservableObject {
                 updated.finishedAt = Date()
             case .cancelled:
                 updated.state = .cancelled
+                updated.checkpointData = nil
                 updated.finishedAt = Date()
             case .interrupted:
                 updated.state = .interrupted
@@ -641,7 +647,7 @@ final class JobManager: ObservableObject {
     }
 
     private func persistAndRefresh() {
-        store.save(records)
+        store.saveAsync(records)
         refreshLiveActivity(reloadWidgetTimelines: true)
     }
 

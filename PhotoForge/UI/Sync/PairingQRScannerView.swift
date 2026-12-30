@@ -136,12 +136,58 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
     private let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "com.tapelessbus.photoforge.qr-scanner")
     private var previewLayer: AVCaptureVideoPreviewLayer?
+    private var captureDevice: AVCaptureDevice?
+    private var lastRequestedTorch: Bool?
+    private var isConfigured = false
+    private var isViewVisible = false
     private var hasDeliveredCode = false
+    private var backgroundObserver: NSObjectProtocol?
+    private var foregroundObserver: NSObjectProtocol?
+
+    deinit {
+        if let backgroundObserver {
+            NotificationCenter.default.removeObserver(backgroundObserver)
+        }
+        if let foregroundObserver {
+            NotificationCenter.default.removeObserver(foregroundObserver)
+        }
+        let session = self.session
+        sessionQueue.async {
+            if session.isRunning {
+                session.stopRunning()
+            }
+        }
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
-        configureSession()
+
+        let layer = AVCaptureVideoPreviewLayer(session: session)
+        layer.videoGravity = .resizeAspectFill
+        layer.frame = view.bounds
+        view.layer.addSublayer(layer)
+        self.previewLayer = layer
+
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.pauseSession()
+        }
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, self.isViewVisible, !self.hasDeliveredCode else { return }
+            self.startSessionIfNeeded()
+        }
+
+        sessionQueue.async { [weak self] in
+            self?.configureSessionOnQueue()
+        }
     }
 
     override func viewDidLayoutSubviews() {
@@ -151,60 +197,97 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        isViewVisible = true
         hasDeliveredCode = false
-        sessionQueue.async { [weak self] in
-            guard let self, !self.session.isRunning else { return }
-            self.session.startRunning()
-        }
+        startSessionIfNeeded()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        isViewVisible = false
         setTorch(enabled: false)
+        pauseSession()
+    }
+
+    private func startSessionIfNeeded() {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            if !self.isConfigured {
+                self.configureSessionOnQueue()
+            }
+            guard self.isConfigured, !self.session.isRunning else { return }
+            self.session.startRunning()
+        }
+    }
+
+    private func pauseSession() {
         sessionQueue.async { [weak self] in
             guard let self, self.session.isRunning else { return }
             self.session.stopRunning()
         }
     }
 
-    private func configureSession() {
+    private func configureSessionOnQueue() {
+        guard !isConfigured else { return }
         guard let device = AVCaptureDevice.default(for: .video) else {
-            onError?("No camera is available on this device. Paste the pairing payload instead.")
+            DispatchQueue.main.async { [weak self] in
+                self?.onError?("No camera is available on this device. Paste the pairing payload instead.")
+            }
             return
         }
 
         do {
+            session.beginConfiguration()
+            defer { session.commitConfiguration() }
+
             let input = try AVCaptureDeviceInput(device: device)
             guard session.canAddInput(input) else {
-                onError?("Could not open camera input.")
+                DispatchQueue.main.async { [weak self] in
+                    self?.onError?("Could not open camera input.")
+                }
                 return
             }
             session.addInput(input)
 
             let output = AVCaptureMetadataOutput()
             guard session.canAddOutput(output) else {
-                onError?("Could not configure QR metadata scanner.")
+                DispatchQueue.main.async { [weak self] in
+                    self?.onError?("Could not configure QR metadata scanner.")
+                }
                 return
             }
             session.addOutput(output)
             output.setMetadataObjectsDelegate(self, queue: .main)
             output.metadataObjectTypes = [.qr]
 
-            let layer = AVCaptureVideoPreviewLayer(session: session)
-            layer.videoGravity = .resizeAspectFill
-            layer.frame = view.bounds
-            view.layer.addSublayer(layer)
-            self.previewLayer = layer
+            self.captureDevice = device
+            self.isConfigured = true
         } catch {
-            onError?(error.localizedDescription)
+            let message = error.localizedDescription
+            DispatchQueue.main.async { [weak self] in
+                self?.onError?(message)
+            }
         }
     }
 
     func setTorch(enabled: Bool) {
-        guard let device = AVCaptureDevice.default(for: .video), device.hasTorch else { return }
-        try? device.lockForConfiguration()
-        device.torchMode = enabled ? .on : .off
-        device.unlockForConfiguration()
+        guard lastRequestedTorch != enabled else { return }
+        lastRequestedTorch = enabled
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            let device = self.captureDevice ?? AVCaptureDevice.default(for: .video)
+            self.captureDevice = device
+            guard let device, device.hasTorch else { return }
+            let targetMode: AVCaptureDevice.TorchMode = enabled ? .on : .off
+            guard device.torchMode != targetMode else { return }
+            do {
+                try device.lockForConfiguration()
+                device.torchMode = targetMode
+                device.unlockForConfiguration()
+            } catch {
+                // Ignore transient torch lock errors
+            }
+        }
     }
 
     func metadataOutput(

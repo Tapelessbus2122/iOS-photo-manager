@@ -161,7 +161,7 @@ final class ConditionMonitor: ObservableObject {
 
         for name in names {
             let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
-                Task { @MainActor in
+                MainActor.assumeIsolated {
                     guard let self else { return }
                     var backgroundChanged = false
                     if note.name == UIApplication.didEnterBackgroundNotification {
@@ -170,7 +170,11 @@ final class ConditionMonitor: ObservableObject {
                             backgroundChanged = true
                         }
                         AppRuntimeState.shared.isBackgrounded = true
+                        if self.conditionWaiters.isEmpty {
+                            UIDevice.current.isBatteryMonitoringEnabled = false
+                        }
                     } else if note.name == UIApplication.willEnterForegroundNotification {
+                        UIDevice.current.isBatteryMonitoringEnabled = true
                         if self.isBackgrounded {
                             self.isBackgrounded = false
                             backgroundChanged = true

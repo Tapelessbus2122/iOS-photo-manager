@@ -72,17 +72,27 @@ enum JobWidgetSnapshotStore {
 
     private static let stateLock = NSLock()
     private static let writeQueue = DispatchQueue(label: "com.tapelessbus.photoforge.widget-snapshot", qos: .utility)
+    private static let decoder: JSONDecoder = {
+        let d = JSONDecoder()
+        d.dateDecodingStrategy = .iso8601
+        return d
+    }()
+    private static let encoder: JSONEncoder = {
+        let e = JSONEncoder()
+        e.dateEncodingStrategy = .iso8601
+        return e
+    }()
     private static var pendingSnapshot: JobWidgetSnapshot?
     private static var pendingReloadTimelines = false
     private static var isWriteScheduled = false
+    private static var lastWrittenSnapshot: JobWidgetSnapshot?
+    private static var lastTimelineReloadAt: CFAbsoluteTime = 0
 
     static func read() -> JobWidgetSnapshot? {
         guard let url = cachedContainerSnapshotURL,
               let data = try? Data(contentsOf: url) else {
             return nil
         }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
         return try? decoder.decode(JobWidgetSnapshot.self, from: data)
     }
 
@@ -107,6 +117,18 @@ enum JobWidgetSnapshotStore {
         }
     }
 
+    private static func contentMatches(_ lhs: JobWidgetSnapshot, _ rhs: JobWidgetSnapshot) -> Bool {
+        lhs.activeJobTitle == rhs.activeJobTitle
+            && lhs.activeJobSubtitle == rhs.activeJobSubtitle
+            && abs((lhs.activeJobProgress ?? -1) - (rhs.activeJobProgress ?? -1)) < 0.005
+            && lhs.runningCount == rhs.runningCount
+            && lhs.queuedCount == rhs.queuedCount
+            && lhs.interruptedCount == rhs.interruptedCount
+            && lhs.lastBackupSummary == rhs.lastBackupSummary
+            && lhs.lastBackupAt == rhs.lastBackupAt
+            && lhs.lastSyncAt == rhs.lastSyncAt
+    }
+
     private static func flushPendingWrite() {
         while true {
             let nextSnapshot: JobWidgetSnapshot?
@@ -123,16 +145,26 @@ enum JobWidgetSnapshotStore {
             }
             stateLock.unlock()
 
+            var wroteChange = false
             if let snapshot = nextSnapshot, let url = cachedContainerSnapshotURL {
-                let encoder = JSONEncoder()
-                encoder.dateEncodingStrategy = .iso8601
-                if let data = try? encoder.encode(snapshot) {
-                    try? data.write(to: url, options: .atomic)
+                let isSame = lastWrittenSnapshot.map { contentMatches($0, snapshot) } ?? false
+                if !isSame {
+                    if let data = try? encoder.encode(snapshot) {
+                        if (try? data.write(to: url, options: .atomic)) != nil {
+                            lastWrittenSnapshot = snapshot
+                            wroteChange = true
+                        }
+                    }
                 }
             }
             #if canImport(WidgetKit)
-            if shouldReload {
-                WidgetCenter.shared.reloadAllTimelines()
+            if shouldReload && wroteChange {
+                let now = CFAbsoluteTimeGetCurrent()
+                let isIdle = (nextSnapshot?.runningCount ?? 0) == 0
+                if isIdle || (now - lastTimelineReloadAt) >= 3.0 {
+                    lastTimelineReloadAt = now
+                    WidgetCenter.shared.reloadAllTimelines()
+                }
             }
             #endif
         }

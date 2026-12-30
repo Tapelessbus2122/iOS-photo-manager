@@ -180,11 +180,9 @@ final class TiledDenoiser {
             let top = rowIndex * step
             let ciY = height - top - tile
             for columnIndex in 0..<cols {
-                while pauseGate?() == true {
-                    if isCancelled() { throw DenoiseError.cancelled }
-                    Thread.sleep(forTimeInterval: 0.25)
+                if !AppRuntimeState.shared.waitWhilePaused(pauseGate: pauseGate, isCancelled: isCancelled) {
+                    throw DenoiseError.cancelled
                 }
-                if isCancelled() { throw DenoiseError.cancelled }
 
                 autoreleasepool {
                     let left = columnIndex * step

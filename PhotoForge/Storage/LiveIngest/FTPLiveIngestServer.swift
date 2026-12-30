@@ -306,9 +306,10 @@ private actor FTPLiveSessionConnection {
                     }
                 }
                 readBuffer.append(chunk)
-                while let range = readBuffer.range(of: Data("\n".utf8)) {
-                    let lineData = readBuffer.subdata(in: readBuffer.startIndex..<range.upperBound)
-                    readBuffer.removeSubrange(readBuffer.startIndex..<range.upperBound)
+                while let newlineIndex = readBuffer.firstIndex(of: 0x0A) {
+                    let upperBound = readBuffer.index(after: newlineIndex)
+                    let lineData = readBuffer.subdata(in: readBuffer.startIndex..<upperBound)
+                    readBuffer.removeSubrange(readBuffer.startIndex..<upperBound)
                     if let line = String(data: lineData, encoding: .utf8) {
                         await handleCommandLine(line)
                     }
@@ -648,6 +649,9 @@ private actor FTPLiveSessionConnection {
         computeSHA256: Bool = false
     ) async throws -> String? {
         var hasher: SHA256? = computeSHA256 ? SHA256() : nil
+        let flushThreshold = 512 * 1024
+        var writeBuffer = Data()
+        writeBuffer.reserveCapacity(flushThreshold)
         while true {
             let (chunk, isComplete) = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<(Data?, Bool), Error>) in
                 dataConn.receive(minimumIncompleteLength: 1, maximumLength: 131_072) { data, _, complete, error in
@@ -659,12 +663,19 @@ private actor FTPLiveSessionConnection {
                 }
             }
             if let chunk, !chunk.isEmpty {
-                try fileHandle.write(contentsOf: chunk)
+                writeBuffer.append(chunk)
                 hasher?.update(data: chunk)
+                if writeBuffer.count >= flushThreshold {
+                    try fileHandle.write(contentsOf: writeBuffer)
+                    writeBuffer.removeAll(keepingCapacity: true)
+                }
             }
             if isComplete {
                 break
             }
+        }
+        if !writeBuffer.isEmpty {
+            try fileHandle.write(contentsOf: writeBuffer)
         }
         return hasher?.finalize().map { String(format: "%02x", $0) }.joined()
     }
@@ -957,7 +968,8 @@ final class FTPLiveIngestManager: ObservableObject {
                         nil
                     )
                 }
-                await sleepOrStop(seconds: min(15, max(1, totalSeconds - elapsed)))
+                let secondsToNextMinute = 60 - (elapsed % 60)
+                await sleepOrStop(seconds: min(max(1, secondsToNextMinute), max(1, totalSeconds - elapsed)))
             }
 
             resumeStopWakeWaiter()

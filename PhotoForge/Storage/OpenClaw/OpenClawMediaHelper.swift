@@ -53,9 +53,19 @@ enum OpenClawMediaHelper {
 
         var edge = clampedEdge
         var currentQuality = clampedQuality
+        var cachedEdge = -1
+        var cachedCGImage: CGImage?
         for _ in 0..<6 {
-            let resized = resize(image: image, maxLongEdge: edge)
-            guard let cgImage = resized.cgImage else { return nil }
+            let cgImage: CGImage
+            if cachedEdge == edge, let existing = cachedCGImage {
+                cgImage = existing
+            } else {
+                let resized = resize(image: image, maxLongEdge: edge)
+                guard let rendered = resized.cgImage else { return nil }
+                cachedEdge = edge
+                cachedCGImage = rendered
+                cgImage = rendered
+            }
             if let data = encodeJPEG(cgImage: cgImage, metadata: [:], quality: currentQuality, stripGPS: stripGPS),
                data.count <= targetLimit {
                 return EncodedJPEG(
@@ -136,7 +146,8 @@ enum OpenClawMediaHelper {
     }
 
     static func containsGPSMetadata(in data: Data) -> Bool {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary),
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
             return false
         }
@@ -161,15 +172,25 @@ enum OpenClawMediaHelper {
         var currentQuality = min(0.95, max(0.35, quality))
         let targetLimit = max(32_768, maxDecodedBytes)
 
+        var cachedEdge = -1
+        var cachedCGImage: CGImage?
         for _ in 0..<6 {
-            let thumbOptions: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: edge,
-                kCGImageSourceShouldCacheImmediately: false
-            ]
-            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
-                return nil
+            let cgImage: CGImage
+            if cachedEdge == edge, let existing = cachedCGImage {
+                cgImage = existing
+            } else {
+                let thumbOptions: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: edge,
+                    kCGImageSourceShouldCacheImmediately: false
+                ]
+                guard let rendered = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
+                    return nil
+                }
+                cachedEdge = edge
+                cachedCGImage = rendered
+                cgImage = rendered
             }
             if let data = encodeJPEG(cgImage: cgImage, metadata: metadata, quality: currentQuality, stripGPS: stripGPS),
                data.count <= targetLimit {

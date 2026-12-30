@@ -323,23 +323,72 @@ final class BackgroundJobStore {
         }
     }
 
+    private let saveQueue = DispatchQueue(label: "com.tapelessbus.photoforge.job-store", qos: .utility)
+    private let saveLock = NSLock()
+    private var pendingSave: [BackgroundJobRecord]?
+    private var isSaveScheduled = false
+    private static let isoDecoder: JSONDecoder = {
+        let d = JSONDecoder()
+        d.dateDecodingStrategy = .iso8601
+        return d
+    }()
+    private static let fallbackDecoder = JSONDecoder()
+    private static let isoEncoder: JSONEncoder = {
+        let e = JSONEncoder()
+        e.dateEncodingStrategy = .iso8601
+        return e
+    }()
+
     func load() -> [BackgroundJobRecord] {
         guard let data = try? Data(contentsOf: storageURL) else { return [] }
-        let isoDecoder = JSONDecoder()
-        isoDecoder.dateDecodingStrategy = .iso8601
-        if let decoded = try? isoDecoder.decode([BackgroundJobRecord].self, from: data) {
+        if let decoded = try? Self.isoDecoder.decode([BackgroundJobRecord].self, from: data) {
             return decoded
         }
-        return (try? JSONDecoder().decode([BackgroundJobRecord].self, from: data)) ?? []
+        return (try? Self.fallbackDecoder.decode([BackgroundJobRecord].self, from: data)) ?? []
     }
 
     func save(_ records: [BackgroundJobRecord]) {
         let trimmed = trimRecent(records)
+        writeSynchronously(trimmed)
+    }
+
+    func saveAsync(_ records: [BackgroundJobRecord]) {
+        let trimmed = trimRecent(records)
+        let shouldSchedule: Bool
+        saveLock.lock()
+        pendingSave = trimmed
+        if !isSaveScheduled {
+            isSaveScheduled = true
+            shouldSchedule = true
+        } else {
+            shouldSchedule = false
+        }
+        saveLock.unlock()
+        guard shouldSchedule else { return }
+        saveQueue.async { [weak self] in
+            guard let self else { return }
+            while true {
+                self.saveLock.lock()
+                let next = self.pendingSave
+                self.pendingSave = nil
+                guard let batch = next else {
+                    self.isSaveScheduled = false
+                    self.saveLock.unlock()
+                    return
+                }
+                self.saveLock.unlock()
+                self.writeSynchronously(batch)
+            }
+        }
+    }
+
+    private func writeSynchronously(_ trimmed: [BackgroundJobRecord]) {
         do {
-            try FileManager.default.createDirectory(at: storageURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            let data = try encoder.encode(trimmed)
+            let dir = storageURL.deletingLastPathComponent()
+            if !FileManager.default.fileExists(atPath: dir.path) {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            let data = try Self.isoEncoder.encode(trimmed)
             try data.write(to: storageURL, options: .atomic)
         } catch {
             AppDiagnostics.recordError("jobs.store_save_failed", error: error)

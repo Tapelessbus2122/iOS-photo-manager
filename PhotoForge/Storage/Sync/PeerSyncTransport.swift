@@ -593,18 +593,27 @@ final class PeerSyncTransport: ObservableObject {
         let queue = Self.networkQueue
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let once = PeerOnceFlag()
+            let timeoutWork = DispatchWorkItem {
+                if once.tryFire() {
+                    conn.cancel()
+                    cont.resume(throwing: RemoteError.protocolError("Timed out connecting to peer on local network."))
+                }
+            }
             conn.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
                     if once.tryFire() {
+                        timeoutWork.cancel()
                         cont.resume()
                     }
                 case .failed(let err):
                     if once.tryFire() {
+                        timeoutWork.cancel()
                         cont.resume(throwing: err)
                     }
                 case .cancelled:
                     if once.tryFire() {
+                        timeoutWork.cancel()
                         cont.resume(throwing: CancellationError())
                     }
                 default:
@@ -612,12 +621,7 @@ final class PeerSyncTransport: ObservableObject {
                 }
             }
             conn.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + max(1.0, timeoutSeconds)) {
-                if once.tryFire() {
-                    conn.cancel()
-                    cont.resume(throwing: RemoteError.protocolError("Timed out connecting to peer on local network."))
-                }
-            }
+            queue.asyncAfter(deadline: .now() + max(1.0, timeoutSeconds), execute: timeoutWork)
         }
     }
 

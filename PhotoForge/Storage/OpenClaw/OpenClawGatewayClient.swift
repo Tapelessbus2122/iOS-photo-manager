@@ -10,21 +10,24 @@ protocol OpenClawWebSocketTransport: AnyObject, Sendable {
 }
 
 final class URLSessionWebSocketTransport: NSObject, OpenClawWebSocketTransport, @unchecked Sendable {
-    private let lock = NSLock()
-    private var session: URLSession?
-    private var task: URLSessionWebSocketTask?
-
-    func connect(url: URL) async throws {
+    private static let sharedSession: URLSession = {
         let config = URLSessionConfiguration.default
         config.waitsForConnectivity = false
         config.timeoutIntervalForRequest = 20
-        let urlSession = URLSession(configuration: config)
-        let wsTask = urlSession.webSocketTask(with: url)
+        return URLSession(configuration: config)
+    }()
+
+    private let lock = NSLock()
+    private var task: URLSessionWebSocketTask?
+
+    func connect(url: URL) async throws {
+        let wsTask = Self.sharedSession.webSocketTask(with: url)
         wsTask.maximumMessageSize = 32 * 1024 * 1024
         lock.lock()
-        self.session = urlSession
+        let previous = self.task
         self.task = wsTask
         lock.unlock()
+        previous?.cancel(with: .normalClosure, reason: nil)
         wsTask.resume()
     }
 
@@ -68,12 +71,9 @@ final class URLSessionWebSocketTransport: NSObject, OpenClawWebSocketTransport, 
     func close(code: URLSessionWebSocketTask.CloseCode, reason: String?) {
         lock.lock()
         let wsTask = self.task
-        let urlSession = self.session
         self.task = nil
-        self.session = nil
         lock.unlock()
         wsTask?.cancel(with: code, reason: reason.flatMap { $0.data(using: .utf8) })
-        urlSession?.invalidateAndCancel()
     }
 
     private func currentTask() -> URLSessionWebSocketTask? {
@@ -169,6 +169,7 @@ actor OpenClawGatewayClient {
     private var watchdogTask: Task<Void, Never>?
     private var challengeTimeoutTask: Task<Void, Never>?
     private var pending: [String: CheckedContinuation<OpenClawJSONValue, Error>] = [:]
+    private var pendingTimeouts: [String: Task<Void, Never>] = [:]
     private var challengeContinuation: CheckedContinuation<ChallengePayload, Error>?
     private var lastInboundAt = Date()
     private var shouldReconnect = false
@@ -447,6 +448,7 @@ actor OpenClawGatewayClient {
                   let cont = pending.removeValue(forKey: id) else {
                 return
             }
+            pendingTimeouts.removeValue(forKey: id)?.cancel()
             let ok = frame["ok"]?.boolValue ?? false
             if ok {
                 cont.resume(returning: frame["payload"] ?? .null)
@@ -504,22 +506,24 @@ actor OpenClawGatewayClient {
     private func startWatchdog(generation: UInt64) {
         watchdogTask?.cancel()
         let tickSeconds = max(10.0, Double(policy.tickIntervalMs) / 1000.0)
+        let maxSilence = tickSeconds * 3.0
         watchdogTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: UInt64(tickSeconds * 1_000_000_000))
                 guard let self else { return }
-                let stale = await self.checkWatchdog(generation: generation, maxSilence: tickSeconds * 3.0)
-                if stale {
+                let remaining = await self.remainingWatchdogDelay(generation: generation, maxSilence: maxSilence)
+                guard let remaining else { return }
+                if remaining <= 0 {
                     await self.handleWatchdogTimeout(generation: generation)
                     return
                 }
+                try? await Task.sleep(nanoseconds: UInt64(max(1.0, remaining) * 1_000_000_000))
             }
         }
     }
 
-    private func checkWatchdog(generation: UInt64, maxSilence: Double) -> Bool {
-        guard generation == connectionGeneration, isConnected else { return false }
-        return Date().timeIntervalSince(lastInboundAt) > maxSilence
+    private func remainingWatchdogDelay(generation: UInt64, maxSilence: Double) -> Double? {
+        guard generation == connectionGeneration, isConnected else { return nil }
+        return maxSilence - Date().timeIntervalSince(lastInboundAt)
     }
 
     private func handleWatchdogTimeout(generation: UInt64) async {
@@ -532,7 +536,14 @@ actor OpenClawGatewayClient {
     private func scheduleReconnectIfNeeded(gen: UInt64) {
         guard shouldReconnect, gen == connectionGeneration else { return }
         reconnectTask?.cancel()
-        let delay = min(30.0, pow(2.0, Double(min(reconnectAttempt, 5))))
+        guard reconnectAttempt < 12 else {
+            shouldReconnect = false
+            updateState(.error("Stopped reconnecting after repeated failures. Tap Reconnect to try again."))
+            return
+        }
+        let baseDelay = min(120.0, pow(2.0, Double(min(reconnectAttempt, 7))))
+        let jitter = Double.random(in: 0.0...min(5.0, baseDelay * 0.25))
+        let delay = baseDelay + jitter
         reconnectAttempt += 1
         reconnectTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
@@ -562,6 +573,11 @@ actor OpenClawGatewayClient {
         if let cont = challengeContinuation {
             challengeContinuation = nil
             cont.resume(throwing: OpenClawGatewayError.notConnected)
+        }
+        let timeouts = pendingTimeouts
+        pendingTimeouts.removeAll()
+        for (_, timeoutTask) in timeouts {
+            timeoutTask.cancel()
         }
         let waiters = pending
         pending.removeAll()
@@ -628,14 +644,17 @@ actor OpenClawGatewayClient {
                     await self?.failPending(id: id, error: error)
                 }
             }
-            Task { [weak self] in
+            let timeoutTask = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                guard !Task.isCancelled else { return }
                 await self?.failPending(id: id, error: OpenClawGatewayError.timeout(method: method))
             }
+            pendingTimeouts[id] = timeoutTask
         }
     }
 
     private func failPending(id: String, error: Error) {
+        pendingTimeouts.removeValue(forKey: id)?.cancel()
         guard let cont = pending.removeValue(forKey: id) else { return }
         cont.resume(throwing: error)
     }

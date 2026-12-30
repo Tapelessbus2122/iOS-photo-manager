@@ -463,28 +463,86 @@ final class FTPSocket {
 
     func start(timeout: TimeInterval = 25) async throws {
         guard !started else { return }
-        task.resume()
         started = true
+        final class StartState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var finished = false
+            private var observation: NSKeyValueObservation?
+            private var timeoutWork: DispatchWorkItem?
+            private var continuation: CheckedContinuation<Void, Error>?
+
+            func set(
+                observation: NSKeyValueObservation,
+                timeoutWork: DispatchWorkItem,
+                continuation: CheckedContinuation<Void, Error>
+            ) {
+                lock.lock()
+                if finished {
+                    lock.unlock()
+                    observation.invalidate()
+                    timeoutWork.cancel()
+                    return
+                }
+                self.observation = observation
+                self.timeoutWork = timeoutWork
+                self.continuation = continuation
+                lock.unlock()
+            }
+
+            func finish(_ result: Result<Void, Error>) {
+                lock.lock()
+                guard !finished else {
+                    lock.unlock()
+                    return
+                }
+                finished = true
+                let obs = observation
+                let work = timeoutWork
+                let cont = continuation
+                observation = nil
+                timeoutWork = nil
+                continuation = nil
+                lock.unlock()
+
+                obs?.invalidate()
+                work?.cancel()
+                cont?.resume(with: result)
+            }
+        }
+
+        let state = StartState()
         do {
-            try await withThrowingTaskGroup(of: Void.self) { group in
-                group.addTask {
-                    while self.task.state != .running && self.task.state != .completed && self.task.state != .canceling {
-                        try Task.checkCancellation()
-                        try await Task.sleep(nanoseconds: 50_000_000)
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    let handleTaskState: (URLSessionTask.State) -> Void = { taskState in
+                        switch taskState {
+                        case .running:
+                            state.finish(.success(()))
+                        case .completed, .canceling:
+                            state.finish(.failure(RemoteError.connection("The FTP connection closed before login.")))
+                        default:
+                            break
+                        }
                     }
-                    if self.task.state == .completed || self.task.state == .canceling {
-                        throw RemoteError.connection("The FTP connection closed before login.")
+
+                    let observation = task.observe(\.state, options: [.new]) { observedTask, _ in
+                        handleTaskState(observedTask.state)
                     }
+                    let timeoutWork = DispatchWorkItem { [weak self] in
+                        self?.close()
+                        state.finish(.failure(RemoteError.connection("Connection to the FTP server timed out.")))
+                    }
+                    state.set(observation: observation, timeoutWork: timeoutWork, continuation: continuation)
+                    DispatchQueue.global(qos: .utility).asyncAfter(
+                        deadline: .now() + max(0.01, timeout),
+                        execute: timeoutWork
+                    )
+                    task.resume()
+                    handleTaskState(task.state)
                 }
-                group.addTask {
-                    try await Task.sleep(nanoseconds: UInt64(max(0.01, timeout) * 1_000_000_000))
-                    self.close()
-                    throw RemoteError.connection("Connection to the FTP server timed out.")
-                }
-                guard let _ = try await group.next() else {
-                    throw RemoteError.connection("Could not start the FTP connection.")
-                }
-                group.cancelAll()
+            } onCancel: {
+                self.close()
+                state.finish(.failure(CancellationError()))
             }
         } catch {
             close()

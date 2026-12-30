@@ -111,8 +111,50 @@ final class SystemBackgroundTaskBridge: BackgroundTaskRunning, @unchecked Sendab
 
         let outcomeGate = BGOutcomeGate()
 
+        final class WorkBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var work: (@Sendable (BackgroundTaskHandle) async -> Bool)?
+            private var handle: BackgroundTaskHandle?
+
+            init(_ work: @escaping @Sendable (BackgroundTaskHandle) async -> Bool) {
+                self.work = work
+            }
+
+            func setHandle(_ handle: BackgroundTaskHandle) {
+                lock.lock()
+                self.handle = handle
+                lock.unlock()
+            }
+
+            func takeWork() -> (@Sendable (BackgroundTaskHandle) async -> Bool)? {
+                lock.lock()
+                defer { lock.unlock() }
+                let fn = work
+                work = nil
+                return fn
+            }
+
+            func cancelHandle() {
+                lock.lock()
+                let h = handle
+                handle = nil
+                work = nil
+                lock.unlock()
+                h?.markCancelled()
+            }
+
+            func clear() {
+                lock.lock()
+                work = nil
+                handle = nil
+                lock.unlock()
+            }
+        }
+        let workBox = WorkBox(work)
+
         let registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: taskQueue) { task in
             guard let continuedTask = task as? BGContinuedProcessingTask else {
+                workBox.clear()
                 task.setTaskCompleted(success: false)
                 outcomeGate.finish((false, false))
                 return
@@ -136,11 +178,10 @@ final class SystemBackgroundTaskBridge: BackgroundTaskRunning, @unchecked Sendab
                 func shouldEmit(units: Int64, subtitle: String, now: CFAbsoluteTime) -> Bool {
                     lock.lock()
                     defer { lock.unlock() }
-                    let subtitleChanged = (subtitle != lastSubtitle)
-                    let emit = (units >= 1000 && lastUnits < 1000)
-                        || subtitleChanged
+                    let isTerminal = (units >= 1000 && lastUnits < 1000)
+                    let emit = isTerminal
                         || lastReportTime == 0
-                        || ((now - lastReportTime) >= 0.5 && units != lastUnits)
+                        || ((now - lastReportTime) >= 0.75 && (units != lastUnits || subtitle != lastSubtitle))
                     if emit {
                         lastReportTime = now
                         lastUnits = units
@@ -160,18 +201,26 @@ final class SystemBackgroundTaskBridge: BackgroundTaskRunning, @unchecked Sendab
                 continuedTask.progress.completedUnitCount = units
                 continuedTask.updateTitle(title, subtitle: resolvedSubtitle)
             }
+            workBox.setHandle(handle)
 
             continuedTask.expirationHandler = {
                 handle.markExpired()
+                workBox.clear()
                 if completionOnce.tryMark() {
                     continuedTask.setTaskCompleted(success: false)
                 }
                 outcomeGate.finish((false, true))
             }
 
-            Task.detached(priority: .userInitiated) {
-                let ok = await work(handle)
+            Task.detached(priority: .utility) {
+                let ok: Bool
+                if let jobWork = workBox.takeWork() {
+                    ok = await jobWork(handle)
+                } else {
+                    ok = false
+                }
                 let expired = handle.isExpired
+                workBox.clear()
                 if completionOnce.tryMark() {
                     continuedTask.setTaskCompleted(success: ok && !expired)
                 }
@@ -180,6 +229,7 @@ final class SystemBackgroundTaskBridge: BackgroundTaskRunning, @unchecked Sendab
         }
 
         guard registered else {
+            workBox.clear()
             return await runWithFallbackBackgroundGrace(title: title, work: work)
         }
 
@@ -192,10 +242,11 @@ final class SystemBackgroundTaskBridge: BackgroundTaskRunning, @unchecked Sendab
         request.requiredResources = []
 
         do {
-            try await Task.detached(priority: .userInitiated) {
+            try await Task.detached(priority: .utility) {
                 try BGTaskScheduler.shared.submit(request)
             }.value
         } catch {
+            workBox.clear()
             AppDiagnostics.record("jobs.bgtask_submit_fallback reason=\(error.localizedDescription)")
             return await runWithFallbackBackgroundGrace(title: title, work: work)
         }
@@ -205,6 +256,7 @@ final class SystemBackgroundTaskBridge: BackgroundTaskRunning, @unchecked Sendab
                 outcomeGate.attach(continuation)
             }
         } onCancel: {
+            workBox.cancelHandle()
             BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier)
             outcomeGate.finish((false, false))
         }
@@ -227,7 +279,17 @@ final class SystemBackgroundTaskBridge: BackgroundTaskRunning, @unchecked Sendab
             taskIDBox.set(identifier)
         }
 
-        let succeeded = await work(handle)
+        let succeeded = await withTaskCancellationHandler {
+            await work(handle)
+        } onCancel: {
+            handle.markCancelled()
+            Task { @MainActor in
+                let endedID = taskIDBox.take()
+                if endedID != .invalid {
+                    UIApplication.shared.endBackgroundTask(endedID)
+                }
+            }
+        }
 
         await MainActor.run {
             let endedID = taskIDBox.take()
@@ -248,14 +310,15 @@ final class SystemBackgroundTaskBridge: BackgroundTaskRunning, @unchecked Sendab
         return "\(bundleID).job.\(jobID.uuidString.prefix(8))-\(attemptID.uuidString.prefix(8))"
     }
 
+    private static let cachedPermittedIdentifiers: [String] = {
+        (Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String]) ?? []
+    }()
+
     private static func canUseBGContinuedTask(for identifier: String) -> Bool {
         #if targetEnvironment(simulator)
         return false
         #else
-        guard let permitted = Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String] else {
-            return false
-        }
-        for pattern in permitted {
+        for pattern in cachedPermittedIdentifiers {
             if pattern.hasSuffix("*") {
                 let prefix = String(pattern.dropLast())
                 if identifier.hasPrefix(prefix) { return true }

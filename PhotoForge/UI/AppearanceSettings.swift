@@ -1,3 +1,4 @@
+import CoreImage
 import ImageIO
 import SwiftUI
 import UIKit
@@ -92,6 +93,7 @@ struct AppearancePreferencesSnapshot: Codable, Equatable, Sendable {
 
 final class AppearanceSettings: ObservableObject {
     static let shared = AppearanceSettings()
+    private static let blurCIContext = CIContext(options: [.useSoftwareRenderer: false])
 
     @Published var themePreset: ThemePreset {
         didSet { UserDefaults.standard.set(themePreset.rawValue, forKey: Keys.themePreset) }
@@ -109,10 +111,17 @@ final class AppearanceSettings: ObservableObject {
         didSet { UserDefaults.standard.set(backgroundOpacity, forKey: Keys.backgroundOpacity) }
     }
     @Published var backgroundBlur: Double {
-        didSet { UserDefaults.standard.set(backgroundBlur, forKey: Keys.backgroundBlur) }
+        didSet {
+            let clamped = min(max(backgroundBlur, 0), 16)
+            UserDefaults.standard.set(clamped, forKey: Keys.backgroundBlur)
+            scheduleBlurredBackgroundRender(blur: clamped)
+        }
     }
     @Published private(set) var backgroundImageURL: URL?
     @Published private(set) var backgroundImage: UIImage?
+    @Published private(set) var renderedBackgroundImage: UIImage?
+
+    private var blurRenderTask: Task<Void, Never>?
 
     private enum Keys {
         static let themePreset = "appearance.themePreset"
@@ -128,13 +137,21 @@ final class AppearanceSettings: ObservableObject {
         backgroundOpacity = defaults.object(forKey: Keys.backgroundOpacity) == nil
             ? 0.85
             : min(max(defaults.double(forKey: Keys.backgroundOpacity), 0), 1)
-        backgroundBlur = min(max(defaults.double(forKey: Keys.backgroundBlur), 0), 16)
+        let initialBlur = min(max(defaults.double(forKey: Keys.backgroundBlur), 0), 16)
+        backgroundBlur = initialBlur
 
         let imageURL = Self.backgroundURL
-        if FileManager.default.fileExists(atPath: imageURL.path),
-           let image = UIImage(contentsOfFile: imageURL.path) {
+        if FileManager.default.fileExists(atPath: imageURL.path) {
             backgroundImageURL = imageURL
-            backgroundImage = image
+            Task.detached(priority: .utility) { [weak self] in
+                guard let image = UIImage(contentsOfFile: imageURL.path) else { return }
+                let blurred = Self.renderBlurredImage(from: image, radius: initialBlur)
+                await MainActor.run {
+                    guard let self, self.backgroundImageURL == imageURL else { return }
+                    self.backgroundImage = image
+                    self.renderedBackgroundImage = blurred
+                }
+            }
         }
     }
 
@@ -169,7 +186,7 @@ final class AppearanceSettings: ObservableObject {
     }
 
     func setBackgroundImage(data: Data) throws {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
             throw BackgroundImageError.invalidImage
         }
         let options: [CFString: Any] = [
@@ -177,9 +194,11 @@ final class AppearanceSettings: ObservableObject {
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: 2400,
         ]
-        guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
-              let jpegData = UIImage(cgImage: thumbnail).jpegData(compressionQuality: 0.84),
-              let image = UIImage(data: jpegData) else {
+        guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            throw BackgroundImageError.invalidImage
+        }
+        let image = UIImage(cgImage: thumbnail)
+        guard let jpegData = image.jpegData(compressionQuality: 0.84) else {
             throw BackgroundImageError.invalidImage
         }
 
@@ -191,15 +210,67 @@ final class AppearanceSettings: ObservableObject {
         try jpegData.write(to: url, options: .atomic)
         backgroundImageURL = url
         backgroundImage = image
+        let currentBlur = backgroundBlur
+        renderedBackgroundImage = currentBlur <= 0.1 ? image : renderedBackgroundImage
+        scheduleBlurredBackgroundRender(blur: currentBlur)
     }
 
     func clearBackgroundImage() throws {
+        blurRenderTask?.cancel()
+        blurRenderTask = nil
         let url = Self.backgroundURL
         if FileManager.default.fileExists(atPath: url.path) {
             try FileManager.default.removeItem(at: url)
         }
         backgroundImageURL = nil
         backgroundImage = nil
+        renderedBackgroundImage = nil
+    }
+
+    private func scheduleBlurredBackgroundRender(blur: Double) {
+        blurRenderTask?.cancel()
+        guard let sourceImage = backgroundImage else {
+            renderedBackgroundImage = nil
+            return
+        }
+        if blur <= 0.1 {
+            renderedBackgroundImage = sourceImage
+            return
+        }
+        blurRenderTask = Task.detached(priority: .utility) { [weak self] in
+            // Brief coalesce during continuous slider drags
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            guard !Task.isCancelled else { return }
+            let rendered = Self.renderBlurredImage(from: sourceImage, radius: blur)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.backgroundImage === sourceImage else { return }
+                self.renderedBackgroundImage = rendered
+            }
+        }
+    }
+
+    private static func renderBlurredImage(from image: UIImage, radius: Double) -> UIImage {
+        let clampedRadius = max(0, min(16, radius))
+        guard clampedRadius > 0.1, let cgImage = image.cgImage else { return image }
+
+        // Downscale before blurring: visually identical for a soft backdrop at a fraction of memory/GPU cost
+        let maxEdge: CGFloat = 1080
+        let width = CGFloat(cgImage.width)
+        let height = CGFloat(cgImage.height)
+        let scale = min(1.0, maxEdge / max(width, height))
+        let ciImage = CIImage(cgImage: cgImage)
+            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let scaledRadius = clampedRadius * Double(scale) * 2.0
+        let extent = ciImage.extent
+        let blurred = ciImage
+            .clampedToExtent()
+            .applyingGaussianBlur(sigma: scaledRadius)
+            .cropped(to: extent)
+        guard let outputCG = blurCIContext.createCGImage(blurred, from: extent) else {
+            return image
+        }
+        return UIImage(cgImage: outputCG)
     }
 
     private static var backgroundURL: URL {
@@ -247,21 +318,16 @@ struct AppAppearanceBackground: View {
     @ObservedObject var appearance: AppearanceSettings
 
     var body: some View {
-        GeometryReader { geometry in
-            ZStack {
-                appearance.themePreset.background
-                if let image = appearance.backgroundImage {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: geometry.size.width, height: geometry.size.height)
-                        .clipped()
-                        .blur(radius: appearance.backgroundBlur)
-                        .opacity(appearance.backgroundOpacity)
-                    appearance.themePreset.background.opacity(0.48)
-                }
+        ZStack {
+            appearance.themePreset.background
+            if let image = appearance.renderedBackgroundImage ?? appearance.backgroundImage {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .opacity(appearance.backgroundOpacity)
+                    .clipped()
+                appearance.themePreset.background.opacity(0.48)
             }
-            .frame(width: geometry.size.width, height: geometry.size.height)
         }
         .ignoresSafeArea()
     }
